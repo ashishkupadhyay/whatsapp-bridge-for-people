@@ -1,0 +1,23 @@
+# Rust / Cargo build artifacts (rebuilt locally via `cargo build --release`)
+**/target/
+**/*.rs.bk
+
+# Compiled Windows native binaries & debug symbols
+*.dll
+*.exe
+*.lib
+*.exp
+*.pdb
+
+# Local WhatsApp session databases & caches
+*.db
+*.db-wal
+*.db-shm
+*.cache.json
+*.cache.json.tmp
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vs/
+.vscode/
