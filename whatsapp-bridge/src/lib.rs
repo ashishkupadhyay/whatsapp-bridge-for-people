@@ -135,6 +135,7 @@ static ACK_WAITERS: Mutex<Option<HashMap<String, tokio::sync::oneshot::Sender<bo
 static PENDING_RECEIPTS: Mutex<Option<HashMap<String, i32>>> = Mutex::new(None);
 static DOWNLOAD_PROGRESS_CALLBACK: Mutex<Option<extern "C" fn(*const c_char, i64, i64)>> = Mutex::new(None);
 static FAILED_PICTURES: Mutex<Option<HashMap<String, (std::time::Instant, bool)>>> = Mutex::new(None);
+static QUERIED_USER_INFO: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static PIC_RATE_LIMIT_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 static CONNECTION_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1668,6 +1669,46 @@ fn insert_pushname_expanded_with_rev(
     }
 }
 
+fn record_pushname_global(ids: &[&str], candidate: &str) -> bool {
+    let trimmed = candidate.trim();
+    let stripped_handle = if trimmed.starts_with('@')
+        && !trimmed.contains("@lid")
+        && !trimmed.contains("@s.whatsapp.net")
+        && !trimmed.contains("@g.us")
+        && !trimmed.contains("@c.us")
+        && !trimmed.contains("@broadcast")
+    {
+        trimmed.trim_start_matches('@').trim()
+    } else {
+        trimmed
+    };
+    if !is_valid_push_name_str(stripped_handle) {
+        return false;
+    }
+    let clean_name = stripped_handle.trim_start_matches('~').trim();
+    let lid_mappings = LID_MAPPINGS.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
+    let rev_lids = PN_TO_LIDS.lock().ok().and_then(|g| g.clone());
+    let mut changed = false;
+    if let Ok(mut pn_guard) = PUSHNAMES.lock() {
+        let pn_map = pn_guard.get_or_insert_with(HashMap::new);
+        let before_len = pn_map.len();
+        let snapshot_check: Vec<String> = ids
+            .iter()
+            .filter_map(|id| {
+                let u = bare_user_part(id.strip_prefix("wa_").unwrap_or(id));
+                if u.is_empty() { None } else { pn_map.get(u).cloned() }
+            })
+            .collect();
+        for id in ids {
+            insert_pushname_expanded_with_rev(pn_map, id, clean_name, &lid_mappings, rev_lids.as_ref());
+        }
+        if pn_map.len() != before_len || snapshot_check.iter().all(|old| old != clean_name) {
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn collect_lookup_keys(raw_id: &str, lid_map: &HashMap<String, String>, rev_map: &HashMap<String, Vec<String>>) -> Vec<String> {
     let mut keys = Vec::with_capacity(8);
     let clean = raw_id.strip_prefix("wa_").unwrap_or(raw_id).trim();
@@ -2162,8 +2203,17 @@ fn process_single_conversation(
                 canonicalize_chat_id(&raw_sender_id, lid_mappings)
             };
 
+            let effective_push = wmsg.push_name.as_deref()
+                .map(|s| s.trim())
+                .filter(|s| is_valid_push_name_str(s))
+                .or_else(|| {
+                    wmsg.verified_biz_name.as_deref()
+                        .map(|s| s.trim())
+                        .filter(|s| is_valid_push_name_str(s))
+                });
+
             if !from_me {
-                if let Some(pn) = wmsg.push_name.as_deref().map(|s| s.trim()).filter(|s| is_valid_push_name_str(s)) {
+                if let Some(pn) = effective_push {
                     if let Ok(mut pn_guard) = PUSHNAMES.lock() {
                         let pn_map = pn_guard.get_or_insert_with(HashMap::new);
                         insert_pushname_expanded_with_rev(pn_map, &sender_id, pn, lid_mappings, Some(rev_lids));
@@ -2179,7 +2229,7 @@ fn process_single_conversation(
             let sender_name = if from_me {
                 "You".to_string()
             } else {
-                resolve_sender_name(&sender_id, wmsg.push_name.as_deref(), contact_names, pushnames, lid_mappings)
+                resolve_sender_name(&sender_id, effective_push, contact_names, pushnames, lid_mappings)
             };
 
             let extracted = if let Some(m) = wmsg.message.as_option() {
@@ -2536,6 +2586,7 @@ pub extern "C" fn wa_clear_session(db_path: *const c_char) -> c_int {
     if let Ok(mut g) = MEDIA_PARAMS.lock() { *g = Some(HashMap::new()); }
     if let Ok(mut g) = PENDING_RECEIPTS.lock() { *g = Some(HashMap::new()); }
     if let Ok(mut g) = FAILED_PICTURES.lock() { *g = Some(HashMap::new()); }
+    if let Ok(mut g) = QUERIED_USER_INFO.lock() { *g = Some(HashSet::new()); }
     if let Ok(mut g) = ACK_WAITERS.lock() { *g = Some(HashMap::new()); }
 
     PIC_RATE_LIMIT_UNTIL.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -2730,6 +2781,11 @@ pub extern "C" fn wa_authenticate_qr(
                         cb();
                         notify_connection_state(1);
                         clear_transient_failed_pictures();
+                        if let Ok(mut g) = QUERIED_USER_INFO.lock() {
+                            if let Some(ref mut set) = *g {
+                                set.clear();
+                            }
+                        }
                         emit_sync_progress_monotonic(5, false);
                         spawn_sync_progress_monitor(client.clone(), conn_epoch);
 
@@ -2883,6 +2939,14 @@ pub extern "C" fn wa_authenticate_qr(
                                                         if !lu.is_empty() && !pu.is_empty() && pu.chars().all(|c| c.is_ascii_digit()) {
                                                             let _ = client.add_lid_pn_mapping(lu, pu, whatsapp_rust::wacore::types::lid_pn::LearningSource::Other).await;
                                                             record_lid_pn_global(lu, pu);
+                                                            learned_any_group_lids = true;
+                                                        }
+                                                    }
+                                                    if let Some(ref uname) = p.username {
+                                                        let jid_s = p.jid.to_string();
+                                                        let lid_s = p.lid.as_ref().map(|j| j.to_string()).unwrap_or_default();
+                                                        let pn_s = p.phone_number.as_ref().map(|j| j.to_string()).unwrap_or_default();
+                                                        if record_pushname_global(&[&jid_s, &lid_s, &pn_s], uname.as_str()) {
                                                             learned_any_group_lids = true;
                                                         }
                                                     }
@@ -3257,6 +3321,68 @@ pub extern "C" fn wa_authenticate_qr(
                                         notify_history_chunk(cid);
                                     }
                                     schedule_chats_updated();
+                                } else if let Some(uname) = u.action.username.as_deref() {
+                                    let lid_s = lid_opt.unwrap_or("");
+                                    let pn_s = pn_opt.unwrap_or("");
+                                    if record_pushname_global(&[&jid_str, lid_s, pn_s], uname) {
+                                        let mut updated = Vec::new();
+                                        run_global_name_backfill(Some(&mut updated));
+                                        save_global_cache_to_disk_throttled(false);
+                                        for cid in &updated {
+                                            notify_history_chunk(cid);
+                                        }
+                                        schedule_chats_updated();
+                                    }
+                                }
+                            }
+                            Event::GroupUpdate(g) => {
+                                let p_str = g.participant.as_ref().map(|j| j.to_string()).unwrap_or_default();
+                                let pn_str = g.participant_pn.as_ref().map(|j| j.to_string()).unwrap_or_default();
+                                let mut learned = false;
+                                if let (Some(p), Some(pn)) = (&g.participant, &g.participant_pn) {
+                                    if p.is_lid() && pn.is_pn() {
+                                        let lu = bare_user_part(&p.user);
+                                        let pu = bare_user_part(&pn.user);
+                                        if !lu.is_empty() && !pu.is_empty() && pu.chars().all(|c| c.is_ascii_digit()) {
+                                            let _ = client.add_lid_pn_mapping(lu, pu, whatsapp_rust::wacore::types::lid_pn::LearningSource::Other).await;
+                                            record_lid_pn_global(lu, pu);
+                                            learned = true;
+                                        }
+                                    }
+                                }
+                                if let Some(ref notify_name) = g.notify {
+                                    if record_pushname_global(&[&p_str, &pn_str], notify_name) {
+                                        learned = true;
+                                    }
+                                }
+                                if let Some(ref uname) = g.participant_username {
+                                    if record_pushname_global(&[&p_str, &pn_str], uname) {
+                                        learned = true;
+                                    }
+                                }
+                                if learned {
+                                    let mut updated = Vec::new();
+                                    run_global_name_backfill(Some(&mut updated));
+                                    save_global_cache_to_disk_throttled(false);
+                                    for cid in &updated {
+                                        notify_history_chunk(cid);
+                                    }
+                                    schedule_chats_updated();
+                                }
+                            }
+                            Event::BusinessStatusUpdate(b) => {
+                                if let Some(ref vname) = b.verified_name {
+                                    let jid_s = b.jid.to_string();
+                                    let target_s = b.target_jid.as_ref().map(|j| j.to_string()).unwrap_or_default();
+                                    if record_pushname_global(&[&jid_s, &target_s], vname) {
+                                        let mut updated = Vec::new();
+                                        run_global_name_backfill(Some(&mut updated));
+                                        save_global_cache_to_disk_throttled(false);
+                                        for cid in &updated {
+                                            notify_history_chunk(cid);
+                                        }
+                                        schedule_chats_updated();
+                                    }
                                 }
                             }
                             Event::Presence(update) => {
@@ -3801,12 +3927,7 @@ pub extern "C" fn wa_authenticate_qr(
                                                 let lid_u = d.split('@').next().unwrap_or(d).split(':').next().unwrap_or(d);
                                                 let pn_u = norm_pn.split('@').next().unwrap_or(&norm_pn).split(':').next().unwrap_or(&norm_pn);
                                                 if !lid_u.is_empty() && !pn_u.is_empty() {
-                                                    if let Ok(mut g) = LID_MAPPINGS.lock() {
-                                                        if let Some(ref mut m) = *g {
-                                                            m.insert(lid_u.to_string(), pn_u.to_string());
-                                                            m.insert(format!("{}@lid", lid_u), format!("{}@s.whatsapp.net", pn_u));
-                                                        }
-                                                    }
+                                                    record_lid_pn_global(lid_u, pn_u);
                                                     if let Ok(guard) = client_ref.lock() {
                                                         if let Some(ref c) = *guard {
                                                             let c = c.clone();
@@ -3843,12 +3964,7 @@ pub extern "C" fn wa_authenticate_qr(
                                                             let lid_u = d.split('@').next().unwrap_or(d).split(':').next().unwrap_or(d);
                                                             let pn_u = norm.split('@').next().unwrap_or(&norm).split(':').next().unwrap_or(&norm);
                                                             if !lid_u.is_empty() && !pn_u.is_empty() {
-                                                                if let Ok(mut g) = LID_MAPPINGS.lock() {
-                                                                    if let Some(ref mut m) = *g {
-                                                                        m.insert(lid_u.to_string(), pn_u.to_string());
-                                                                        m.insert(format!("{}@lid", lid_u), format!("{}@s.whatsapp.net", pn_u));
-                                                                    }
-                                                                }
+                                                                record_lid_pn_global(lid_u, pn_u);
                                                                 if let Ok(guard) = client_ref.lock() {
                                                                     if let Some(ref c) = *guard {
                                                                         let c = c.clone();
@@ -3873,6 +3989,47 @@ pub extern "C" fn wa_authenticate_qr(
                             }
                             if let Some(dest) = resolved_dest {
                                 raw_chat_id = dest;
+                            }
+                        }
+
+                        // Harvest sender push name / verified business name on ALL incoming stanzas (including reactions & empty stubs)
+                        let early_sender_str = ctx.info.source.sender.to_string();
+                        let early_is_outgoing = ctx.info.source.is_from_me || is_self_or_broadcast(&early_sender_str);
+                        let early_pn = {
+                            let pn = ctx.info.push_name.as_str().trim();
+                            if is_valid_push_name_str(pn) {
+                                Some(pn.to_string())
+                            } else {
+                                ctx.info.verified_name.as_ref()
+                                    .and_then(|v| v.name.as_deref())
+                                    .map(|s| s.trim())
+                                    .filter(|s| is_valid_push_name_str(s))
+                                    .map(|s| s.to_string())
+                            }
+                        };
+                        let mut early_learned_pushname = false;
+                        if !early_is_outgoing {
+                            if let Some(ref salt) = ctx.info.source.sender_alt {
+                                if salt.is_pn() && early_sender_str.ends_with("@lid") {
+                                    let lid_u = bare_user_part(&early_sender_str);
+                                    let pn_u = bare_user_part(&salt.user);
+                                    if !lid_u.is_empty() && !pn_u.is_empty() && pn_u.chars().all(|c| c.is_ascii_digit()) {
+                                        record_lid_pn_global(lid_u, pn_u);
+                                    }
+                                } else if salt.is_lid() && !early_sender_str.ends_with("@lid") {
+                                    let lid_u = bare_user_part(&salt.user);
+                                    let pn_u = bare_user_part(&early_sender_str);
+                                    if !lid_u.is_empty() && !pn_u.is_empty() && pn_u.chars().all(|c| c.is_ascii_digit()) {
+                                        record_lid_pn_global(lid_u, pn_u);
+                                    }
+                                }
+                            }
+                            if let Some(ref pn_val) = early_pn {
+                                let alt_s = ctx.info.source.sender_alt.as_ref().map(|j| j.to_string()).unwrap_or_default();
+                                let chat_target = if !ctx.info.source.is_group { raw_chat_id.as_str() } else { "" };
+                                if record_pushname_global(&[&early_sender_str, &alt_s, chat_target], pn_val) {
+                                    early_learned_pushname = true;
+                                }
                             }
                         }
 
@@ -3921,7 +4078,7 @@ pub extern "C" fn wa_authenticate_qr(
                                         let guard = PUSHNAMES.lock().unwrap();
                                         guard.clone().unwrap_or_default()
                                     };
-                                    let pn_str = ctx.info.push_name.as_str();
+                                    let pn_str = early_pn.as_deref().unwrap_or("");
                                     let opt_pn = if !pn_str.is_empty() { Some(pn_str) } else { None };
                                     Some(resolve_sender_name(
                                         &sender_jid,
@@ -4014,6 +4171,15 @@ pub extern "C" fn wa_authenticate_qr(
                                         }
                                     }
                                 }
+                                if early_learned_pushname {
+                                    let mut updated_p = Vec::new();
+                                    run_global_name_backfill(Some(&mut updated_p));
+                                    save_global_cache_to_disk_throttled(false);
+                                    for cid in &updated_p {
+                                        notify_history_chunk(cid);
+                                    }
+                                    schedule_chats_updated();
+                                }
                             }
                             return;
                         }
@@ -4022,6 +4188,15 @@ pub extern "C" fn wa_authenticate_qr(
                         let is_real_media = !extracted.media_type.is_empty() && extracted.media_type != "text";
                         // Skip empty protocol, sync or stub messages (e.g. E2EE notices, security alerts)
                         if !is_real_media && extracted.text.trim().is_empty() {
+                            if early_learned_pushname {
+                                let mut updated_p = Vec::new();
+                                run_global_name_backfill(Some(&mut updated_p));
+                                save_global_cache_to_disk_throttled(false);
+                                for cid in &updated_p {
+                                    notify_history_chunk(cid);
+                                }
+                                schedule_chats_updated();
+                            }
                             return;
                         }
 
@@ -4133,6 +4308,18 @@ pub extern "C" fn wa_authenticate_qr(
                                                             got = true;
                                                         }
                                                     }
+                                                    let j_s = ui.jid.to_string();
+                                                    let l_s = ui.lid.as_ref().map(|j| j.to_string()).unwrap_or_default();
+                                                    if let Some(vname) = ui.verified_name.as_ref().and_then(|v| v.name.as_deref()) {
+                                                        if record_pushname_global(&[&j_s, &l_s], vname) {
+                                                            got = true;
+                                                        }
+                                                    }
+                                                    if let Some(ref uname) = ui.username {
+                                                        if record_pushname_global(&[&j_s, &l_s], uname.as_str()) {
+                                                            got = true;
+                                                        }
+                                                    }
                                                 }
                                                 if got {
                                                     let mut updated = Vec::new();
@@ -4205,17 +4392,12 @@ pub extern "C" fn wa_authenticate_qr(
                         let msg_id = ctx.info.id.to_string();
                         let is_group = chat_id.ends_with("@g.us");
 
-                        let pn_str = ctx.info.push_name.as_str();
-                        if !is_outgoing && is_valid_push_name_str(pn_str) {
-                            let rev_lids = PN_TO_LIDS.lock().ok().and_then(|g| g.clone());
-                            let mut pn_guard = PUSHNAMES.lock().unwrap();
-                            let pn_map = pn_guard.get_or_insert_with(HashMap::new);
-                            insert_pushname_expanded_with_rev(pn_map, &sender_id, pn_str, &lid_mappings, rev_lids.as_ref());
-                            insert_pushname_expanded_with_rev(pn_map, &raw_sender_id, pn_str, &lid_mappings, rev_lids.as_ref());
-                            if !is_group {
-                                insert_pushname_expanded_with_rev(pn_map, &chat_id, pn_str, &lid_mappings, rev_lids.as_ref());
-                                insert_pushname_expanded_with_rev(pn_map, &raw_chat_id, pn_str, &lid_mappings, rev_lids.as_ref());
-                            }
+                        let pn_str = early_pn.as_deref().unwrap_or("");
+                        if !is_outgoing && !pn_str.is_empty() {
+                            let alt_s = ctx.info.source.sender_alt.as_ref().map(|j| j.to_string()).unwrap_or_default();
+                            let chat_t1 = if !is_group { chat_id.as_str() } else { "" };
+                            let chat_t2 = if !is_group { raw_chat_id.as_str() } else { "" };
+                            record_pushname_global(&[&sender_id, &raw_sender_id, &alt_s, chat_t1, chat_t2], pn_str);
                         }
 
                         let pushnames = {
@@ -7138,6 +7320,135 @@ pub extern "C" fn wa_destroy_client(client_ptr: *mut c_void) {
     }
 }
 
+/// Batch-queries USync `get_user_info` once per session for unresolved participant JIDs
+/// to recover business verified names, Meta usernames, and LID<->PN mappings.
+#[unsafe(no_mangle)]
+pub extern "C" fn wa_resolve_participants_info(
+    client_ptr: *mut c_void,
+    chat_id: *const c_char,
+    jids_json: *const c_char,
+) -> c_int {
+    if client_ptr.is_null() || jids_json.is_null() {
+        return -1;
+    }
+    let raw_chat_id = if chat_id.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(chat_id) }.to_string_lossy().to_string()
+    };
+    let json_str = unsafe { CStr::from_ptr(jids_json) }.to_string_lossy();
+    let raw_jids: Vec<String> = match serde_json::from_str(&json_str) {
+        Ok(v) => v,
+        Err(_) => return -2,
+    };
+    if raw_jids.is_empty() {
+        return 0;
+    }
+
+    let state = unsafe { &*(client_ptr as *mut WhatsAppBridgeState) };
+    let client_opt = state.client.lock().ok().and_then(|g| g.clone());
+    let Some(client) = client_opt else {
+        return -3;
+    };
+    if !client.is_connected() {
+        return 0;
+    }
+
+    let mut to_query: Vec<Jid> = Vec::new();
+    {
+        let mut q_guard = QUERIED_USER_INFO.lock().unwrap();
+        let queried = q_guard.get_or_insert_with(HashSet::new);
+        for raw in raw_jids {
+            let clean = raw.strip_prefix("wa_").unwrap_or(&raw).trim();
+            if clean.is_empty()
+                || clean == "me"
+                || clean == "peer"
+                || clean == "system"
+                || clean.ends_with("@g.us")
+            {
+                continue;
+            }
+            let normalized = if clean.contains('@') {
+                clean.to_string()
+            } else {
+                format!("{}@s.whatsapp.net", bare_user_part(clean))
+            };
+            if let Ok(jid) = normalized.parse::<Jid>() {
+                let non_ad = jid.to_non_ad();
+                if non_ad.user == "0" || (!non_ad.is_pn() && !non_ad.is_lid()) {
+                    continue;
+                }
+                let key = non_ad.to_string();
+                if queried.insert(key) {
+                    to_query.push(non_ad);
+                }
+            }
+        }
+    }
+
+    if to_query.is_empty() {
+        return 0;
+    }
+
+    let rt = state.runtime.clone();
+    let epoch = CONNECTION_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
+    rt.spawn(async move {
+        let mut learned_any = false;
+        for chunk in to_query.chunks(50) {
+            if CONNECTION_EPOCH.load(std::sync::atomic::Ordering::Relaxed) != epoch || !client.is_connected() {
+                break;
+            }
+            if let Ok(Ok(info_map)) = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                client.contacts().get_user_info(chunk),
+            )
+            .await
+            {
+                for ui in info_map.values() {
+                    let lid_opt = ui.lid.as_ref().or_else(|| if ui.jid.is_lid() { Some(&ui.jid) } else { None });
+                    let pn_opt = if ui.jid.is_pn() { Some(&ui.jid) } else { None };
+                    if let (Some(l), Some(pn)) = (lid_opt, pn_opt) {
+                        let lu = bare_user_part(&l.user);
+                        let pu = bare_user_part(&pn.user);
+                        if !lu.is_empty() && !pu.is_empty() && pu.chars().all(|c| c.is_ascii_digit()) {
+                            let _ = client.add_lid_pn_mapping(lu, pu, whatsapp_rust::wacore::types::lid_pn::LearningSource::Usync).await;
+                            record_lid_pn_global(lu, pu);
+                            learned_any = true;
+                        }
+                    }
+                    let j_s = ui.jid.to_string();
+                    let l_s = ui.lid.as_ref().map(|j| j.to_string()).unwrap_or_default();
+                    if let Some(vname) = ui.verified_name.as_ref().and_then(|v| v.name.as_deref()) {
+                        if record_pushname_global(&[&j_s, &l_s], vname) {
+                            learned_any = true;
+                        }
+                    }
+                    if let Some(ref uname) = ui.username {
+                        if record_pushname_global(&[&j_s, &l_s], uname.as_str()) {
+                            learned_any = true;
+                        }
+                    }
+                }
+            }
+        }
+        if learned_any && CONNECTION_EPOCH.load(std::sync::atomic::Ordering::Relaxed) == epoch {
+            let mut updated = Vec::new();
+            run_global_name_backfill(Some(&mut updated));
+            save_global_cache_to_disk_throttled(false);
+            if !raw_chat_id.is_empty() {
+                let clean_cid = raw_chat_id.strip_prefix("wa_").unwrap_or(&raw_chat_id).to_string();
+                notify_history_chunk(&clean_cid);
+            }
+            for cid in &updated {
+                notify_history_chunk(cid);
+            }
+            schedule_chats_updated();
+        }
+    });
+
+    0
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn wa_free_string(s: *mut c_char) {
     if s.is_null() {
@@ -7249,5 +7560,24 @@ mod tests {
 
         clear_picture_negative(jid_perm, jid_perm);
         assert!(!is_picture_negatively_cached(jid_perm, jid_perm));
+    }
+
+    #[test]
+    fn record_pushname_global_handles_handles_and_lid_pn_aliases() {
+        record_lid_pn_global("888777666555", "15550001122");
+        let changed = record_pushname_global(&["888777666555@lid"], "@alice.handle");
+        assert!(changed);
+
+        let lm = LID_MAPPINGS.lock().unwrap().clone().unwrap_or_default();
+        let rm = PN_TO_LIDS.lock().unwrap().clone().unwrap_or_default();
+        let pn = PUSHNAMES.lock().unwrap().clone().unwrap_or_default();
+        let cn = HashMap::new();
+
+        assert_eq!(
+            resolve_sender_name_with_rev("15550001122@s.whatsapp.net", None, &cn, &pn, &lm, &rm),
+            "~alice.handle"
+        );
+        // Raw JID strings must never be accepted as push names
+        assert!(!record_pushname_global(&["15550001122@s.whatsapp.net"], "15550001122@s.whatsapp.net"));
     }
 }
