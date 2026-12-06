@@ -135,7 +135,6 @@ static ACK_WAITERS: Mutex<Option<HashMap<String, tokio::sync::oneshot::Sender<bo
 static PENDING_RECEIPTS: Mutex<Option<HashMap<String, i32>>> = Mutex::new(None);
 static DOWNLOAD_PROGRESS_CALLBACK: Mutex<Option<extern "C" fn(*const c_char, i64, i64)>> = Mutex::new(None);
 static FAILED_PICTURES: Mutex<Option<HashMap<String, (std::time::Instant, bool)>>> = Mutex::new(None);
-static QUERIED_USER_INFO: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static PIC_RATE_LIMIT_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 static CONNECTION_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -594,7 +593,8 @@ fn spawn_sync_progress_monitor(client: Arc<Client>, conn_epoch: u64) {
                 if !groups_active {
                     no_work_ticks += 1;
                 }
-                if no_work_ticks >= 56 {
+                let required_idle = if ib_completed { 3 } else { 14 };
+                if no_work_ticks >= required_idle {
                     run_global_name_backfill(None);
                     INITIAL_SYNC_DONE.store(true, std::sync::atomic::Ordering::SeqCst);
                     save_global_cache_to_disk();
@@ -602,7 +602,8 @@ fn spawn_sync_progress_monitor(client: Arc<Client>, conn_epoch: u64) {
                     emit_sync_progress_monotonic(100, true);
                     break;
                 }
-                emit_sync_progress_monotonic(5 + ((no_work_ticks as i32) / 5).min(10), false);
+                let idle_pct = 15 + ((no_work_ticks as i32) * 75) / (required_idle as i32);
+                emit_sync_progress_monotonic(idle_pct.clamp(15, 88), false);
                 continue;
             }
 
@@ -613,13 +614,13 @@ fn spawn_sync_progress_monitor(client: Arc<Client>, conn_epoch: u64) {
                 idle_ticks += 1;
                 let last_hist_ms = LAST_HISTORY_EVENT_MS.load(std::sync::atomic::Ordering::SeqCst);
                 let quiet_ms = now_unix_millis().saturating_sub(last_hist_ms);
-                // Wait until trailing PUSH_NAME / RECENT chunks and reactions settle before completing initial sync
+                // Wait until trailing PUSH_NAME / RECENT chunks settle before completing sync
                 let (required_ticks, required_quiet_ms) = if recent_seen {
-                    (20u32, 4500u64)
+                    (12u32, 2500u64)
                 } else if hist_flag {
-                    (80u32, 18000u64)
+                    (40u32, 9000u64)
                 } else {
-                    (24u32, 5500u64)
+                    (5u32, 1000u64)
                 };
 
                 if idle_ticks >= required_ticks && (last_hist_ms == 0 || quiet_ms >= required_quiet_ms) {
@@ -1907,6 +1908,24 @@ fn backfill_names_in_maps(
     }
 }
 
+fn collect_lookup_keys_global(raw_id: &str) -> (String, Vec<String>) {
+    let empty_lm = HashMap::new();
+    let empty_rm = HashMap::new();
+    let lg = LID_MAPPINGS.lock().unwrap();
+    let lm = lg.as_ref().unwrap_or(&empty_lm);
+    let rg = PN_TO_LIDS.lock().unwrap();
+    let rm = rg.as_ref().unwrap_or(&empty_rm);
+    let canon = canonicalize_chat_id(raw_id.strip_prefix("wa_").unwrap_or(raw_id).trim(), lm);
+    let keys = collect_lookup_keys(raw_id, lm, rm);
+    (canon, keys)
+}
+
+fn canonicalize_chat_id_global(raw_id: &str) -> String {
+    let lg = LID_MAPPINGS.lock().unwrap();
+    let empty = HashMap::new();
+    canonicalize_chat_id(raw_id, lg.as_ref().unwrap_or(&empty))
+}
+
 fn run_global_name_backfill(updated_chat_ids: Option<&mut Vec<String>>) {
     let contact_names = CONTACT_NAMES.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
     let pushnames = PUSHNAMES.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
@@ -1947,27 +1966,62 @@ fn enrich_native_messages_from_globals(msgs: &mut [NativeMessage]) {
         return;
     }
 
-    let lm = LID_MAPPINGS.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
-    let rm = PN_TO_LIDS.lock().ok().and_then(|g| g.clone()).unwrap_or_else(|| build_reverse_lid_index(&lm));
-    let cn_map = CONTACT_NAMES.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
-    let pn_map = PUSHNAMES.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
+    // Borrow LID/PN maps briefly to build per-ID lookup keys and canonical @s.whatsapp.net IDs without cloning giant maps
+    let mut canon_by_id: HashMap<String, String> = HashMap::with_capacity(unique_ids.len());
+    let mut keys_by_id: HashMap<String, Vec<String>> = HashMap::with_capacity(unique_ids.len());
+    {
+        let empty_lm = HashMap::new();
+        let empty_rm = HashMap::new();
+        let lg = LID_MAPPINGS.lock().unwrap();
+        let lm = lg.as_ref().unwrap_or(&empty_lm);
+        let rg = PN_TO_LIDS.lock().unwrap();
+        let rm = rg.as_ref().unwrap_or(&empty_rm);
+        for id in &unique_ids {
+            if id.ends_with("@lid") {
+                let canon_s = canonicalize_chat_id(id, lm);
+                if canon_s != *id {
+                    canon_by_id.insert(id.clone(), canon_s);
+                }
+            }
+            keys_by_id.insert(id.clone(), collect_lookup_keys(id, lm, rm));
+        }
+    }
 
     let mut resolved_by_id: HashMap<String, String> = HashMap::with_capacity(unique_ids.len());
-    for id in &unique_ids {
-        let resolved = resolve_sender_name_with_rev(id, None, &cn_map, &pn_map, &lm, &rm);
-        resolved_by_id.insert(id.clone(), resolved);
+    {
+        let cn_guard = CONTACT_NAMES.lock().unwrap();
+        let pn_guard = PUSHNAMES.lock().unwrap();
+        let empty = HashMap::new();
+        let cn_map = cn_guard.as_ref().unwrap_or(&empty);
+        let pn_map = pn_guard.as_ref().unwrap_or(&empty);
+        for id in &unique_ids {
+            let effective = canon_by_id.get(id).map(|s| s.as_str()).unwrap_or(id.as_str());
+            let keys = &keys_by_id[id];
+            let resolved = if let Some(c) = lookup_first_valid(keys, cn_map, false) {
+                c.to_string()
+            } else if let Some(p) = lookup_first_valid(keys, pn_map, true) {
+                format!("~{}", p)
+            } else {
+                let bare = bare_user_part(effective);
+                if !effective.ends_with("@lid") && bare.len() >= 5 && bare.chars().all(|ch| ch.is_ascii_digit()) {
+                    format!("+{}", bare)
+                } else {
+                    String::new()
+                }
+            };
+            if !resolved.is_empty() {
+                resolved_by_id.insert(id.clone(), resolved);
+            }
+        }
     }
 
     for m in msgs.iter_mut() {
         if !m.isOutgoing && !m.senderId.is_empty() && m.senderId != "peer" {
             let orig_id = m.senderId.clone();
-            if m.senderId.ends_with("@lid") {
-                let canon_s = canonicalize_chat_id(&m.senderId, &lm);
-                if canon_s != m.senderId {
-                    m.senderId = canon_s;
-                }
+            if let Some(canon_s) = canon_by_id.get(&orig_id) {
+                m.senderId = canon_s.clone();
             }
-            if let Some(cand) = resolved_by_id.get(&orig_id).or_else(|| resolved_by_id.get(&m.senderId)) {
+            if let Some(cand) = resolved_by_id.get(&orig_id) {
                 if should_upgrade_name(&m.senderName, cand) {
                     m.senderName = cand.clone();
                 }
@@ -2586,7 +2640,6 @@ pub extern "C" fn wa_clear_session(db_path: *const c_char) -> c_int {
     if let Ok(mut g) = MEDIA_PARAMS.lock() { *g = Some(HashMap::new()); }
     if let Ok(mut g) = PENDING_RECEIPTS.lock() { *g = Some(HashMap::new()); }
     if let Ok(mut g) = FAILED_PICTURES.lock() { *g = Some(HashMap::new()); }
-    if let Ok(mut g) = QUERIED_USER_INFO.lock() { *g = Some(HashSet::new()); }
     if let Ok(mut g) = ACK_WAITERS.lock() { *g = Some(HashMap::new()); }
 
     PIC_RATE_LIMIT_UNTIL.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -2774,32 +2827,27 @@ pub extern "C" fn wa_authenticate_qr(
                         if let Ok(mut g) = client_ref.lock() {
                             *g = Some(client.clone());
                         }
-                        INITIAL_SYNC_DONE.store(false, std::sync::atomic::Ordering::SeqCst);
-                        INITIAL_RECENT_SEEN.store(false, std::sync::atomic::Ordering::SeqCst);
-                        LAST_HISTORY_EVENT_MS.store(0, std::sync::atomic::Ordering::SeqCst);
-                        INITIAL_GROUP_SYNC_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
                         cb();
                         notify_connection_state(1);
                         clear_transient_failed_pictures();
-                        if let Ok(mut g) = QUERIED_USER_INFO.lock() {
-                            if let Some(ref mut set) = *g {
-                                set.clear();
-                            }
+                        if !INITIAL_SYNC_DONE.load(std::sync::atomic::Ordering::SeqCst) {
+                            emit_sync_progress_monotonic(15, false);
+                            spawn_sync_progress_monitor(client.clone(), conn_epoch);
                         }
-                        emit_sync_progress_monotonic(5, false);
-                        spawn_sync_progress_monitor(client.clone(), conn_epoch);
 
-                        struct GroupSyncGuard;
-                        impl Drop for GroupSyncGuard {
-                            fn drop(&mut self) {
-                                INITIAL_GROUP_SYNC_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
-                            }
-                        }
-                        let _group_sync_guard = GroupSyncGuard;
-
-                        // Periodically sync regular_low (every 60s) scoped to this connection epoch
+                        // Sync regular_low immediately on connect and then every 60s scoped to this connection epoch
                         let client_periodic = client.clone();
                         tokio::spawn(async move {
+                            if CONNECTION_EPOCH.load(std::sync::atomic::Ordering::Relaxed) == conn_epoch
+                                && client_periodic.is_connected()
+                            {
+                                if let Err(e) = client_periodic.resync_app_state(
+                                    [whatsapp_rust::WAPatchName::RegularLow],
+                                    whatsapp_rust::AppStateResyncMode::Incremental,
+                                ).await {
+                                    eprintln!("Initial regular_low resync error (non-fatal): {:?}", e);
+                                }
+                            }
                             let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
                             interval.tick().await; // skip initial immediate tick
                             loop {
@@ -2840,8 +2888,16 @@ pub extern "C" fn wa_authenticate_qr(
                             g.clone().unwrap_or_default()
                         };
 
-                        // Query all participating groups to get official subjects and populate all user's groups
-                        if let Ok(groups) = client.groups().list_participating().await {
+                        // Run group subject/metadata/avatar enrichment in background so launch check finishes fast without locking UI
+                        let _ = &cache_path;
+                        let client_bg = client.clone();
+                        tokio::spawn(async move {
+                        if CONNECTION_EPOCH.load(std::sync::atomic::Ordering::Relaxed) != conn_epoch
+                            || !client_bg.is_connected()
+                        {
+                            return;
+                        }
+                        if let Ok(groups) = client_bg.groups().list_participating().await {
                             let mut gmap = HashMap::new();
                             for g in groups {
                                 let gid = g.id.to_string();
@@ -2880,40 +2936,13 @@ pub extern "C" fn wa_authenticate_qr(
                                         });
                                     }
                                 }
-
-                                let pn_guard = PUSHNAMES.lock().unwrap();
-                                let pushnames = pn_guard.clone().unwrap_or_default();
-                                let cn_guard = CONTACT_NAMES.lock().unwrap();
-                                let contact_names = cn_guard.clone().unwrap_or_default();
-                                let gn_guard = GROUP_NAMES.lock().unwrap();
-                                let group_names = gn_guard.clone().unwrap_or_default();
-
-                                let mut msgs_guard = MESSAGES.lock().unwrap();
-                                let mut empty_msgs = HashMap::new();
-                                let msgs_map = msgs_guard.as_mut().unwrap_or(&mut empty_msgs);
-
-                                migrate_lid_entries(
-                                    chats_map,
-                                    msgs_map,
-                                    &lid_mappings,
-                                    &contact_names,
-                                    &pushnames,
-                                );
-
-                                save_cache_to_disk(
-                                    &cache_path,
-                                    chats_map,
-                                    msgs_map,
-                                    &pushnames,
-                                    &group_names,
-                                    &lid_mappings,
-                                    &contact_names,
-                                );
                             }
 
+                            run_global_name_backfill(None);
+                            save_global_cache_to_disk_throttled(false);
                             schedule_chats_updated();
 
-                            // Fetch full group participant metadata (LID <-> PN mappings) so group sender pushnames & phone numbers resolve reliably
+                            // Background group participant metadata resolution
                             let group_jids_for_meta: Vec<Jid> = gmap
                                 .keys()
                                 .filter_map(|k| k.parse::<Jid>().ok())
@@ -2921,15 +2950,20 @@ pub extern "C" fn wa_authenticate_qr(
                             if !group_jids_for_meta.is_empty() {
                                 let mut learned_any_group_lids = false;
                                 for chunk in group_jids_for_meta.chunks(50) {
+                                    if CONNECTION_EPOCH.load(std::sync::atomic::Ordering::Relaxed) != conn_epoch
+                                        || !client_bg.is_connected()
+                                    {
+                                        break;
+                                    }
                                     if let Ok(Ok(results)) = tokio::time::timeout(
                                         std::time::Duration::from_secs(10),
-                                        client.groups().fetch_metadata_batch(chunk),
+                                        client_bg.groups().fetch_metadata_batch(chunk),
                                     )
                                     .await
                                     {
                                         for res in results {
                                             if let whatsapp_rust::GroupMetadataResult::Full(mut meta) = res {
-                                                client.groups().resolve_participant_addresses(&mut meta).await;
+                                                client_bg.groups().resolve_participant_addresses(&mut meta).await;
                                                 for p in &meta.participants {
                                                     let lid_opt = p.lid.as_ref().or_else(|| if p.jid.is_lid() { Some(&p.jid) } else { None });
                                                     let pn_opt = p.phone_number.as_ref().or_else(|| if p.jid.is_pn() { Some(&p.jid) } else { None });
@@ -2937,7 +2971,7 @@ pub extern "C" fn wa_authenticate_qr(
                                                         let lu = bare_user_part(&l.user);
                                                         let pu = bare_user_part(&pn.user);
                                                         if !lu.is_empty() && !pu.is_empty() && pu.chars().all(|c| c.is_ascii_digit()) {
-                                                            let _ = client.add_lid_pn_mapping(lu, pu, whatsapp_rust::wacore::types::lid_pn::LearningSource::Other).await;
+                                                            let _ = client_bg.add_lid_pn_mapping(lu, pu, whatsapp_rust::wacore::types::lid_pn::LearningSource::Other).await;
                                                             record_lid_pn_global(lu, pu);
                                                             learned_any_group_lids = true;
                                                         }
@@ -2956,15 +2990,13 @@ pub extern "C" fn wa_authenticate_qr(
                                     }
                                 }
                                 if learned_any_group_lids {
-                                    let mut updated_g = Vec::new();
-                                    run_global_name_backfill(Some(&mut updated_g));
+                                    run_global_name_backfill(None);
                                     save_global_cache_to_disk_throttled(false);
-                                    for cid in &updated_g {
-                                        notify_history_chunk(cid);
-                                    }
                                     schedule_chats_updated();
                                 }
                             }
+
+                            let client = client_bg;
 
                             // Proactively batch-fetch group profile pictures for groups missing a pictureUrl
                             let missing_group_jids: Vec<(String, Jid)> = {
@@ -3105,6 +3137,7 @@ pub extern "C" fn wa_authenticate_qr(
                                 });
                             }
                         }
+                        });
                     }
                 }
             })
@@ -3256,17 +3289,17 @@ pub extern "C" fn wa_authenticate_qr(
                                     }
                                 }
 
-                                // Run backfill and disk save from fresh globals AFTER convs_slice harvested pushnames & LID pairs
-                                if !convs_slice.is_empty() || !pn_slice.is_empty() || !lid_slice.is_empty() || !ic_slice.is_empty() {
+                                // Run full backfill for history syncs or when new identity/pushname mappings arrived; skip full scan on routine PDO scroll chunks
+                                if (!is_pdo && !convs_slice.is_empty()) || !pn_slice.is_empty() || !lid_slice.is_empty() || !ic_slice.is_empty() {
                                     run_global_name_backfill(Some(&mut updated_chats));
                                 }
 
                                 static LAST_HS_SAVE_TIME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                                 let now_save = now_unix_millis();
                                 let last_save = LAST_HS_SAVE_TIME.load(std::sync::atomic::Ordering::Relaxed);
-                                if is_pdo || now_save.saturating_sub(last_save) >= 5000 {
+                                if now_save.saturating_sub(last_save) >= 5000 {
                                     LAST_HS_SAVE_TIME.store(now_save, std::sync::atomic::Ordering::Relaxed);
-                                    save_global_cache_to_disk_throttled(is_pdo);
+                                    save_global_cache_to_disk_throttled(false);
                                 }
 
                                 for cid in &updated_chats {
@@ -3408,11 +3441,16 @@ pub extern "C" fn wa_authenticate_qr(
                                 }
                             }
                             Event::OfflineSyncPreview(p) => {
-                                if p.total > 0 && !INITIAL_SYNC_DONE.load(std::sync::atomic::Ordering::SeqCst) {
-                                    HAD_OFFLINE_BACKLOG.store(true, std::sync::atomic::Ordering::SeqCst);
-                                    OFFLINE_IB_COMPLETED.store(false, std::sync::atomic::Ordering::SeqCst);
-                                    OFFLINE_BRIDGE_PROCESSED.store(0, std::sync::atomic::Ordering::SeqCst);
-                                    emit_sync_progress_monotonic(5, false);
+                                if !INITIAL_SYNC_DONE.load(std::sync::atomic::Ordering::SeqCst) {
+                                    if p.total > 0 {
+                                        HAD_OFFLINE_BACKLOG.store(true, std::sync::atomic::Ordering::SeqCst);
+                                        OFFLINE_IB_COMPLETED.store(false, std::sync::atomic::Ordering::SeqCst);
+                                        OFFLINE_BRIDGE_PROCESSED.store(0, std::sync::atomic::Ordering::SeqCst);
+                                        emit_sync_progress_monotonic(10, false);
+                                    } else {
+                                        OFFLINE_IB_COMPLETED.store(true, std::sync::atomic::Ordering::SeqCst);
+                                        emit_sync_progress_monotonic(35, false);
+                                    }
                                     spawn_sync_progress_monitor(client.clone(), conn_epoch);
                                 }
                             }
@@ -3430,6 +3468,16 @@ pub extern "C" fn wa_authenticate_qr(
                             }
                             Event::Disconnected(_) => {
                                 eprintln!("WhatsApp connection disconnected.");
+                                INITIAL_SYNC_DONE.store(false, std::sync::atomic::Ordering::SeqCst);
+                                INITIAL_RECENT_SEEN.store(false, std::sync::atomic::Ordering::SeqCst);
+                                LAST_HISTORY_EVENT_MS.store(0, std::sync::atomic::Ordering::SeqCst);
+                                SYNC_LAST_EMITTED.store(-1, std::sync::atomic::Ordering::SeqCst);
+                                OFFLINE_BRIDGE_PROCESSED.store(0, std::sync::atomic::Ordering::SeqCst);
+                                LAST_HISTORY_PROGRESS.store(0, std::sync::atomic::Ordering::SeqCst);
+                                HAS_HISTORY_WORK.store(false, std::sync::atomic::Ordering::SeqCst);
+                                HAD_OFFLINE_BACKLOG.store(false, std::sync::atomic::Ordering::SeqCst);
+                                OFFLINE_IB_COMPLETED.store(false, std::sync::atomic::Ordering::SeqCst);
+                                SYNC_PAUSED_UI.store(false, std::sync::atomic::Ordering::SeqCst);
                                 save_global_cache_to_disk();
                                 schedule_chats_updated();
                                 notify_connection_state(0);
@@ -4393,11 +4441,14 @@ pub extern "C" fn wa_authenticate_qr(
                         let is_group = chat_id.ends_with("@g.us");
 
                         let pn_str = early_pn.as_deref().unwrap_or("");
+                        let mut learned_new_push = early_learned_pushname;
                         if !is_outgoing && !pn_str.is_empty() {
                             let alt_s = ctx.info.source.sender_alt.as_ref().map(|j| j.to_string()).unwrap_or_default();
                             let chat_t1 = if !is_group { chat_id.as_str() } else { "" };
                             let chat_t2 = if !is_group { raw_chat_id.as_str() } else { "" };
-                            record_pushname_global(&[&sender_id, &raw_sender_id, &alt_s, chat_t1, chat_t2], pn_str);
+                            if record_pushname_global(&[&sender_id, &raw_sender_id, &alt_s, chat_t1, chat_t2], pn_str) {
+                                learned_new_push = true;
+                            }
                         }
 
                         let pushnames = {
@@ -4663,6 +4714,16 @@ pub extern "C" fn wa_authenticate_qr(
 
                         OFFLINE_BRIDGE_PROCESSED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
+                        let mut notified_chats: Vec<String> = Vec::new();
+                        if learned_lid || learned_new_push {
+                            run_global_name_backfill(Some(&mut notified_chats));
+                        }
+                        if (ctx.info.unavailable_request_id.is_some() || learned_lid || learned_new_push)
+                            && !notified_chats.iter().any(|c| c == &target_key)
+                        {
+                            notified_chats.push(target_key.clone());
+                        }
+
                         // Throttled cache write to prevent I/O disk thrashing during catch-up sync
                         save_global_cache_to_disk_throttled(false);
 
@@ -4677,8 +4738,8 @@ pub extern "C" fn wa_authenticate_qr(
                             }
                         }
 
-                        if ctx.info.unavailable_request_id.is_some() || learned_lid {
-                            notify_history_chunk(&target_key);
+                        for cid in &notified_chats {
+                            notify_history_chunk(cid);
                         }
 
                         // Coalesced chats updated notification
@@ -4975,9 +5036,7 @@ pub extern "C" fn wa_get_contact_name(chat_id: *const c_char) -> *mut c_char {
         return std::ptr::null_mut();
     }
     let raw = unsafe { CStr::from_ptr(chat_id) }.to_string_lossy();
-    let lm = LID_MAPPINGS.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
-    let rm = PN_TO_LIDS.lock().ok().and_then(|g| g.clone()).unwrap_or_else(|| build_reverse_lid_index(&lm));
-    let keys = collect_lookup_keys(&raw, &lm, &rm);
+    let (_, keys) = collect_lookup_keys_global(&raw);
 
     if let Ok(guard) = CONTACT_NAMES.lock() {
         if let Some(map) = guard.as_ref() {
@@ -4997,9 +5056,7 @@ pub extern "C" fn wa_get_push_name(chat_id: *const c_char) -> *mut c_char {
         return std::ptr::null_mut();
     }
     let raw = unsafe { CStr::from_ptr(chat_id) }.to_string_lossy();
-    let lm = LID_MAPPINGS.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
-    let rm = PN_TO_LIDS.lock().ok().and_then(|g| g.clone()).unwrap_or_else(|| build_reverse_lid_index(&lm));
-    let keys = collect_lookup_keys(&raw, &lm, &rm);
+    let (_, keys) = collect_lookup_keys_global(&raw);
 
     if let Ok(guard) = PUSHNAMES.lock() {
         if let Some(map) = guard.as_ref() {
@@ -5020,11 +5077,7 @@ pub extern "C" fn wa_get_phone_number(chat_id: *const c_char) -> *mut c_char {
     }
     let raw = unsafe { CStr::from_ptr(chat_id) }.to_string_lossy();
     let clean = raw.strip_prefix("wa_").unwrap_or(&raw);
-    let canon = {
-        let lg = LID_MAPPINGS.lock().unwrap();
-        let empty = HashMap::new();
-        canonicalize_chat_id(clean, lg.as_ref().unwrap_or(&empty))
-    };
+    let canon = canonicalize_chat_id_global(clean);
     if canon.ends_with("@lid") || canon.ends_with("@g.us") {
         return std::ptr::null_mut();
     }
@@ -6439,8 +6492,14 @@ pub extern "C" fn wa_fetch_older_messages(
         Err(_) => return -2,
     };
 
-    let lid_mappings = LID_MAPPINGS.lock().unwrap().clone().unwrap_or_default();
-    let chat_id_str = canonicalize_chat_id(&raw_chat_id, &lid_mappings);
+    let candidates: Vec<String> = {
+        let empty_lm = HashMap::new();
+        let empty_rm = HashMap::new();
+        let lg = LID_MAPPINGS.lock().unwrap();
+        let rg = PN_TO_LIDS.lock().unwrap();
+        get_chat_candidate_keys_with_rev(&raw_chat_id, lg.as_ref().unwrap_or(&empty_lm), rg.as_ref().or(Some(&empty_rm)))
+    };
+    let chat_id_str = canonicalize_chat_id_global(&raw_chat_id);
 
     let client_arc = match state.client.lock() {
         Ok(g) => match &*g {
@@ -6463,8 +6522,8 @@ pub extern "C" fn wa_fetch_older_messages(
         let from_messages = {
             let msgs_guard = MESSAGES.lock().unwrap();
             msgs_guard.as_ref().and_then(|map| {
-                for (k, list) in map.iter() {
-                    if chat_ids_match(k, &chat_id_str, &lid_mappings) || chat_ids_match(k, &raw_chat_id, &lid_mappings) {
+                for cand in &candidates {
+                    if let Some(list) = map.get(cand) {
                         if let Some(first_msg) = list.iter().min_by_key(|m| m.timestamp) {
                             return Some((first_msg.id.clone(), first_msg.isOutgoing, first_msg.timestamp * 1000));
                         }
@@ -6477,12 +6536,11 @@ pub extern "C" fn wa_fetch_older_messages(
         if let Some(res) = from_messages {
             res
         } else {
-            // Check if chat has a lastMessage in CHATS
             let from_chat = {
                 let chats_guard = CHATS.lock().unwrap();
                 chats_guard.as_ref().and_then(|map| {
-                    for (k, chat) in map.iter() {
-                        if chat_ids_match(k, &chat_id_str, &lid_mappings) || chat_ids_match(k, &raw_chat_id, &lid_mappings) {
+                    for cand in &candidates {
+                        if let Some(chat) = map.get(cand) {
                             if let Some(ref lm) = chat.lastMessage {
                                 return Some((lm.id.clone(), lm.isOutgoing, lm.timestamp * 1000));
                             }
@@ -6532,6 +6590,7 @@ pub extern "C" fn wa_fetch_older_messages(
         ).await;
         if let Err(e) = res {
             eprintln!("Failed to fetch older message history for {}: {}", chat_id_str, e);
+            notify_history_chunk(&chat_id_str);
         }
     });
 
@@ -7318,135 +7377,6 @@ pub extern "C" fn wa_destroy_client(client_ptr: *mut c_void) {
             rt.shutdown_timeout(std::time::Duration::from_millis(1200));
         }
     }
-}
-
-/// Batch-queries USync `get_user_info` once per session for unresolved participant JIDs
-/// to recover business verified names, Meta usernames, and LID<->PN mappings.
-#[unsafe(no_mangle)]
-pub extern "C" fn wa_resolve_participants_info(
-    client_ptr: *mut c_void,
-    chat_id: *const c_char,
-    jids_json: *const c_char,
-) -> c_int {
-    if client_ptr.is_null() || jids_json.is_null() {
-        return -1;
-    }
-    let raw_chat_id = if chat_id.is_null() {
-        String::new()
-    } else {
-        unsafe { CStr::from_ptr(chat_id) }.to_string_lossy().to_string()
-    };
-    let json_str = unsafe { CStr::from_ptr(jids_json) }.to_string_lossy();
-    let raw_jids: Vec<String> = match serde_json::from_str(&json_str) {
-        Ok(v) => v,
-        Err(_) => return -2,
-    };
-    if raw_jids.is_empty() {
-        return 0;
-    }
-
-    let state = unsafe { &*(client_ptr as *mut WhatsAppBridgeState) };
-    let client_opt = state.client.lock().ok().and_then(|g| g.clone());
-    let Some(client) = client_opt else {
-        return -3;
-    };
-    if !client.is_connected() {
-        return 0;
-    }
-
-    let mut to_query: Vec<Jid> = Vec::new();
-    {
-        let mut q_guard = QUERIED_USER_INFO.lock().unwrap();
-        let queried = q_guard.get_or_insert_with(HashSet::new);
-        for raw in raw_jids {
-            let clean = raw.strip_prefix("wa_").unwrap_or(&raw).trim();
-            if clean.is_empty()
-                || clean == "me"
-                || clean == "peer"
-                || clean == "system"
-                || clean.ends_with("@g.us")
-            {
-                continue;
-            }
-            let normalized = if clean.contains('@') {
-                clean.to_string()
-            } else {
-                format!("{}@s.whatsapp.net", bare_user_part(clean))
-            };
-            if let Ok(jid) = normalized.parse::<Jid>() {
-                let non_ad = jid.to_non_ad();
-                if non_ad.user == "0" || (!non_ad.is_pn() && !non_ad.is_lid()) {
-                    continue;
-                }
-                let key = non_ad.to_string();
-                if queried.insert(key) {
-                    to_query.push(non_ad);
-                }
-            }
-        }
-    }
-
-    if to_query.is_empty() {
-        return 0;
-    }
-
-    let rt = state.runtime.clone();
-    let epoch = CONNECTION_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
-    rt.spawn(async move {
-        let mut learned_any = false;
-        for chunk in to_query.chunks(50) {
-            if CONNECTION_EPOCH.load(std::sync::atomic::Ordering::Relaxed) != epoch || !client.is_connected() {
-                break;
-            }
-            if let Ok(Ok(info_map)) = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                client.contacts().get_user_info(chunk),
-            )
-            .await
-            {
-                for ui in info_map.values() {
-                    let lid_opt = ui.lid.as_ref().or_else(|| if ui.jid.is_lid() { Some(&ui.jid) } else { None });
-                    let pn_opt = if ui.jid.is_pn() { Some(&ui.jid) } else { None };
-                    if let (Some(l), Some(pn)) = (lid_opt, pn_opt) {
-                        let lu = bare_user_part(&l.user);
-                        let pu = bare_user_part(&pn.user);
-                        if !lu.is_empty() && !pu.is_empty() && pu.chars().all(|c| c.is_ascii_digit()) {
-                            let _ = client.add_lid_pn_mapping(lu, pu, whatsapp_rust::wacore::types::lid_pn::LearningSource::Usync).await;
-                            record_lid_pn_global(lu, pu);
-                            learned_any = true;
-                        }
-                    }
-                    let j_s = ui.jid.to_string();
-                    let l_s = ui.lid.as_ref().map(|j| j.to_string()).unwrap_or_default();
-                    if let Some(vname) = ui.verified_name.as_ref().and_then(|v| v.name.as_deref()) {
-                        if record_pushname_global(&[&j_s, &l_s], vname) {
-                            learned_any = true;
-                        }
-                    }
-                    if let Some(ref uname) = ui.username {
-                        if record_pushname_global(&[&j_s, &l_s], uname.as_str()) {
-                            learned_any = true;
-                        }
-                    }
-                }
-            }
-        }
-        if learned_any && CONNECTION_EPOCH.load(std::sync::atomic::Ordering::Relaxed) == epoch {
-            let mut updated = Vec::new();
-            run_global_name_backfill(Some(&mut updated));
-            save_global_cache_to_disk_throttled(false);
-            if !raw_chat_id.is_empty() {
-                let clean_cid = raw_chat_id.strip_prefix("wa_").unwrap_or(&raw_chat_id).to_string();
-                notify_history_chunk(&clean_cid);
-            }
-            for cid in &updated {
-                notify_history_chunk(cid);
-            }
-            schedule_chats_updated();
-        }
-    });
-
-    0
 }
 
 #[unsafe(no_mangle)]
