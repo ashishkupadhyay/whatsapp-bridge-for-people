@@ -286,6 +286,20 @@ impl AbPropsCache {
             None => fallback,
         }
     }
+
+    /// The server's value for `prop` read as an integer, or `None` when no
+    /// valid value is cached: the prop is not watched, props have not been
+    /// fetched yet, the server did not send it, or it is not a number. Like
+    /// [`get_bool`](Self::get_bool) it substitutes no default, so a caller can
+    /// tell a server value from the registry default. (People local patch.)
+    pub async fn get_server_int(&self, prop: AbProp) -> Option<i64> {
+        self.state
+            .read()
+            .await
+            .props
+            .get(&prop.code)
+            .and_then(|value| value.parse().ok())
+    }
 }
 
 impl Default for AbPropsCache {

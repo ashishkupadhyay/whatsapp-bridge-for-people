@@ -179,6 +179,7 @@ impl<T> LockOrRecover<T> for Mutex<T> {
 /// `Microsoft.Extensions.Logging.LogLevel` (4 = Error).
 const BRIDGE_LOG_ERROR: c_int = 4;
 const BRIDGE_LOG_WARNING: c_int = 3;
+const BRIDGE_LOG_INFO: c_int = 2;
 
 /// Optional C# sink for bridge diagnostics, set by `wa_register_log_callback`.
 /// The string is borrowed for the duration of the call only.
@@ -279,7 +280,7 @@ pub extern "C" fn wa_register_log_callback(callback: extern "C" fn(c_int, *const
 /// Version of the C ABI. C# refuses to start with a bridge that reports a
 /// different value (ARCH-FFI-13). Bump it whenever an export's signature, a
 /// status code or a payload format changes.
-pub const WA_ABI_VERSION: u32 = 2;
+pub const WA_ABI_VERSION: u32 = 3;
 
 /// Status codes shared by command exports and completions. They mirror
 /// `People.Interop.BridgeStatus`; keep the two lists in step.
@@ -296,12 +297,315 @@ pub const WA_ERR_CANCELLED: c_int = 9;
 pub const WA_ERR_PANIC: c_int = 10;
 pub const WA_ERR_NOT_REGISTERED: c_int = 11;
 pub const WA_ERR_BUSY: c_int = 12;
+/// The file is over WhatsApp's limit for the media type it was sent as (UX-CHAT-33).
+pub const WA_ERR_TOO_LARGE: c_int = 13;
 
 /// Largest string the bridge accepts from C# (SEC-FFI-06). WhatsApp caps a
 /// text message at 65,536 characters, so 1 MiB leaves ample room.
 const MAX_INPUT_STRING_BYTES: usize = 1024 * 1024;
 /// Largest file `wa_send_media` reads into memory (WhatsApp's document limit).
 const MAX_UPLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Slowest upload speed a media send waits for before it gives up (128 KiB/s, about 1 Mbit/s).
+/// The upload runs on a blocking HTTP thread that a timeout can't stop, so a timeout shorter
+/// than the transfer only throws away an upload that is still going. Plan-02 stage 2
+/// replaces this with a stall timeout driven by upload progress.
+const MIN_UPLOAD_BYTES_PER_SEC: u64 = 128 * 1024;
+
+/// Time allowed for encrypting and uploading `len` bytes: 30 s plus the transfer time at
+/// `MIN_UPLOAD_BYTES_PER_SEC`.
+fn upload_timeout(len: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(30 + len / MIN_UPLOAD_BYTES_PER_SEC)
+}
+
+/// Files above this size wait for `LARGE_UPLOAD_GATE`, so only one large upload runs at a time.
+const LARGE_UPLOAD_BYTES: u64 = 16 * 1024 * 1024;
+static LARGE_UPLOAD_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+/// Guards creating the staging folder; the first use per process also clears files that a
+/// crash left behind.
+static STAGING_DIR_READY: Mutex<bool> = Mutex::new(false);
+static STAGING_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// Buffer size for reading the source file, writing the staging file and reading it back.
+const STAGING_BUFFER_BYTES: usize = 64 * 1024;
+
+/// Folder for encrypted upload staging files: `<session db>.upload`, next to the session
+/// database in the app's own storage, never `%TEMP%` (SEC-DATA-08). Sign-out deletes it.
+fn upload_staging_dir() -> Option<std::path::PathBuf> {
+    let cache = CACHE_PATH.lock_or_recover().clone()?;
+    let db = cache.strip_suffix(".cache.json")?;
+    Some(std::path::PathBuf::from(format!("{db}.upload")))
+}
+
+/// Deletes its staging file when dropped, on success and on every error path.
+struct StagingFile {
+    path: std::path::PathBuf,
+}
+
+impl Drop for StagingFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Most times one media send transmits its body. The library tries every media host, and again
+/// with fresh credentials after an auth error, sending the whole file each time; without a cap a
+/// file the server keeps refusing is uploaded over and over (Ashish, 2026-12-09: a 302 MB video
+/// used the network for 30 minutes and never sent).
+const MAX_UPLOAD_ATTEMPTS: u32 = 3;
+
+/// Feeds the upload from the encrypted staging file, reopened at the requested offset for each
+/// attempt (host failover and server-driven resume read it more than once).
+struct StagedUploadSource {
+    path: std::path::PathBuf,
+    len: u64,
+    attempts: std::sync::atomic::AtomicU32,
+    started: std::time::Instant,
+}
+
+impl StagedUploadSource {
+    fn new(path: std::path::PathBuf, len: u64) -> Self {
+        Self {
+            path,
+            len,
+            attempts: std::sync::atomic::AtomicU32::new(0),
+            started: std::time::Instant::now(),
+        }
+    }
+}
+
+impl whatsapp_rust::wacore::upload::UploadSource for StagedUploadSource {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn reader_from(&self, offset: u64) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+        use std::io::Seek;
+        let attempt = self.attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if attempt > MAX_UPLOAD_ATTEMPTS {
+            // The library treats a body error as "try the next host", so every remaining
+            // host fails at once and the upload ends with an error.
+            return Err(std::io::Error::other("upload attempt limit reached"));
+        }
+        // Sizes, counts and times only: never the URL, which carries the media auth token.
+        bridge_log(
+            BRIDGE_LOG_INFO,
+            &format!(
+                "wa_send_media: upload attempt {attempt} of {MAX_UPLOAD_ATTEMPTS}, from byte {offset} of {}, {} s after the first",
+                self.len,
+                self.started.elapsed().as_secs()
+            ),
+        );
+        let mut file = std::fs::File::open(&self.path)?;
+        file.seek(std::io::SeekFrom::Start(offset))?;
+        Ok(Box::new(std::io::BufReader::with_capacity(STAGING_BUFFER_BYTES, file)))
+    }
+}
+
+/// Hands `upload_stream` a shared source, so the send can read the attempt count afterwards.
+struct SharedUploadSource(Arc<StagedUploadSource>);
+
+impl whatsapp_rust::wacore::upload::UploadSource for SharedUploadSource {
+    fn len(&self) -> u64 {
+        whatsapp_rust::wacore::upload::UploadSource::len(&*self.0)
+    }
+
+    fn reader_from(&self, offset: u64) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+        whatsapp_rust::wacore::upload::UploadSource::reader_from(&*self.0, offset)
+    }
+}
+
+/// Logs why an upload failed without its message, which can hold the server's response body:
+/// the HTTP status if the server answered, the I/O error kind if the connection failed.
+fn log_upload_failure(
+    err: &(dyn std::error::Error + Send + Sync + 'static),
+    source_attempts: u32,
+    elapsed: std::time::Duration,
+) {
+    let chain = || {
+        std::iter::successors(Some(err as &(dyn std::error::Error + 'static)), |e| e.source())
+    };
+    let cause = if let Some(status) =
+        chain().find_map(|e| e.downcast_ref::<whatsapp_rust::http::HttpStatusError>())
+    {
+        format!("the media server answered HTTP {}", status.status)
+    } else if let Some(io) = chain().find_map(|e| e.downcast_ref::<std::io::Error>()) {
+        format!("connection error ({:?})", io.kind())
+    } else {
+        "no HTTP status".to_string()
+    };
+    bridge_log(
+        BRIDGE_LOG_WARNING,
+        &format!(
+            "wa_send_media upload failed after {source_attempts} attempt(s) and {} s: {cause}",
+            elapsed.as_secs()
+        ),
+    );
+}
+
+/// The real type of a video file. Every video used to be labelled `video/mp4`, so a .mov or
+/// .mkv arrived with the wrong type.
+fn video_mimetype(path: &str) -> &'static str {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".mov") {
+        "video/quicktime"
+    } else if lower.ends_with(".mkv") {
+        "video/x-matroska"
+    } else if lower.ends_with(".webm") {
+        "video/webm"
+    } else if lower.ends_with(".avi") {
+        "video/x-msvideo"
+    } else {
+        "video/mp4"
+    }
+}
+
+/// The real type of an audio file. Every audio file used to be labelled Opus, so an MP3 sent
+/// from the audio picker arrived with the wrong type and wouldn't play.
+fn audio_mimetype(path: &str) -> &'static str {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".mp3") {
+        "audio/mpeg"
+    } else if lower.ends_with(".m4a") || lower.ends_with(".aac") {
+        "audio/mp4"
+    } else if lower.ends_with(".wav") {
+        "audio/wav"
+    } else if lower.ends_with(".flac") {
+        "audio/flac"
+    } else {
+        "audio/ogg; codecs=opus"
+    }
+}
+
+/// WhatsApp's size limits per media type, in bytes (UX-CHAT-33). Serialised as the payload of
+/// `wa_get_media_limits`.
+#[derive(serde::Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+struct MediaLimits {
+    image: u64,
+    video: u64,
+    audio: u64,
+    document: u64,
+}
+
+impl MediaLimits {
+    fn for_type(&self, media_type: MediaType) -> u64 {
+        match media_type {
+            MediaType::Image => self.image,
+            MediaType::Video => self.video,
+            MediaType::Audio => self.audio,
+            _ => self.document,
+        }
+    }
+}
+
+/// Limits used until the server has sent its own (A/B props arrive on every connect). The
+/// registry default for video is 16 MB, but WhatsApp's help pages give 64 MB and a 50 MB video
+/// sent fine in testing, so 64 MB is the floor for video.
+const FALLBACK_IMAGE_LIMIT_MB: i64 = 16;
+const FALLBACK_VIDEO_LIMIT_MB: i64 = 64;
+const FALLBACK_AUDIO_LIMIT_MB: i64 = 16;
+
+/// The server's value in MiB if it sent a sane one, otherwise the fallback, as bytes.
+fn limit_bytes(server_mb: Option<i64>, fallback_mb: i64) -> u64 {
+    let max_mb = (MAX_UPLOAD_BYTES / (1024 * 1024)) as i64;
+    let mb = server_mb.filter(|mb| *mb > 0 && *mb <= max_mb).unwrap_or(fallback_mb);
+    (mb as u64) * 1024 * 1024
+}
+
+async fn media_limits(client: Option<&Client>) -> MediaLimits {
+    use whatsapp_rust::wacore::iq::abprops::web::{
+        DEFAULT_AUDIO_LIMIT_MB, DEFAULT_MEDIA_LIMIT_MB, DEFAULT_VIDEO_LIMIT_MB,
+    };
+    let (image, video, audio) = match client {
+        Some(c) => (
+            c.ab_prop_int(DEFAULT_MEDIA_LIMIT_MB).await,
+            c.ab_prop_int(DEFAULT_VIDEO_LIMIT_MB).await,
+            c.ab_prop_int(DEFAULT_AUDIO_LIMIT_MB).await,
+        ),
+        None => (None, None, None),
+    };
+    MediaLimits {
+        image: limit_bytes(image, FALLBACK_IMAGE_LIMIT_MB),
+        video: limit_bytes(video, FALLBACK_VIDEO_LIMIT_MB),
+        audio: limit_bytes(audio, FALLBACK_AUDIO_LIMIT_MB),
+        document: MAX_UPLOAD_BYTES,
+    }
+}
+
+/// Reports WhatsApp's size limits per media type. Async command; the completion payload is
+/// JSON `{"image","video","audio","document"}` in bytes. Server values are used once they have
+/// arrived, fallbacks before that or with no client, so this never fails for a valid handle.
+#[unsafe(no_mangle)]
+pub extern "C" fn wa_get_media_limits(client_ptr: *mut c_void, request_id: u64) -> c_int {
+    ffi_guard("wa_get_media_limits", WA_ERR_PANIC, || {
+        let Some(state) = (unsafe { bridge_state(client_ptr) }) else { return WA_ERR_INVALID_ARGUMENT };
+        let client_opt = state.client.lock_or_recover().clone();
+        let completion = match Completion::try_new(request_id) {
+            Ok(c) => c,
+            Err(status) => return status,
+        };
+        spawn_request(&state.runtime, completion, async move {
+            let limits = media_limits(client_opt.as_deref()).await;
+            serde_json::to_string(&limits).map_err(|_| WA_ERR_PANIC)
+        });
+        WA_OK
+    })
+}
+
+/// Encrypts `source_path` into a new staging file with constant memory. Returns the file's
+/// guard, the encryption details for `upload_stream`, and the ciphertext length.
+async fn stage_encrypted_upload(
+    source_path: String,
+    media_type: MediaType,
+) -> Result<(StagingFile, whatsapp_rust::wacore::upload::EncryptedMediaInfo, u64), c_int> {
+    let Some(dir) = upload_staging_dir() else {
+        bridge_log(BRIDGE_LOG_WARNING, "wa_send_media: no session folder for the upload staging file");
+        return Err(WA_ERR_IO);
+    };
+    let staged = tokio::task::spawn_blocking(move || {
+        {
+            let mut ready = STAGING_DIR_READY.lock_or_recover();
+            if !*ready {
+                // Staging files from an earlier run are leftovers of a crash; nothing reads them.
+                let _ = std::fs::remove_dir_all(&dir);
+                *ready = true;
+            }
+            // Created every time: sign-out deletes the folder.
+            std::fs::create_dir_all(&dir).map_err(|_| WA_ERR_IO)?;
+        }
+        let n = STAGING_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = dir.join(format!("{}-{n}.enc", std::process::id()));
+        let source = std::fs::File::open(&source_path).map_err(|_| WA_ERR_IO)?;
+        let target = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|_| WA_ERR_IO)?;
+        let guard = StagingFile { path };
+        let mut writer = std::io::BufWriter::with_capacity(STAGING_BUFFER_BYTES, target);
+        let info = whatsapp_rust::wacore::upload::encrypt_media_streaming(
+            std::io::BufReader::with_capacity(STAGING_BUFFER_BYTES, source),
+            &mut writer,
+            media_type,
+        )
+        .map_err(|_| WA_ERR_IO)?;
+        // The file may have grown since the size check.
+        if info.file_length > MAX_UPLOAD_BYTES {
+            return Err(WA_ERR_INVALID_ARGUMENT);
+        }
+        let target = writer.into_inner().map_err(|_| WA_ERR_IO)?;
+        let ciphertext_len = target.metadata().map_err(|_| WA_ERR_IO)?.len();
+        drop(target);
+        Ok((guard, info, ciphertext_len))
+    })
+    .await;
+    match staged {
+        Ok(Ok(staged)) => Ok(staged),
+        Ok(Err(status)) => {
+            bridge_log(BRIDGE_LOG_WARNING, "wa_send_media: could not read or encrypt the file to upload");
+            Err(status)
+        }
+        Err(_) => Err(WA_ERR_PANIC),
+    }
+}
 /// Most commands that may be in flight at once (SEC-FFI-06).
 const MAX_IN_FLIGHT_REQUESTS: usize = 256;
 
@@ -3010,6 +3314,8 @@ pub extern "C" fn wa_clear_session(db_path: *const c_char) -> c_int {
             }
         }
     }
+    // Encrypted upload staging files (see upload_staging_dir); SEC-DATA-14.
+    let _ = std::fs::remove_dir_all(format!("{}.upload", db_path_str));
     0
     })
 }
@@ -3133,6 +3439,12 @@ pub extern "C" fn wa_authenticate_qr(
         let bot = match Bot::builder()
             .with_backend(store)
             .with_device_props(props)
+            // Kept so wa_get_media_limits can read the server's size limits (UX-CHAT-33).
+            .with_watched_ab_props([
+                whatsapp_rust::wacore::iq::abprops::web::DEFAULT_MEDIA_LIMIT_MB,
+                whatsapp_rust::wacore::iq::abprops::web::DEFAULT_VIDEO_LIMIT_MB,
+                whatsapp_rust::wacore::iq::abprops::web::DEFAULT_AUDIO_LIMIT_MB,
+            ])
             .on_qr_code(move |code, _timeout| {
                 let cb = qr_callback;
                 async move {
@@ -6178,19 +6490,34 @@ async fn send_media_task(
     }
     let path_str = path_owned.as_str();
 
-    // SEC-FFI-06: refuse files over WhatsApp's own limit before reading them into memory.
-    match tokio::fs::metadata(path_str).await {
-        Ok(meta) if meta.is_file() && meta.len() <= MAX_UPLOAD_BYTES => {}
+    // SEC-FFI-06: refuse files over WhatsApp's own limit before touching them.
+    let source_len = match tokio::fs::metadata(path_str).await {
+        Ok(meta) if meta.is_file() && meta.len() <= MAX_UPLOAD_BYTES => meta.len(),
+        Ok(meta) if meta.is_file() => {
+            bridge_log(BRIDGE_LOG_WARNING, &format!("wa_send_media: refused a {} byte file, over the document limit", meta.len()));
+            return Err(WA_ERR_TOO_LARGE);
+        }
         Ok(_) => return Err(WA_ERR_INVALID_ARGUMENT),
         Err(_) => return Err(WA_ERR_IO),
-    }
-    let file_data = match tokio::fs::read(path_str).await {
-        Ok(b) => b,
-        Err(_) => {
-            bridge_log(BRIDGE_LOG_WARNING, "wa_send_media: could not read the file to upload");
-            return Err(WA_ERR_IO);
-        }
     };
+
+    let target_media_type = match media_type {
+        0 => MediaType::Image,
+        1 => MediaType::Video,
+        2 => MediaType::Audio,
+        _ => MediaType::Document,
+    };
+
+    // UX-CHAT-33: the app checks this when the file is attached; this is the backstop, so a file
+    // the server would refuse is never uploaded at all.
+    let limit = media_limits(Some(&client_arc)).await.for_type(target_media_type);
+    if source_len > limit {
+        bridge_log(
+            BRIDGE_LOG_WARNING,
+            &format!("wa_send_media: refused a {source_len} byte {target_media_type:?}, over the {limit} byte limit"),
+        );
+        return Err(WA_ERR_TOO_LARGE);
+    }
 
     let lid_mappings = LID_MAPPINGS.lock_or_recover().clone().unwrap_or_default();
     let chat_id_str = canonicalize_chat_id(&raw_chat_id, &lid_mappings);
@@ -6202,14 +6529,7 @@ async fn send_media_task(
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
 
-    let target_media_type = match media_type {
-        0 => MediaType::Image,
-        1 => MediaType::Video,
-        2 => MediaType::Audio,
-        _ => MediaType::Document,
-    };
-
-    let file_len = file_data.len() as u64;
+    let file_len = source_len;
     let actual_filename = file_name_str.or_else(|| {
         std::path::Path::new(path_str)
             .file_name()
@@ -6218,15 +6538,32 @@ async fn send_media_task(
     });
 
     let send_res: Result<_, c_int> = async {
+        // Large files upload one at a time; small ones (photos, voice notes) never wait behind them.
+        let _large_upload_permit = if file_len > LARGE_UPLOAD_BYTES {
+            Some(LARGE_UPLOAD_GATE.acquire().await.map_err(|_| WA_ERR_CANCELLED)?)
+        } else {
+            None
+        };
+
+        // Encrypt from disk into a staging file, then upload from that file, so memory stays at a
+        // few buffers whatever the file size (the old path held the file plus its ciphertext).
+        let (staging_file, info, ciphertext_len) =
+            stage_encrypted_upload(path_owned.clone(), target_media_type).await?;
+        let file_len = info.file_length;
+        let source = Arc::new(StagedUploadSource::new(staging_file.path.clone(), ciphertext_len));
+        let upload_started = std::time::Instant::now();
         let upload_res = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            client_arc.upload(
-                file_data,
-                target_media_type,
-                whatsapp_rust::upload::UploadOptions::default(),
-            ),
+            upload_timeout(file_len),
+            client_arc.upload_stream(SharedUploadSource(Arc::clone(&source)), info, target_media_type),
         )
         .await;
+        // Deletes the staging file. If a timed-out upload thread still has it open, Windows
+        // removes it when that handle closes (Rust opens files with FILE_SHARE_DELETE).
+        drop(staging_file);
+        if let Ok(Err(err)) = &upload_res {
+            let attempts = source.attempts.load(std::sync::atomic::Ordering::Relaxed);
+            log_upload_failure(err.as_ref(), attempts.min(MAX_UPLOAD_ATTEMPTS), upload_started.elapsed());
+        }
         let upload = map_timed("wa_send_media upload", upload_res)?;
 
         let msg = match media_type {
@@ -6254,14 +6591,14 @@ async fn send_media_task(
                 upload,
                 whatsapp_rust::media::VideoOptions {
                     caption: caption_str.clone(),
-                    mimetype: Some("video/mp4".to_string()),
+                    mimetype: Some(video_mimetype(path_str).to_string()),
                     ..Default::default()
                 },
             ),
             2 => whatsapp_rust::media::audio_message(
                 upload,
                 whatsapp_rust::media::AudioOptions {
-                    mimetype: Some("audio/ogg; codecs=opus".to_string()),
+                    mimetype: Some(audio_mimetype(path_str).to_string()),
                     ..Default::default()
                 },
             ),
@@ -7787,6 +8124,130 @@ pub extern "C" fn wa_free_string(s: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_upload_encrypts_to_disk_and_cleans_up() {
+        use std::io::Read;
+        use whatsapp_rust::wacore::upload::UploadSource;
+
+        let dir = std::env::temp_dir().join(format!("wa-bridge-staging-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("session.db");
+        *CACHE_PATH.lock_or_recover() = Some(format!("{}.cache.json", db.display()));
+
+        // 1 MiB + 5 bytes: not block-aligned, and bigger than every staging buffer.
+        let plaintext: Vec<u8> = (0..(1024 * 1024 + 5)).map(|i| (i % 251) as u8).collect();
+        let source = dir.join("video.mp4");
+        std::fs::write(&source, &plaintext).unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (guard, info, ciphertext_len) = rt
+            .block_on(stage_encrypted_upload(source.display().to_string(), MediaType::Video))
+            .unwrap();
+
+        assert_eq!(info.file_length, plaintext.len() as u64);
+        assert_eq!(
+            ciphertext_len,
+            whatsapp_rust::wacore::upload::encrypted_len(plaintext.len()) as u64
+        );
+        assert!(info.streaming_sidecar.is_some(), "video gets a streaming sidecar");
+        assert!(guard.path.starts_with(dir.join("session.db.upload")));
+
+        // The upload source reads the staged ciphertext from any offset.
+        let staged_bytes = std::fs::read(&guard.path).unwrap();
+        let src = StagedUploadSource::new(guard.path.clone(), ciphertext_len);
+        let mut tail = Vec::new();
+        src.reader_from(1000).unwrap().read_to_end(&mut tail).unwrap();
+        assert_eq!(tail, staged_bytes[1000..]);
+
+        // The body is sent at most MAX_UPLOAD_ATTEMPTS times; the next attempt fails at once.
+        for _ in 1..MAX_UPLOAD_ATTEMPTS {
+            src.reader_from(0).unwrap();
+        }
+        assert!(src.reader_from(0).is_err(), "attempts past the cap fail without reading");
+        assert_ne!(&staged_bytes[..64], &plaintext[..64], "staged bytes are ciphertext");
+
+        let staged_path = guard.path.clone();
+        drop(src);
+        drop(guard);
+        assert!(!staged_path.exists(), "dropping the guard deletes the staging file");
+
+        *CACHE_PATH.lock_or_recover() = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Manual memory check: stages a large file (`WA_STAGING_PROBE_MB`, default 400) so the
+    /// process's working set can be watched from outside. Run with `--ignored`.
+    #[test]
+    #[ignore]
+    fn staging_memory_probe() {
+        use std::io::Write;
+        let mb: usize = std::env::var("WA_STAGING_PROBE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(400);
+        let dir = std::env::temp_dir().join(format!("wa-bridge-staging-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        *CACHE_PATH.lock_or_recover() = Some(format!("{}.cache.json", dir.join("session.db").display()));
+        let source = dir.join("big.mp4");
+        {
+            let mut f = std::io::BufWriter::new(std::fs::File::create(&source).unwrap());
+            let chunk = vec![0x5Au8; 1024 * 1024];
+            for _ in 0..mb {
+                f.write_all(&chunk).unwrap();
+            }
+        }
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (guard, info, _) = rt
+            .block_on(stage_encrypted_upload(source.display().to_string(), MediaType::Video))
+            .unwrap();
+        assert_eq!(info.file_length, (mb * 1024 * 1024) as u64);
+        drop(guard);
+        *CACHE_PATH.lock_or_recover() = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn media_limits_prefer_sane_server_values() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(limit_bytes(None, 64), 64 * MIB);
+        assert_eq!(limit_bytes(Some(100), 64), 100 * MIB);
+        assert_eq!(limit_bytes(Some(16), 64), 16 * MIB, "a lower server value wins");
+        assert_eq!(limit_bytes(Some(0), 64), 64 * MIB);
+        assert_eq!(limit_bytes(Some(-5), 64), 64 * MIB);
+        assert_eq!(limit_bytes(Some(1_000_000), 64), 64 * MIB, "above the document limit is not sane");
+
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let limits = rt.block_on(media_limits(None));
+        assert_eq!(limits.video, 64 * MIB);
+        assert_eq!(limits.image, 16 * MIB);
+        assert_eq!(limits.audio, 16 * MIB);
+        assert_eq!(limits.document, MAX_UPLOAD_BYTES);
+        assert_eq!(limits.for_type(MediaType::Video), limits.video);
+        assert_eq!(limits.for_type(MediaType::Document), MAX_UPLOAD_BYTES);
+        assert_eq!(
+            serde_json::to_string(&limits).unwrap(),
+            format!(r#"{{"image":{},"video":{},"audio":{},"document":{}}}"#, 16 * MIB, 64 * MIB, 16 * MIB, MAX_UPLOAD_BYTES)
+        );
+    }
+
+    #[test]
+    fn media_mimetypes_follow_the_extension() {
+        assert_eq!(video_mimetype(r"C:\v\clip.MP4"), "video/mp4");
+        assert_eq!(video_mimetype("clip.mov"), "video/quicktime");
+        assert_eq!(video_mimetype("clip.mkv"), "video/x-matroska");
+        assert_eq!(audio_mimetype("song.mp3"), "audio/mpeg");
+        assert_eq!(audio_mimetype("note.m4a"), "audio/mp4");
+        assert_eq!(audio_mimetype("voice.ogg"), "audio/ogg; codecs=opus");
+    }
+
+    #[test]
+    fn upload_timeout_scales_with_file_size() {
+        // Small files keep the old 30 s budget.
+        assert_eq!(upload_timeout(0).as_secs(), 30);
+        assert_eq!(upload_timeout(100 * 1024).as_secs(), 30);
+        // 300 MiB at 128 KiB/s takes 2400 s; the budget must cover it.
+        assert_eq!(upload_timeout(300 * 1024 * 1024).as_secs(), 30 + 2400);
+        // The 2 GiB maximum still has a finite budget (about 4.6 hours).
+        assert_eq!(upload_timeout(MAX_UPLOAD_BYTES).as_secs(), 30 + 16384);
+    }
 
     #[test]
     fn canonicalize_and_match_handles_prefixes_devices_and_lid_mappings() {
