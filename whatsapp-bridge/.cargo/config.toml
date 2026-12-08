@@ -1,0 +1,8 @@
+# Link the C runtime statically into whatsapp_bridge.dll, so the DLL needs only
+# the Universal CRT that ships with Windows and no separate Visual C++
+# Redistributable (vcruntime140.dll) inside or beside the MSIX package.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

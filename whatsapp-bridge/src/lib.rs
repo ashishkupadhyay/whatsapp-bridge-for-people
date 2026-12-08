@@ -156,6 +156,108 @@ static CHATS_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 static CHATS_FLUSH_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static BRIDGE_RUNTIME: Mutex<Option<Arc<Runtime>>> = Mutex::new(None);
 
+// ---------------------------------------------------------------------------
+// FFI safety net (plan-01 §3; ARCH-FFI-08, ARCH-FFI-15, ARCH-FFI-16).
+// Every `extern "C"` export runs its body inside `ffi_guard`, so a panic is
+// logged and turned into an error value instead of aborting the host process.
+// This needs `panic = "unwind"` in the release profile (Cargo.toml).
+// ---------------------------------------------------------------------------
+
+/// Locks a std mutex and recovers the data if a previous holder panicked,
+/// instead of propagating the poison as a second panic.
+trait LockOrRecover<T> {
+    fn lock_or_recover(&self) -> std::sync::MutexGuard<'_, T>;
+}
+
+impl<T> LockOrRecover<T> for Mutex<T> {
+    fn lock_or_recover(&self) -> std::sync::MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Log level passed to the C# log callback. Values match
+/// `Microsoft.Extensions.Logging.LogLevel` (4 = Error).
+const BRIDGE_LOG_ERROR: c_int = 4;
+
+/// Optional C# sink for bridge diagnostics, set by `wa_register_log_callback`.
+/// The string is borrowed for the duration of the call only.
+static LOG_CALLBACK: Mutex<Option<extern "C" fn(c_int, *const c_char)>> = Mutex::new(None);
+static PANIC_HOOK: std::sync::Once = std::sync::Once::new();
+
+/// Writes a diagnostic line to stderr and, when registered, to the C# logger.
+/// Callers must not pass message text, keys, phone numbers or names (SEC-LOG-01).
+fn bridge_log(level: c_int, message: &str) {
+    eprintln!("{message}");
+    let callback = *LOG_CALLBACK.lock_or_recover();
+    if let Some(callback) = callback {
+        if let Ok(text) = CString::new(message.replace('\0', " ")) {
+            callback(level, text.as_ptr());
+        }
+    }
+}
+
+fn panic_payload_text(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
+/// Installs a process-wide panic hook (once) that reports panics on any
+/// bridge thread, including tokio tasks whose panics never reach an export.
+fn install_panic_hook() {
+    PANIC_HOOK.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let location = info
+                .location()
+                .map(|l| format!("{}:{}", l.file(), l.line()))
+                .unwrap_or_else(|| "unknown location".to_string());
+            let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
+            bridge_log(
+                BRIDGE_LOG_ERROR,
+                &format!(
+                    "Rust panic on thread '{thread}' at {location}: {}",
+                    panic_payload_text(info.payload())
+                ),
+            );
+            previous(info);
+        }));
+    });
+}
+
+/// Runs an export body, catching any panic so it never unwinds into C#.
+/// On panic the panic hook has already logged the details; this adds the
+/// export name and returns `on_panic` (null, -1, 0 for "false", or unit).
+fn ffi_guard<R>(export: &'static str, on_panic: R, body: impl FnOnce() -> R) -> R {
+    install_panic_hook();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        Ok(value) => value,
+        Err(_) => {
+            bridge_log(
+                BRIDGE_LOG_ERROR,
+                &format!("{export}: panic caught at the FFI boundary; returned an error value"),
+            );
+            on_panic
+        }
+    }
+}
+
+/// Registers the C# diagnostics sink. Pass a callback that copies the string
+/// before returning; it may be called from any thread, including tokio
+/// worker threads. Returns 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn wa_register_log_callback(callback: extern "C" fn(c_int, *const c_char)) -> c_int {
+    ffi_guard("wa_register_log_callback", -1, || {
+        install_panic_hook();
+        *LOG_CALLBACK.lock_or_recover() = Some(callback);
+        0
+    })
+}
+
 fn is_valid_push_name_str(raw: &str) -> bool {
     let clean = raw.trim().trim_start_matches('~').trim();
     if clean.is_empty()
@@ -689,8 +791,37 @@ fn spawn_sync_progress_monitor(client: Arc<Client>, conn_epoch: u64) {
     });
 }
 
-fn update_chat_last_message_status(
-    chats_map: &mut HashMap<String, NativeChat>,
+/// Message status codes shared with C# (`People.Core.Models.MessageStatus`):
+/// 0 Sending, 1 Sent, 2 Delivered, 3 Read, 4 Failed.
+/// Mirrors `MessageStatusRules.CanTransition` in People.Core (plan-01 §6, D7).
+/// Status only moves forward; Failed comes only from Sending, and a Failed
+/// message can be retried (Sending) or confirmed by a later ack or receipt.
+/// A plain `>` comparison is wrong because Failed (4) sorts after Read (3).
+fn status_can_transition(from: i32, to: i32) -> bool {
+    const SENDING: i32 = 0;
+    const FAILED: i32 = 4;
+    fn rank(status: i32) -> i32 {
+        match status {
+            0..=3 => status,
+            _ => -1,
+        }
+    }
+    if from == to {
+        return false;
+    }
+    if to == FAILED {
+        return from == SENDING;
+    }
+    if to == SENDING {
+        return from == FAILED;
+    }
+    if from == FAILED {
+        return rank(to) >= 0;
+    }
+    rank(to) > rank(from)
+}
+
+fn update_chat_last_message_status(    chats_map: &mut HashMap<String, NativeChat>,
     chat_candidates: &[String],
     msg_id: &str,
     new_status: i32,
@@ -703,7 +834,7 @@ fn update_chat_last_message_status(
             .any(|cand| !cand.is_empty() && chat_ids_match(k, cand, lid_mappings));
         if key_matches {
             if let Some(ref mut lm) = chat.lastMessage {
-                if lm.id == msg_id && new_status > lm.status {
+                if lm.id == msg_id && status_can_transition(lm.status, new_status) {
                     lm.status = new_status;
                     updated = true;
                 }
@@ -946,12 +1077,12 @@ fn save_global_cache_to_disk_throttled(force: bool) {
             let empty_lids = HashMap::new();
             let empty_contacts = HashMap::new();
 
-            let chats_guard = CHATS.lock().unwrap();
-            let msgs_guard = MESSAGES.lock().unwrap();
-            let push_guard = PUSHNAMES.lock().unwrap();
-            let groups_guard = GROUP_NAMES.lock().unwrap();
-            let lids_guard = LID_MAPPINGS.lock().unwrap();
-            let contacts_guard = CONTACT_NAMES.lock().unwrap();
+            let chats_guard = CHATS.lock_or_recover();
+            let msgs_guard = MESSAGES.lock_or_recover();
+            let push_guard = PUSHNAMES.lock_or_recover();
+            let groups_guard = GROUP_NAMES.lock_or_recover();
+            let lids_guard = LID_MAPPINGS.lock_or_recover();
+            let contacts_guard = CONTACT_NAMES.lock_or_recover();
 
             save_cache_to_disk(
                 path,
@@ -995,7 +1126,7 @@ fn save_cache_to_disk(
     let cn_c = contact_names.clone();
     let mp_c = {
         let empty_params = HashMap::new();
-        let guard = MEDIA_PARAMS.lock().unwrap();
+        let guard = MEDIA_PARAMS.lock_or_recover();
         guard.as_ref().unwrap_or(&empty_params).clone()
     };
 
@@ -1520,7 +1651,7 @@ pub fn chat_ids_match(id1: &str, id2: &str, lid_mappings: &HashMap<String, Strin
 }
 
 pub fn get_chat_candidate_keys(chat_id: &str, lid_mappings: &HashMap<String, String>) -> Vec<String> {
-    let rg = PN_TO_LIDS.lock().unwrap();
+    let rg = PN_TO_LIDS.lock_or_recover();
     get_chat_candidate_keys_with_rev(chat_id, lid_mappings, rg.as_ref())
 }
 
@@ -1911,9 +2042,9 @@ fn backfill_names_in_maps(
 fn collect_lookup_keys_global(raw_id: &str) -> (String, Vec<String>) {
     let empty_lm = HashMap::new();
     let empty_rm = HashMap::new();
-    let lg = LID_MAPPINGS.lock().unwrap();
+    let lg = LID_MAPPINGS.lock_or_recover();
     let lm = lg.as_ref().unwrap_or(&empty_lm);
-    let rg = PN_TO_LIDS.lock().unwrap();
+    let rg = PN_TO_LIDS.lock_or_recover();
     let rm = rg.as_ref().unwrap_or(&empty_rm);
     let canon = canonicalize_chat_id(raw_id.strip_prefix("wa_").unwrap_or(raw_id).trim(), lm);
     let keys = collect_lookup_keys(raw_id, lm, rm);
@@ -1921,7 +2052,7 @@ fn collect_lookup_keys_global(raw_id: &str) -> (String, Vec<String>) {
 }
 
 fn canonicalize_chat_id_global(raw_id: &str) -> String {
-    let lg = LID_MAPPINGS.lock().unwrap();
+    let lg = LID_MAPPINGS.lock_or_recover();
     let empty = HashMap::new();
     canonicalize_chat_id(raw_id, lg.as_ref().unwrap_or(&empty))
 }
@@ -1932,10 +2063,10 @@ fn run_global_name_backfill(updated_chat_ids: Option<&mut Vec<String>>) {
     let lid_mappings = LID_MAPPINGS.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
     let rev_lids = PN_TO_LIDS.lock().ok().and_then(|g| g.clone()).unwrap_or_else(|| build_reverse_lid_index(&lid_mappings));
 
-    let mut chats_guard = CHATS.lock().unwrap();
+    let mut chats_guard = CHATS.lock_or_recover();
     let mut empty_chats = HashMap::new();
     let chats_map = chats_guard.as_mut().unwrap_or(&mut empty_chats);
-    let mut msgs_guard = MESSAGES.lock().unwrap();
+    let mut msgs_guard = MESSAGES.lock_or_recover();
     let mut empty_msgs = HashMap::new();
     let msgs_map = msgs_guard.as_mut().unwrap_or(&mut empty_msgs);
 
@@ -1972,9 +2103,9 @@ fn enrich_native_messages_from_globals(msgs: &mut [NativeMessage]) {
     {
         let empty_lm = HashMap::new();
         let empty_rm = HashMap::new();
-        let lg = LID_MAPPINGS.lock().unwrap();
+        let lg = LID_MAPPINGS.lock_or_recover();
         let lm = lg.as_ref().unwrap_or(&empty_lm);
-        let rg = PN_TO_LIDS.lock().unwrap();
+        let rg = PN_TO_LIDS.lock_or_recover();
         let rm = rg.as_ref().unwrap_or(&empty_rm);
         for id in &unique_ids {
             if id.ends_with("@lid") {
@@ -1989,8 +2120,8 @@ fn enrich_native_messages_from_globals(msgs: &mut [NativeMessage]) {
 
     let mut resolved_by_id: HashMap<String, String> = HashMap::with_capacity(unique_ids.len());
     {
-        let cn_guard = CONTACT_NAMES.lock().unwrap();
-        let pn_guard = PUSHNAMES.lock().unwrap();
+        let cn_guard = CONTACT_NAMES.lock_or_recover();
+        let pn_guard = PUSHNAMES.lock_or_recover();
         let empty = HashMap::new();
         let cn_map = cn_guard.as_ref().unwrap_or(&empty);
         let pn_map = pn_guard.as_ref().unwrap_or(&empty);
@@ -2308,7 +2439,7 @@ fn process_single_conversation(
             }
 
             if let Some(dp) = extracted.download_params {
-                let mut mp_guard = MEDIA_PARAMS.lock().unwrap();
+                let mut mp_guard = MEDIA_PARAMS.lock_or_recover();
                 let mp = mp_guard.get_or_insert_with(HashMap::new);
                 mp.insert(msg_id.clone(), dp);
             }
@@ -2547,6 +2678,7 @@ fn process_single_conversation(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wa_create_client() -> *mut c_void {
+    ffi_guard("wa_create_client", std::ptr::null_mut(), || {
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -2565,10 +2697,12 @@ pub extern "C" fn wa_create_client() -> *mut c_void {
     });
 
     Box::into_raw(state) as *mut c_void
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wa_is_authenticated(db_path: *const c_char) -> c_int {
+    ffi_guard("wa_is_authenticated", 0, || {
     let db_path_str = if db_path.is_null() {
         "whatsapp_session.db".to_string()
     } else {
@@ -2617,10 +2751,12 @@ pub extern "C" fn wa_is_authenticated(db_path: *const c_char) -> c_int {
         libsqlite3_sys::sqlite3_close(db);
         is_auth
     }
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wa_clear_session(db_path: *const c_char) -> c_int {
+    ffi_guard("wa_clear_session", -1, || {
     CONNECTION_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     NEEDS_SAVE_DISK.store(false, std::sync::atomic::Ordering::SeqCst);
     for _ in 0..30 {
@@ -2688,10 +2824,12 @@ pub extern "C" fn wa_clear_session(db_path: *const c_char) -> c_int {
         }
     }
     0
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wa_load_cache(db_path: *const c_char) -> c_int {
+    ffi_guard("wa_load_cache", -1, || {
     let db_path_str = if db_path.is_null() {
         "whatsapp_session.db".to_string()
     } else {
@@ -2702,6 +2840,7 @@ pub extern "C" fn wa_load_cache(db_path: *const c_char) -> c_int {
     let cache_path = format!("{}.cache.json", db_path_str);
     load_cache_from_disk(&cache_path, false);
     0
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -2712,6 +2851,7 @@ pub extern "C" fn wa_authenticate_qr(
     success_callback: extern "C" fn(),
     error_callback: extern "C" fn(*const c_char),
 ) -> c_int {
+    ffi_guard("wa_authenticate_qr", -1, || {
     if client_ptr.is_null() {
         return -1;
     }
@@ -2884,7 +3024,7 @@ pub extern "C" fn wa_authenticate_qr(
                         run_global_name_backfill(None);
 
                         let lid_mappings = {
-                            let g = LID_MAPPINGS.lock().unwrap();
+                            let g = LID_MAPPINGS.lock_or_recover();
                             g.clone().unwrap_or_default()
                         };
 
@@ -2910,13 +3050,13 @@ pub extern "C" fn wa_authenticate_qr(
                             }
 
                             {
-                                let mut gn_guard = GROUP_NAMES.lock().unwrap();
+                                let mut gn_guard = GROUP_NAMES.lock_or_recover();
                                 let gn_map = gn_guard.get_or_insert_with(HashMap::new);
                                 gn_map.extend(gmap.clone());
                             }
 
                             {
-                                let mut chats_guard = CHATS.lock().unwrap();
+                                let mut chats_guard = CHATS.lock_or_recover();
                                 let chats_map = chats_guard.get_or_insert_with(HashMap::new);
 
                                 for (gid, subject) in &gmap {
@@ -3000,7 +3140,7 @@ pub extern "C" fn wa_authenticate_qr(
 
                             // Proactively batch-fetch group profile pictures for groups missing a pictureUrl
                             let missing_group_jids: Vec<(String, Jid)> = {
-                                let guard = CHATS.lock().unwrap();
+                                let guard = CHATS.lock_or_recover();
                                 guard
                                     .as_ref()
                                     .map(|map| {
@@ -3201,9 +3341,9 @@ pub extern "C" fn wa_authenticate_qr(
                                 };
 
                                 if !lid_slice.is_empty() || !ic_slice.is_empty() {
-                                    let mut lid_guard = LID_MAPPINGS.lock().unwrap();
+                                    let mut lid_guard = LID_MAPPINGS.lock_or_recover();
                                     let lid_map = lid_guard.get_or_insert_with(HashMap::new);
-                                    let mut rev_guard = PN_TO_LIDS.lock().unwrap();
+                                    let mut rev_guard = PN_TO_LIDS.lock_or_recover();
                                     let rev_map = rev_guard.get_or_insert_with(HashMap::new);
                                     for m in lid_slice {
                                         if let (Some(pn), Some(lid)) = (&m.pn_jid, &m.lid_jid) {
@@ -3218,7 +3358,7 @@ pub extern "C" fn wa_authenticate_qr(
                                 }
 
                                 if !ic_slice.is_empty() {
-                                    let mut cn_guard = CONTACT_NAMES.lock().unwrap();
+                                    let mut cn_guard = CONTACT_NAMES.lock_or_recover();
                                     let cn_map = cn_guard.get_or_insert_with(HashMap::new);
                                     for ic in ic_slice {
                                         let name = ic.full_name.as_deref()
@@ -3246,11 +3386,11 @@ pub extern "C" fn wa_authenticate_qr(
                                     }
                                 }
 
-                                let lid_mappings = LID_MAPPINGS.lock().unwrap().clone().unwrap_or_default();
-                                let rev_lids = PN_TO_LIDS.lock().unwrap().clone().unwrap_or_default();
+                                let lid_mappings = LID_MAPPINGS.lock_or_recover().clone().unwrap_or_default();
+                                let rev_lids = PN_TO_LIDS.lock_or_recover().clone().unwrap_or_default();
 
                                 if !pn_slice.is_empty() {
-                                    let mut pn_guard = PUSHNAMES.lock().unwrap();
+                                    let mut pn_guard = PUSHNAMES.lock_or_recover();
                                     let pn_map = pn_guard.get_or_insert_with(HashMap::new);
                                     for p in pn_slice {
                                         if let (Some(id), Some(name)) = (&p.id, &p.pushname) {
@@ -3259,16 +3399,16 @@ pub extern "C" fn wa_authenticate_qr(
                                     }
                                 }
 
-                                let contact_names = CONTACT_NAMES.lock().unwrap().clone().unwrap_or_default();
-                                let pushnames = PUSHNAMES.lock().unwrap().clone().unwrap_or_default();
-                                let group_names = GROUP_NAMES.lock().unwrap().clone().unwrap_or_default();
+                                let contact_names = CONTACT_NAMES.lock_or_recover().clone().unwrap_or_default();
+                                let pushnames = PUSHNAMES.lock_or_recover().clone().unwrap_or_default();
+                                let group_names = GROUP_NAMES.lock_or_recover().clone().unwrap_or_default();
 
                                 let mut updated_chats: Vec<String> = Vec::new();
                                 {
-                                    let mut chats_guard = CHATS.lock().unwrap();
+                                    let mut chats_guard = CHATS.lock_or_recover();
                                     let chats_map = chats_guard.get_or_insert_with(HashMap::new);
 
-                                    let mut msgs_guard = MESSAGES.lock().unwrap();
+                                    let mut msgs_guard = MESSAGES.lock_or_recover();
                                     let msgs_map = msgs_guard.get_or_insert_with(HashMap::new);
 
                                     for conv in convs_slice {
@@ -3331,7 +3471,7 @@ pub extern "C" fn wa_authenticate_qr(
 
                                 if let Some(n) = name {
                                     {
-                                        let mut cn_guard = CONTACT_NAMES.lock().unwrap();
+                                        let mut cn_guard = CONTACT_NAMES.lock_or_recover();
                                         let cn_map = cn_guard.get_or_insert_with(HashMap::new);
                                         cn_map.insert(jid_str.clone(), n.to_string());
                                         let user = bare_user_part(&jid_str);
@@ -3426,7 +3566,7 @@ pub extern "C" fn wa_authenticate_qr(
                                         let lid_mappings = LID_MAPPINGS.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
                                         let rev_lids = PN_TO_LIDS.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
                                         {
-                                            let mut pn_guard = PUSHNAMES.lock().unwrap();
+                                            let mut pn_guard = PUSHNAMES.lock_or_recover();
                                             let pn_map = pn_guard.get_or_insert_with(HashMap::new);
                                             insert_pushname_expanded_with_rev(pn_map, &jid_str, trimmed, &lid_mappings, Some(&rev_lids));
                                         }
@@ -3620,7 +3760,7 @@ pub extern "C" fn wa_authenticate_qr(
                                 }
 
                                 let lid_mappings = {
-                                    let g = LID_MAPPINGS.lock().unwrap();
+                                    let g = LID_MAPPINGS.lock_or_recover();
                                     g.clone().unwrap_or_default()
                                 };
                                 let chat_id = canonicalize_chat_id(&raw_chat, &lid_mappings);
@@ -3734,7 +3874,7 @@ pub extern "C" fn wa_authenticate_qr(
                                                     let canon_k = canonicalize_chat_id(k, &lid_mappings);
                                                     for m in list.iter_mut() {
                                                         if m.isOutgoing && r.message_ids.iter().any(|mid| mid.as_str() == m.id.as_str()) {
-                                                            if m.status < target_status {
+                                                            if status_can_transition(m.status, target_status) {
                                                                 m.status = target_status;
                                                                 changed = true;
                                                                 let mut um = m.clone();
@@ -3765,7 +3905,7 @@ pub extern "C" fn wa_authenticate_qr(
                                                 } else {
                                                     for (_ck, chat) in chats_map.iter_mut() {
                                                         if let Some(ref mut lm) = chat.lastMessage {
-                                                            if lm.isOutgoing && lm.id == mid_str && lm.status < target_status {
+                                                            if lm.isOutgoing && lm.id == mid_str && status_can_transition(lm.status, target_status) {
                                                                 lm.status = target_status;
                                                                 changed = true;
                                                             }
@@ -3801,7 +3941,7 @@ pub extern "C" fn wa_authenticate_qr(
                             Event::MarkChatAsReadUpdate(u) => {
                                 let raw_chat = u.jid.to_string();
                                 let lid_mappings = {
-                                    let g = LID_MAPPINGS.lock().unwrap();
+                                    let g = LID_MAPPINGS.lock_or_recover();
                                     g.clone().unwrap_or_default()
                                 };
                                 let chat_id = canonicalize_chat_id(&raw_chat, &lid_mappings);
@@ -3865,7 +4005,7 @@ pub extern "C" fn wa_authenticate_qr(
                                             for (_k, list) in msgs_map.iter_mut() {
                                                 for m in list.iter_mut() {
                                                     if m.isOutgoing && m.id == ack.id {
-                                                        if m.status < 1 {
+                                                        if status_can_transition(m.status, 1) {
                                                             m.status = 1;
                                                             acked_msg = Some(m.clone());
                                                         }
@@ -3878,7 +4018,7 @@ pub extern "C" fn wa_authenticate_qr(
                                         if let Some(ref mut chats_map) = *chats_guard {
                                             for (_ck, chat) in chats_map.iter_mut() {
                                                 if let Some(ref mut lm) = chat.lastMessage {
-                                                    if lm.isOutgoing && lm.id == ack.id && lm.status < 1 {
+                                                    if lm.isOutgoing && lm.id == ack.id && status_can_transition(lm.status, 1) {
                                                         lm.status = 1;
                                                         chat_changed = true;
                                                         if acked_msg.is_none() {
@@ -4088,7 +4228,7 @@ pub extern "C" fn wa_authenticate_qr(
                             let emoji = rm.text.as_deref().unwrap_or("").trim();
                             if let Some(tid) = target_id {
                                 let lid_mappings = {
-                                    let g = LID_MAPPINGS.lock().unwrap();
+                                    let g = LID_MAPPINGS.lock_or_recover();
                                     g.clone().unwrap_or_default()
                                 };
                                 let raw_sender_jid = ctx.info.source.sender.to_string();
@@ -4119,11 +4259,11 @@ pub extern "C" fn wa_authenticate_qr(
                                     Some("You".to_string())
                                 } else {
                                     let contact_names = {
-                                        let guard = CONTACT_NAMES.lock().unwrap();
+                                        let guard = CONTACT_NAMES.lock_or_recover();
                                         guard.clone().unwrap_or_default()
                                     };
                                     let pushnames = {
-                                        let guard = PUSHNAMES.lock().unwrap();
+                                        let guard = PUSHNAMES.lock_or_recover();
                                         guard.clone().unwrap_or_default()
                                     };
                                     let pn_str = early_pn.as_deref().unwrap_or("");
@@ -4249,13 +4389,13 @@ pub extern "C" fn wa_authenticate_qr(
                         }
 
                         if let Some(dp) = extracted.download_params {
-                            let mut mp_guard = MEDIA_PARAMS.lock().unwrap();
+                            let mut mp_guard = MEDIA_PARAMS.lock_or_recover();
                             let mp = mp_guard.get_or_insert_with(HashMap::new);
                             mp.insert(ctx.info.id.to_string(), dp);
                         }
 
                         let mut lid_mappings = {
-                            let g = LID_MAPPINGS.lock().unwrap();
+                            let g = LID_MAPPINGS.lock_or_recover();
                             g.clone().unwrap_or_default()
                         };
 
@@ -4305,7 +4445,7 @@ pub extern "C" fn wa_authenticate_qr(
                         }
 
                         let contact_names = {
-                            let g = CONTACT_NAMES.lock().unwrap();
+                            let g = CONTACT_NAMES.lock_or_recover();
                             g.clone().unwrap_or_default()
                         };
 
@@ -4452,12 +4592,12 @@ pub extern "C" fn wa_authenticate_qr(
                         }
 
                         let pushnames = {
-                            let pn_guard = PUSHNAMES.lock().unwrap();
+                            let pn_guard = PUSHNAMES.lock_or_recover();
                             pn_guard.clone().unwrap_or_default()
                         };
 
                         let group_names = {
-                            let gn_guard = GROUP_NAMES.lock().unwrap();
+                            let gn_guard = GROUP_NAMES.lock_or_recover();
                             gn_guard.clone().unwrap_or_default()
                         };
 
@@ -4502,7 +4642,7 @@ pub extern "C" fn wa_authenticate_qr(
                                 3
                             } else {
                                 let pending_status = {
-                                    let pr_guard = PENDING_RECEIPTS.lock().unwrap();
+                                    let pr_guard = PENDING_RECEIPTS.lock_or_recover();
                                     pr_guard.as_ref().and_then(|m| m.get(&msg_id).copied()).unwrap_or(1)
                                 };
                                 pending_status
@@ -4612,7 +4752,7 @@ pub extern "C" fn wa_authenticate_qr(
 
                         // Add to messages map
                         {
-                            let mut msgs_guard = MESSAGES.lock().unwrap();
+                            let mut msgs_guard = MESSAGES.lock_or_recover();
                             let msgs_map = msgs_guard.get_or_insert_with(HashMap::new);
                             let list = msgs_map.entry(target_key.clone()).or_default();
                             if is_edit {
@@ -4651,7 +4791,7 @@ pub extern "C" fn wa_authenticate_qr(
                                 }
                             } else {
                                 if let Some(pos) = list.iter().position(|m| m.id == msg_id) {
-                                    if list[pos].status < native_msg.status {
+                                    if status_can_transition(list[pos].status, native_msg.status) {
                                         list[pos].status = native_msg.status;
                                     }
                                     if should_upgrade_name(&list[pos].senderName, &native_msg.senderName)
@@ -4668,7 +4808,7 @@ pub extern "C" fn wa_authenticate_qr(
 
                         // Update chats map
                         {
-                            let mut chats_guard = CHATS.lock().unwrap();
+                            let mut chats_guard = CHATS.lock_or_recover();
                             let chats_map = chats_guard.get_or_insert_with(HashMap::new);
                             let user_digits = target_key.split('@').next().unwrap_or("").split(':').next().unwrap_or("");
 
@@ -4692,7 +4832,7 @@ pub extern "C" fn wa_authenticate_qr(
                             });
 
                             if let Some(ref existing_lm) = entry.lastMessage {
-                                if existing_lm.id == native_msg.id && existing_lm.status > native_msg.status {
+                                if existing_lm.id == native_msg.id && !status_can_transition(existing_lm.status, native_msg.status) {
                                     native_msg.status = existing_lm.status;
                                 }
                             }
@@ -4705,7 +4845,7 @@ pub extern "C" fn wa_authenticate_qr(
                             }
 
                             if learned_lid {
-                                let mut msgs_guard = MESSAGES.lock().unwrap();
+                                let mut msgs_guard = MESSAGES.lock_or_recover();
                                 if let Some(msgs_map) = msgs_guard.as_mut() {
                                     migrate_lid_entries(chats_map, msgs_map, &lid_mappings, &contact_names, &pushnames);
                                 }
@@ -4786,10 +4926,12 @@ pub extern "C" fn wa_authenticate_qr(
     }
 
     0
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wa_is_client_ready(client_ptr: *mut c_void) -> c_int {
+    ffi_guard("wa_is_client_ready", 0, || {
     if client_ptr.is_null() {
         return 0;
     }
@@ -4804,10 +4946,12 @@ pub extern "C" fn wa_is_client_ready(client_ptr: *mut c_void) -> c_int {
         }
         Err(_) => 0,
     }
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wa_is_runner_alive(client_ptr: *mut c_void) -> c_int {
+    ffi_guard("wa_is_runner_alive", 0, || {
     if client_ptr.is_null() {
         return 0;
     }
@@ -4819,16 +4963,18 @@ pub extern "C" fn wa_is_runner_alive(client_ptr: *mut c_void) -> c_int {
         },
         Err(_) => 0,
     }
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wa_get_chats(_client_ptr: *mut c_void) -> *mut c_char {
+    ffi_guard("wa_get_chats", std::ptr::null_mut(), || {
     let mut chats_vec: Vec<NativeChat> = {
-        let mut guard = CHATS.lock().unwrap();
+        let mut guard = CHATS.lock_or_recover();
         let map = guard.get_or_insert_with(HashMap::new);
 
         let group_names = {
-            let gn_guard = GROUP_NAMES.lock().unwrap();
+            let gn_guard = GROUP_NAMES.lock_or_recover();
             gn_guard.clone().unwrap_or_default()
         };
         for (gid, chat) in map.iter_mut() {
@@ -4865,6 +5011,7 @@ pub extern "C" fn wa_get_chats(_client_ptr: *mut c_void) -> *mut c_char {
 
     let json = serde_json::to_string(&chats_vec).unwrap_or_else(|_| "[]".to_string());
     CString::new(json).unwrap_or_else(|_| CString::new("[]").unwrap()).into_raw()
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -4872,6 +5019,7 @@ pub extern "C" fn wa_mark_chat_read(
     client_ptr: *mut c_void,
     chat_id: *const c_char,
 ) -> c_int {
+    ffi_guard("wa_mark_chat_read", -1, || {
     if chat_id.is_null() {
         return -1;
     }
@@ -4882,7 +5030,7 @@ pub extern "C" fn wa_mark_chat_read(
     };
 
     let lid_mappings = {
-        let g = LID_MAPPINGS.lock().unwrap();
+        let g = LID_MAPPINGS.lock_or_recover();
         g.clone().unwrap_or_default()
     };
     let clean_id = canonicalize_chat_id(&raw_chat_id, &lid_mappings);
@@ -4923,7 +5071,7 @@ pub extern "C" fn wa_mark_chat_read(
             };
 
             let (unread_msg_ids, max_ts): (Vec<String>, i64) = {
-                let msgs_guard = MESSAGES.lock().unwrap();
+                let msgs_guard = MESSAGES.lock_or_recover();
                 let mut ids = Vec::new();
                 let mut max_timestamp = 0i64;
                 if let Some(ref msgs_map) = *msgs_guard {
@@ -4952,7 +5100,7 @@ pub extern "C" fn wa_mark_chat_read(
                 if clean_jid_str.ends_with("@s.whatsapp.net") {
                     find_lids_for_pn_global(u).into_iter().next().map(|l| format!("{}@lid", l))
                 } else if clean_jid_str.ends_with("@lid") {
-                    let lg = LID_MAPPINGS.lock().unwrap();
+                    let lg = LID_MAPPINGS.lock_or_recover();
                     lg.as_ref().and_then(|lm| lm.get(u)).map(|p| format!("{}@s.whatsapp.net", bare_user_part(p)))
                 } else {
                     None
@@ -4987,13 +5135,15 @@ pub extern "C" fn wa_mark_chat_read(
     }
 
     0
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wa_get_contacts(_client_ptr: *mut c_void) -> *mut c_char {
+    ffi_guard("wa_get_contacts", std::ptr::null_mut(), || {
     let lid_mappings = LID_MAPPINGS.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
     let contacts_vec: Vec<NativeContact> = {
-        let cn_guard = CONTACT_NAMES.lock().unwrap();
+        let cn_guard = CONTACT_NAMES.lock_or_recover();
         let map = cn_guard.as_ref().cloned().unwrap_or_default();
         let mut list = Vec::new();
         let mut seen = HashSet::new();
@@ -5028,10 +5178,12 @@ pub extern "C" fn wa_get_contacts(_client_ptr: *mut c_void) -> *mut c_char {
     };
     let json = serde_json::to_string(&contacts_vec).unwrap_or_else(|_| "[]".to_string());
     CString::new(json).unwrap_or_else(|_| CString::new("[]").unwrap()).into_raw()
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wa_get_contact_name(chat_id: *const c_char) -> *mut c_char {
+    ffi_guard("wa_get_contact_name", std::ptr::null_mut(), || {
     if chat_id.is_null() {
         return std::ptr::null_mut();
     }
@@ -5048,10 +5200,12 @@ pub extern "C" fn wa_get_contact_name(chat_id: *const c_char) -> *mut c_char {
         }
     }
     std::ptr::null_mut()
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wa_get_push_name(chat_id: *const c_char) -> *mut c_char {
+    ffi_guard("wa_get_push_name", std::ptr::null_mut(), || {
     if chat_id.is_null() {
         return std::ptr::null_mut();
     }
@@ -5068,10 +5222,12 @@ pub extern "C" fn wa_get_push_name(chat_id: *const c_char) -> *mut c_char {
         }
     }
     std::ptr::null_mut()
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wa_get_phone_number(chat_id: *const c_char) -> *mut c_char {
+    ffi_guard("wa_get_phone_number", std::ptr::null_mut(), || {
     if chat_id.is_null() {
         return std::ptr::null_mut();
     }
@@ -5091,17 +5247,19 @@ pub extern "C" fn wa_get_phone_number(chat_id: *const c_char) -> *mut c_char {
         }
     }
     std::ptr::null_mut()
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wa_subscribe_presence(client_ptr: *mut c_void, chat_id: *const c_char) -> c_int {
+    ffi_guard("wa_subscribe_presence", -1, || {
     if client_ptr.is_null() || chat_id.is_null() {
         return -1;
     }
     let raw = unsafe { CStr::from_ptr(chat_id) }.to_string_lossy();
     let clean = raw.strip_prefix("wa_").unwrap_or(&raw);
     let (canon, alt_jid): (String, Option<Jid>) = {
-        let lg = LID_MAPPINGS.lock().unwrap();
+        let lg = LID_MAPPINGS.lock_or_recover();
         let empty = HashMap::new();
         let lm = lg.as_ref().unwrap_or(&empty);
         let canon = canonicalize_chat_id(clean, lm);
@@ -5151,10 +5309,12 @@ pub extern "C" fn wa_subscribe_presence(client_ptr: *mut c_void, chat_id: *const
         }
     });
     0
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wa_get_messages(_client_ptr: *mut c_void, chat_id: *const c_char) -> *mut c_char {
+    ffi_guard("wa_get_messages", std::ptr::null_mut(), || {
     if chat_id.is_null() {
         return CString::new("[]").unwrap().into_raw();
     }
@@ -5163,6 +5323,7 @@ pub extern "C" fn wa_get_messages(_client_ptr: *mut c_void, chat_id: *const c_ch
         Err(_) => return CString::new("[]").unwrap().into_raw(),
     };
     get_messages_paginated_impl(raw_chat_id, 0, i32::MAX, None)
+    })
 }
 
 /// Returns messages for a chat, paginated.
@@ -5174,14 +5335,14 @@ fn get_messages_paginated_impl(raw_chat_id: &str, before_ts: i64, limit: c_int, 
 
     // Snapshot candidate keys in O(1) without cloning the full 20k+ LID_MAPPINGS HashMap
     let candidates: Vec<String> = {
-        let lg = LID_MAPPINGS.lock().unwrap();
-        let rg = PN_TO_LIDS.lock().unwrap();
+        let lg = LID_MAPPINGS.lock_or_recover();
+        let rg = PN_TO_LIDS.lock_or_recover();
         let empty = HashMap::new();
         get_chat_candidate_keys_with_rev(raw_chat_id, lg.as_ref().unwrap_or(&empty), rg.as_ref())
     };
 
     let mut msgs_vec: Vec<NativeMessage> = {
-        let guard = MESSAGES.lock().unwrap();
+        let guard = MESSAGES.lock_or_recover();
         if let Some(map) = guard.as_ref() {
             let mut refs: Vec<&NativeMessage> = Vec::new();
             let mut matched = false;
@@ -5192,7 +5353,7 @@ fn get_messages_paginated_impl(raw_chat_id: &str, before_ts: i64, limit: c_int, 
                 }
             }
             if !matched {
-                let lg = LID_MAPPINGS.lock().unwrap();
+                let lg = LID_MAPPINGS.lock_or_recover();
                 let empty = HashMap::new();
                 let lid_ref = lg.as_ref().unwrap_or(&empty);
                 for (k, list) in map.iter() {
@@ -5238,6 +5399,7 @@ pub extern "C" fn wa_get_messages_paginated(
     before_ts: i64,
     limit: c_int,
 ) -> *mut c_char {
+    ffi_guard("wa_get_messages_paginated", std::ptr::null_mut(), || {
     if chat_id.is_null() {
         return CString::new("[]").unwrap().into_raw();
     }
@@ -5246,6 +5408,7 @@ pub extern "C" fn wa_get_messages_paginated(
         Err(_) => return CString::new("[]").unwrap().into_raw(),
     };
     get_messages_paginated_impl(raw_chat_id, before_ts, limit, None)
+    })
 }
 
 /// Paginate messages strictly before `before_ts` / `exclude_id` (handles same-second timestamp ties).
@@ -5257,6 +5420,7 @@ pub extern "C" fn wa_get_messages_paginated_before(
     exclude_id: *const c_char,
     limit: c_int,
 ) -> *mut c_char {
+    ffi_guard("wa_get_messages_paginated_before", std::ptr::null_mut(), || {
     if chat_id.is_null() {
         return CString::new("[]").unwrap().into_raw();
     }
@@ -5270,6 +5434,7 @@ pub extern "C" fn wa_get_messages_paginated_before(
         unsafe { CStr::from_ptr(exclude_id) }.to_str().ok()
     };
     get_messages_paginated_impl(raw_chat_id, before_ts, limit, ex_opt)
+    })
 }
 
 /// Returns the total count of locally-cached messages for a chat.
@@ -5278,6 +5443,7 @@ pub extern "C" fn wa_get_message_count(
     _client_ptr: *mut c_void,
     chat_id: *const c_char,
 ) -> c_int {
+    ffi_guard("wa_get_message_count", 0, || {
     if chat_id.is_null() {
         return 0;
     }
@@ -5287,12 +5453,12 @@ pub extern "C" fn wa_get_message_count(
     };
 
     let candidates = {
-        let lg = LID_MAPPINGS.lock().unwrap();
-        let rg = PN_TO_LIDS.lock().unwrap();
+        let lg = LID_MAPPINGS.lock_or_recover();
+        let rg = PN_TO_LIDS.lock_or_recover();
         let empty = HashMap::new();
         get_chat_candidate_keys_with_rev(raw_chat_id, lg.as_ref().unwrap_or(&empty), rg.as_ref())
     };
-    let guard = MESSAGES.lock().unwrap();
+    let guard = MESSAGES.lock_or_recover();
     if let Some(map) = guard.as_ref() {
         let mut count = 0;
         let mut seen = HashSet::new();
@@ -5308,7 +5474,7 @@ pub extern "C" fn wa_get_message_count(
             }
         }
         if !matched {
-            let lg = LID_MAPPINGS.lock().unwrap();
+            let lg = LID_MAPPINGS.lock_or_recover();
             let empty = HashMap::new();
             let lid_ref = lg.as_ref().unwrap_or(&empty);
             for (k, list) in map.iter() {
@@ -5325,10 +5491,12 @@ pub extern "C" fn wa_get_message_count(
     } else {
         0
     }
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wa_is_self_chat(client_ptr: *mut c_void, chat_id: *const c_char) -> c_int {
+    ffi_guard("wa_is_self_chat", 0, || {
     if client_ptr.is_null() || chat_id.is_null() {
         return 0;
     }
@@ -5337,7 +5505,7 @@ pub extern "C" fn wa_is_self_chat(client_ptr: *mut c_void, chat_id: *const c_cha
         Ok(s) => s,
         Err(_) => return 0,
     };
-    let lid_mappings = LID_MAPPINGS.lock().unwrap().clone().unwrap_or_default();
+    let lid_mappings = LID_MAPPINGS.lock_or_recover().clone().unwrap_or_default();
     let chat_id_str = canonicalize_chat_id(raw_chat_id, &lid_mappings);
     let jid: Jid = match chat_id_str.parse() {
         Ok(j) => j,
@@ -5355,6 +5523,7 @@ pub extern "C" fn wa_is_self_chat(client_ptr: *mut c_void, chat_id: *const c_cha
         }
     }
     0
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -5366,6 +5535,7 @@ pub extern "C" fn wa_send_message(
     quoted_text: *const c_char,
     quoted_sender: *const c_char,
 ) -> *mut c_char {
+    ffi_guard("wa_send_message", std::ptr::null_mut(), || {
     if client_ptr.is_null() || chat_id.is_null() || text.is_null() {
         return std::ptr::null_mut();
     }
@@ -5380,7 +5550,7 @@ pub extern "C" fn wa_send_message(
         Err(_) => return std::ptr::null_mut(),
     };
 
-    let lid_mappings = LID_MAPPINGS.lock().unwrap().clone().unwrap_or_default();
+    let lid_mappings = LID_MAPPINGS.lock_or_recover().clone().unwrap_or_default();
     let chat_id_str = canonicalize_chat_id(raw_chat_id, &lid_mappings);
 
     let jid: Result<Jid, _> = chat_id_str.parse();
@@ -5432,7 +5602,7 @@ pub extern "C" fn wa_send_message(
             .or_else(|| client_arc.lid().map(|l| l.to_non_ad().to_string()));
 
         let found_cached = {
-            let g = MESSAGES.lock().unwrap();
+            let g = MESSAGES.lock_or_recover();
             g.as_ref().and_then(|map| {
                 map.get(&chat_id_str).and_then(|list| list.iter().find(|m| m.id == q_id)).cloned()
             })
@@ -5607,7 +5777,7 @@ pub extern "C" fn wa_send_message(
 
     // Add to in-memory messages & update chat
     {
-        let mut msgs_guard = MESSAGES.lock().unwrap();
+        let mut msgs_guard = MESSAGES.lock_or_recover();
         let msgs_map = msgs_guard.get_or_insert_with(HashMap::new);
         msgs_map.entry(chat_id_str.clone()).or_default().push(native_msg.clone());
     }
@@ -5635,6 +5805,7 @@ pub extern "C" fn wa_send_message(
     schedule_chats_updated();
 
     CString::new(real_id).unwrap_or_else(|_| CString::new("").unwrap()).into_raw()
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -5646,6 +5817,7 @@ pub extern "C" fn wa_send_reaction(
     from_me: c_int,
     emoji: *const c_char,
 ) -> c_int {
+    ffi_guard("wa_send_reaction", -1, || {
     if client_ptr.is_null() || chat_id.is_null() || message_id.is_null() || emoji.is_null() {
         return 0;
     }
@@ -5669,7 +5841,7 @@ pub extern "C" fn wa_send_reaction(
         Err(_) => return 0,
     };
 
-    let lid_mappings = LID_MAPPINGS.lock().unwrap().clone().unwrap_or_default();
+    let lid_mappings = LID_MAPPINGS.lock_or_recover().clone().unwrap_or_default();
     let chat_id_str = canonicalize_chat_id(raw_chat_id, &lid_mappings);
 
     let jid: Result<Jid, _> = chat_id_str.parse();
@@ -5800,6 +5972,7 @@ pub extern "C" fn wa_send_reaction(
             0
         }
     }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -5811,6 +5984,7 @@ pub extern "C" fn wa_send_media(
     caption: *const c_char,
     file_name: *const c_char,
 ) -> *mut c_char {
+    ffi_guard("wa_send_media", std::ptr::null_mut(), || {
     if client_ptr.is_null() || chat_id.is_null() || file_path.is_null() {
         return std::ptr::null_mut();
     }
@@ -5843,7 +6017,7 @@ pub extern "C" fn wa_send_media(
         }
     };
 
-    let lid_mappings = LID_MAPPINGS.lock().unwrap().clone().unwrap_or_default();
+    let lid_mappings = LID_MAPPINGS.lock_or_recover().clone().unwrap_or_default();
     let chat_id_str = canonicalize_chat_id(raw_chat_id, &lid_mappings);
 
     let jid: Result<Jid, _> = chat_id_str.parse();
@@ -6027,7 +6201,7 @@ pub extern "C" fn wa_send_media(
 
     // Add to in-memory messages & update chat
     {
-        let mut msgs_guard = MESSAGES.lock().unwrap();
+        let mut msgs_guard = MESSAGES.lock_or_recover();
         let msgs_map = msgs_guard.get_or_insert_with(HashMap::new);
         msgs_map.entry(chat_id_str.clone()).or_default().push(native_msg.clone());
     }
@@ -6055,6 +6229,7 @@ pub extern "C" fn wa_send_media(
     schedule_chats_updated();
 
     CString::new(real_id).unwrap_or_else(|_| CString::new("").unwrap()).into_raw()
+    })
 }
 
 struct ProgressFile {
@@ -6100,12 +6275,14 @@ pub extern "C" fn wa_register_download_progress_callback(
     _client_ptr: *mut c_void,
     callback: extern "C" fn(*const c_char, i64, i64),
 ) -> c_int {
+    ffi_guard("wa_register_download_progress_callback", -1, || {
     if let Ok(mut cb) = DOWNLOAD_PROGRESS_CALLBACK.lock() {
         *cb = Some(callback);
         0
     } else {
         -1
     }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -6115,6 +6292,7 @@ pub extern "C" fn wa_download_media(
     message_id: *const c_char,
     output_path: *const c_char,
 ) -> *mut c_char {
+    ffi_guard("wa_download_media", std::ptr::null_mut(), || {
     if client_ptr.is_null() || message_id.is_null() || output_path.is_null() {
         return std::ptr::null_mut();
     }
@@ -6312,6 +6490,7 @@ pub extern "C" fn wa_download_media(
     }
 
     CString::new(out_path_str).unwrap_or_else(|_| CString::new("").unwrap()).into_raw()
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -6320,6 +6499,7 @@ pub extern "C" fn wa_revoke_message(
     chat_id: *const c_char,
     message_id: *const c_char,
 ) -> c_int {
+    ffi_guard("wa_revoke_message", -1, || {
     if client_ptr.is_null() || chat_id.is_null() || message_id.is_null() {
         return -1;
     }
@@ -6334,7 +6514,7 @@ pub extern "C" fn wa_revoke_message(
         Err(_) => return -3,
     };
 
-    let lid_mappings = LID_MAPPINGS.lock().unwrap().clone().unwrap_or_default();
+    let lid_mappings = LID_MAPPINGS.lock_or_recover().clone().unwrap_or_default();
     let chat_id_str = canonicalize_chat_id(raw_chat_id, &lid_mappings);
     let jid: Result<Jid, _> = chat_id_str.parse();
     let jid = match jid {
@@ -6400,6 +6580,7 @@ pub extern "C" fn wa_revoke_message(
             -9
         }
     }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -6410,6 +6591,7 @@ pub extern "C" fn wa_delete_message_for_me(
     from_me: bool,
     timestamp_ms: i64,
 ) -> c_int {
+    ffi_guard("wa_delete_message_for_me", -1, || {
     if client_ptr.is_null() || chat_id.is_null() || message_id.is_null() {
         return -1;
     }
@@ -6424,7 +6606,7 @@ pub extern "C" fn wa_delete_message_for_me(
         Err(_) => return -3,
     };
 
-    let lid_mappings = LID_MAPPINGS.lock().unwrap().clone().unwrap_or_default();
+    let lid_mappings = LID_MAPPINGS.lock_or_recover().clone().unwrap_or_default();
     let chat_id_str = canonicalize_chat_id(raw_chat_id, &lid_mappings);
     let jid: Result<Jid, _> = chat_id_str.parse();
     let jid = match jid {
@@ -6471,6 +6653,7 @@ pub extern "C" fn wa_delete_message_for_me(
             0
         }
     }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -6482,6 +6665,7 @@ pub extern "C" fn wa_fetch_older_messages(
     anchor_from_me: bool,
     anchor_ts_ms: i64,
 ) -> c_int {
+    ffi_guard("wa_fetch_older_messages", -1, || {
     if client_ptr.is_null() || chat_id.is_null() {
         return -1;
     }
@@ -6495,8 +6679,8 @@ pub extern "C" fn wa_fetch_older_messages(
     let candidates: Vec<String> = {
         let empty_lm = HashMap::new();
         let empty_rm = HashMap::new();
-        let lg = LID_MAPPINGS.lock().unwrap();
-        let rg = PN_TO_LIDS.lock().unwrap();
+        let lg = LID_MAPPINGS.lock_or_recover();
+        let rg = PN_TO_LIDS.lock_or_recover();
         get_chat_candidate_keys_with_rev(&raw_chat_id, lg.as_ref().unwrap_or(&empty_lm), rg.as_ref().or(Some(&empty_rm)))
     };
     let chat_id_str = canonicalize_chat_id_global(&raw_chat_id);
@@ -6520,7 +6704,7 @@ pub extern "C" fn wa_fetch_older_messages(
         (anchor_str, anchor_from_me, anchor_ts_ms)
     } else {
         let from_messages = {
-            let msgs_guard = MESSAGES.lock().unwrap();
+            let msgs_guard = MESSAGES.lock_or_recover();
             msgs_guard.as_ref().and_then(|map| {
                 for cand in &candidates {
                     if let Some(list) = map.get(cand) {
@@ -6537,7 +6721,7 @@ pub extern "C" fn wa_fetch_older_messages(
             res
         } else {
             let from_chat = {
-                let chats_guard = CHATS.lock().unwrap();
+                let chats_guard = CHATS.lock_or_recover();
                 chats_guard.as_ref().and_then(|map| {
                     for cand in &candidates {
                         if let Some(chat) = map.get(cand) {
@@ -6595,6 +6779,7 @@ pub extern "C" fn wa_fetch_older_messages(
     });
 
     0
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -6602,12 +6787,14 @@ pub extern "C" fn wa_register_message_callback(
     _client_ptr: *mut c_void,
     callback: extern "C" fn(*const c_char),
 ) -> c_int {
+    ffi_guard("wa_register_message_callback", -1, || {
     if let Ok(mut cb) = MESSAGE_CALLBACK.lock() {
         *cb = Some(callback);
         0
     } else {
         -1
     }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -6615,12 +6802,14 @@ pub extern "C" fn wa_register_sync_progress_callback(
     _client_ptr: *mut c_void,
     callback: extern "C" fn(c_int),
 ) -> c_int {
+    ffi_guard("wa_register_sync_progress_callback", -1, || {
     if let Ok(mut cb) = SYNC_PROGRESS_CALLBACK.lock() {
         *cb = Some(callback);
         0
     } else {
         -1
     }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -6628,12 +6817,14 @@ pub extern "C" fn wa_register_chats_updated_callback(
     _client_ptr: *mut c_void,
     callback: extern "C" fn(),
 ) -> c_int {
+    ffi_guard("wa_register_chats_updated_callback", -1, || {
     if let Ok(mut cb) = CHATS_UPDATED_CALLBACK.lock() {
         *cb = Some(callback);
         0
     } else {
         -1
     }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -6641,12 +6832,14 @@ pub extern "C" fn wa_register_chat_read_callback(
     _client_ptr: *mut c_void,
     callback: extern "C" fn(*const c_char),
 ) -> c_int {
+    ffi_guard("wa_register_chat_read_callback", -1, || {
     if let Ok(mut cb) = CHAT_READ_CALLBACK.lock() {
         *cb = Some(callback);
         0
     } else {
         -1
     }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -6654,12 +6847,14 @@ pub extern "C" fn wa_register_history_chunk_callback(
     _client_ptr: *mut c_void,
     callback: extern "C" fn(*const c_char),
 ) -> c_int {
+    ffi_guard("wa_register_history_chunk_callback", -1, || {
     if let Ok(mut cb) = HISTORY_CHUNK_CALLBACK.lock() {
         *cb = Some(callback);
         0
     } else {
         -1
     }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -6667,12 +6862,14 @@ pub extern "C" fn wa_register_connection_state_callback(
     _client_ptr: *mut c_void,
     callback: extern "C" fn(c_int),
 ) -> c_int {
+    ffi_guard("wa_register_connection_state_callback", -1, || {
     if let Ok(mut cb) = CONNECTION_STATE_CALLBACK.lock() {
         *cb = Some(callback);
         0
     } else {
         -1
     }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -6680,16 +6877,19 @@ pub extern "C" fn wa_register_picture_updated_callback(
     _client_ptr: *mut c_void,
     callback: extern "C" fn(*const c_char, *const c_char),
 ) -> c_int {
+    ffi_guard("wa_register_picture_updated_callback", -1, || {
     if let Ok(mut cb) = PICTURE_UPDATED_CALLBACK.lock() {
         *cb = Some(callback);
         0
     } else {
         -1
     }
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wa_get_sync_status(client_ptr: *mut c_void) -> *mut c_char {
+    ffi_guard("wa_get_sync_status", std::ptr::null_mut(), || {
     if client_ptr.is_null() {
         let s = serde_json::json!({
             "isSyncing": false,
@@ -6762,6 +6962,7 @@ pub extern "C" fn wa_get_sync_status(client_ptr: *mut c_void) -> *mut c_char {
     CString::new(json.to_string())
         .map(|c| c.into_raw())
         .unwrap_or(std::ptr::null_mut())
+    })
 }
 
 fn apply_group_picture_results(
@@ -6867,7 +7068,7 @@ fn upsert_outgoing_message_chat(
     let pushnames = PUSHNAMES.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
     let group_names = GROUP_NAMES.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
 
-    let mut chats_guard = CHATS.lock().unwrap();
+    let mut chats_guard = CHATS.lock_or_recover();
     let chats_map = chats_guard.get_or_insert_with(HashMap::new);
     if let Some((_, chat)) = chats_map
         .iter_mut()
@@ -6906,6 +7107,7 @@ pub extern "C" fn wa_get_group_profile_pictures(
     client_ptr: *mut c_void,
     jids_json: *const c_char,
 ) -> *mut c_char {
+    ffi_guard("wa_get_group_profile_pictures", std::ptr::null_mut(), || {
     let empty_arr = || {
         CString::new("[]")
             .map(|c| c.into_raw())
@@ -6932,7 +7134,7 @@ pub extern "C" fn wa_get_group_profile_pictures(
 
     let state = unsafe { &*(client_ptr as *const WhatsAppBridgeState) };
     let client_arc = {
-        let g = state.client.lock().unwrap();
+        let g = state.client.lock_or_recover();
         match &*g {
             Some(c) if c.is_connected() => c.clone(),
             _ => return empty_arr(),
@@ -7077,6 +7279,7 @@ pub extern "C" fn wa_get_group_profile_pictures(
     CString::new(serialized)
         .map(|c| c.into_raw())
         .unwrap_or_else(|_| empty_arr())
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -7085,6 +7288,7 @@ pub extern "C" fn wa_get_profile_picture(
     jid_str: *const c_char,
     preview: bool,
 ) -> *mut c_char {
+    ffi_guard("wa_get_profile_picture", std::ptr::null_mut(), || {
     if client_ptr.is_null() || jid_str.is_null() {
         return std::ptr::null_mut();
     }
@@ -7118,7 +7322,7 @@ pub extern "C" fn wa_get_profile_picture(
     };
 
     let lid_mappings = {
-        let g = LID_MAPPINGS.lock().unwrap();
+        let g = LID_MAPPINGS.lock_or_recover();
         g.clone().unwrap_or_default()
     };
     let canonical = canonicalize_chat_id(&jid_string, &lid_mappings);
@@ -7307,33 +7511,39 @@ pub extern "C" fn wa_get_profile_picture(
 
     record_picture_negative(&jid_string, &canonical, perm_fail);
     std::ptr::null_mut()
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wa_chat_ids_match(id1: *const c_char, id2: *const c_char) -> c_int {
+    ffi_guard("wa_chat_ids_match", 0, || {
     if id1.is_null() || id2.is_null() { return 0; }
     let s1 = unsafe { CStr::from_ptr(id1) }.to_string_lossy();
     let s2 = unsafe { CStr::from_ptr(id2) }.to_string_lossy();
-    let lg = LID_MAPPINGS.lock().unwrap();
+    let lg = LID_MAPPINGS.lock_or_recover();
     let empty = HashMap::new();
     if chat_ids_match(&s1, &s2, lg.as_ref().unwrap_or(&empty)) { 1 } else { 0 }
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wa_canonicalize_chat_id(chat_id: *const c_char) -> *mut c_char {
+    ffi_guard("wa_canonicalize_chat_id", std::ptr::null_mut(), || {
     if chat_id.is_null() { return std::ptr::null_mut(); }
     let s = unsafe { CStr::from_ptr(chat_id) }.to_string_lossy();
-    let lg = LID_MAPPINGS.lock().unwrap();
+    let lg = LID_MAPPINGS.lock_or_recover();
     let empty = HashMap::new();
     let canon = canonicalize_chat_id(&s, lg.as_ref().unwrap_or(&empty));
     match CString::new(canon) {
         Ok(cs) => cs.into_raw(),
         Err(_) => std::ptr::null_mut(),
     }
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wa_destroy_client(client_ptr: *mut c_void) {
+    ffi_guard("wa_destroy_client", (), || {
     if client_ptr.is_null() {
         return;
     }
@@ -7377,16 +7587,19 @@ pub extern "C" fn wa_destroy_client(client_ptr: *mut c_void) {
             rt.shutdown_timeout(std::time::Duration::from_millis(1200));
         }
     }
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wa_free_string(s: *mut c_char) {
+    ffi_guard("wa_free_string", (), || {
     if s.is_null() {
         return;
     }
     unsafe {
         let _ = CString::from_raw(s);
     }
+    })
 }
 
 #[cfg(test)]
@@ -7498,9 +7711,9 @@ mod tests {
         let changed = record_pushname_global(&["888777666555@lid"], "@alice.handle");
         assert!(changed);
 
-        let lm = LID_MAPPINGS.lock().unwrap().clone().unwrap_or_default();
-        let rm = PN_TO_LIDS.lock().unwrap().clone().unwrap_or_default();
-        let pn = PUSHNAMES.lock().unwrap().clone().unwrap_or_default();
+        let lm = LID_MAPPINGS.lock_or_recover().clone().unwrap_or_default();
+        let rm = PN_TO_LIDS.lock_or_recover().clone().unwrap_or_default();
+        let pn = PUSHNAMES.lock_or_recover().clone().unwrap_or_default();
         let cn = HashMap::new();
 
         assert_eq!(
@@ -7509,5 +7722,44 @@ mod tests {
         );
         // Raw JID strings must never be accepted as push names
         assert!(!record_pushname_global(&["15550001122@s.whatsapp.net"], "15550001122@s.whatsapp.net"));
+    }
+
+    #[test]
+    fn status_transitions_only_move_forward() {
+        // 0 Sending, 1 Sent, 2 Delivered, 3 Read, 4 Failed
+        assert!(status_can_transition(0, 1));
+        assert!(status_can_transition(0, 4));
+        assert!(status_can_transition(0, 3)); // receipt before ack
+        assert!(status_can_transition(1, 2));
+        assert!(status_can_transition(2, 3));
+        assert!(status_can_transition(4, 0)); // retry
+        assert!(status_can_transition(4, 1)); // retry succeeded
+        assert!(!status_can_transition(3, 4)); // a read message never shows Failed
+        assert!(!status_can_transition(1, 4));
+        assert!(!status_can_transition(3, 2));
+        assert!(!status_can_transition(1, 0));
+        assert!(!status_can_transition(2, 2));
+    }
+
+    #[test]
+    fn ffi_guard_turns_a_panic_into_the_error_value() {
+        let value: i32 = ffi_guard("test_export", -1, || panic!("boom"));
+        assert_eq!(value, -1);
+        let ptr: *mut c_char = ffi_guard("test_export", std::ptr::null_mut(), || panic!("boom"));
+        assert!(ptr.is_null());
+        assert_eq!(ffi_guard("test_export", -1, || 7), 7);
+    }
+
+    #[test]
+    fn lock_or_recover_survives_a_poisoned_mutex() {
+        let m = std::sync::Arc::new(Mutex::new(5));
+        let m2 = m.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = m2.lock().unwrap();
+            panic!("poison");
+        })
+        .join();
+        assert!(m.is_poisoned());
+        assert_eq!(*m.lock_or_recover(), 5);
     }
 }

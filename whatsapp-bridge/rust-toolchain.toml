@@ -1,0 +1,10 @@
+# Pins the toolchain that builds whatsapp_bridge.dll, so every machine and CI
+# build the same bridge. 1.99.1 is the stable release that built the DLL the
+# app shipped with on 2026-12-06 (see target/.rustc_info.json at that time).
+# The vendored library (../whatsapp-rust-local) pins its own nightly for its
+# own development; that file does not apply when building from this folder.
+# Update this deliberately, rebuild, and run the smoke checklist.
+[toolchain]
+channel = "1.99.1"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

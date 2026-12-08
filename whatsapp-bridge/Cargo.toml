@@ -13,3 +13,14 @@ serde_json = "1.0"
 whatsapp-rust = { path = "../whatsapp-rust-local" }
 libsqlite3-sys = "0.38"
 base64 = "0.22"
+
+# Shipping profile for whatsapp_bridge.dll (plan-01 section 2, ARCH-FFI-16).
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+debug = false
+# Required: the catch_unwind guards at the FFI edge (ffi_guard in lib.rs) only
+# work with unwinding. Never switch this to "abort" (ARCH-FFI-16).
+panic = "unwind"
