@@ -178,6 +178,7 @@ impl<T> LockOrRecover<T> for Mutex<T> {
 /// Log level passed to the C# log callback. Values match
 /// `Microsoft.Extensions.Logging.LogLevel` (4 = Error).
 const BRIDGE_LOG_ERROR: c_int = 4;
+const BRIDGE_LOG_WARNING: c_int = 3;
 
 /// Optional C# sink for bridge diagnostics, set by `wa_register_log_callback`.
 /// The string is borrowed for the duration of the call only.
@@ -256,6 +257,192 @@ pub extern "C" fn wa_register_log_callback(callback: extern "C" fn(c_int, *const
         *LOG_CALLBACK.lock_or_recover() = Some(callback);
         0
     })
+}
+
+// ---------------------------------------------------------------------------
+// FFI v2, stage 1: asynchronous commands (plan-02; ARCH-FFI-11, SEC-FFI-04,
+// SEC-FFI-06, ARCH-FFI-13).
+//
+// A command export checks its arguments on the calling thread, copies every
+// string it needs, starts the work on the bridge runtime and returns at once:
+//
+// * `WA_OK` means the request was accepted. The completion callback then runs
+//   exactly once for `request_id`, on any thread, possibly before the export
+//   has returned to C#.
+// * Any other value is the error. No completion follows.
+//
+// The completion payload is UTF-8 text owned by the bridge and valid only
+// during the callback, so C# copies it before returning. No lock is held
+// while the callback runs (ARCH-FFI-15).
+// ---------------------------------------------------------------------------
+
+/// Version of the C ABI. C# refuses to start with a bridge that reports a
+/// different value (ARCH-FFI-13). Bump it whenever an export's signature, a
+/// status code or a payload format changes.
+pub const WA_ABI_VERSION: u32 = 2;
+
+/// Status codes shared by command exports and completions. They mirror
+/// `People.Interop.BridgeStatus`; keep the two lists in step.
+pub const WA_OK: c_int = 0;
+pub const WA_ERR_INVALID_ARGUMENT: c_int = 1;
+pub const WA_ERR_NO_CLIENT: c_int = 2;
+pub const WA_ERR_NOT_CONNECTED: c_int = 3;
+pub const WA_ERR_TIMEOUT: c_int = 4;
+pub const WA_ERR_REMOTE: c_int = 5;
+pub const WA_ERR_IO: c_int = 6;
+pub const WA_ERR_NOT_FOUND: c_int = 7;
+pub const WA_ERR_RATE_LIMITED: c_int = 8;
+pub const WA_ERR_CANCELLED: c_int = 9;
+pub const WA_ERR_PANIC: c_int = 10;
+pub const WA_ERR_NOT_REGISTERED: c_int = 11;
+pub const WA_ERR_BUSY: c_int = 12;
+
+/// Largest string the bridge accepts from C# (SEC-FFI-06). WhatsApp caps a
+/// text message at 65,536 characters, so 1 MiB leaves ample room.
+const MAX_INPUT_STRING_BYTES: usize = 1024 * 1024;
+/// Largest file `wa_send_media` reads into memory (WhatsApp's document limit).
+const MAX_UPLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Most commands that may be in flight at once (SEC-FFI-06).
+const MAX_IN_FLIGHT_REQUESTS: usize = 256;
+
+type CompletionCallback = extern "C" fn(request_id: u64, status: c_int, payload: *const u8, payload_len: usize);
+
+static COMPLETION_CALLBACK: Mutex<Option<CompletionCallback>> = Mutex::new(None);
+static IN_FLIGHT_REQUESTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Outcome of a command task: the UTF-8 payload, or a `WA_ERR_*` code.
+type TaskResult = Result<String, c_int>;
+
+/// Returns `WA_ABI_VERSION`. Safe to call before any other export.
+#[unsafe(no_mangle)]
+pub extern "C" fn wa_abi_version() -> u32 {
+    WA_ABI_VERSION
+}
+
+/// Registers the completion callback for command exports. Call it once at
+/// startup, before the first command. Returns `WA_OK`.
+#[unsafe(no_mangle)]
+pub extern "C" fn wa_register_completion_callback(callback: CompletionCallback) -> c_int {
+    ffi_guard("wa_register_completion_callback", WA_ERR_PANIC, || {
+        install_panic_hook();
+        *COMPLETION_CALLBACK.lock_or_recover() = Some(callback);
+        WA_OK
+    })
+}
+
+/// One accepted request. It reports exactly once: through `finish`, or from
+/// `Drop` with `WA_ERR_CANCELLED` when the runtime shuts down and drops the
+/// task (client destroyed, app exiting).
+struct Completion {
+    request_id: u64,
+    done: bool,
+}
+
+impl Completion {
+    /// Reserves an in-flight slot, or returns the error code to give back to C#.
+    fn try_new(request_id: u64) -> Result<Completion, c_int> {
+        if COMPLETION_CALLBACK.lock_or_recover().is_none() {
+            return Err(WA_ERR_NOT_REGISTERED);
+        }
+        let previous = IN_FLIGHT_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if previous >= MAX_IN_FLIGHT_REQUESTS {
+            IN_FLIGHT_REQUESTS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            return Err(WA_ERR_BUSY);
+        }
+        Ok(Completion { request_id, done: false })
+    }
+
+    fn finish(mut self, result: TaskResult) {
+        self.done = true;
+        match result {
+            Ok(payload) => deliver_completion(self.request_id, WA_OK, payload.as_bytes()),
+            Err(status) => deliver_completion(self.request_id, status, &[]),
+        }
+    }
+}
+
+impl Drop for Completion {
+    fn drop(&mut self) {
+        if !self.done {
+            deliver_completion(self.request_id, WA_ERR_CANCELLED, &[]);
+        }
+        IN_FLIGHT_REQUESTS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+fn deliver_completion(request_id: u64, status: c_int, payload: &[u8]) {
+    // Copy the function pointer out so no lock is held during the call.
+    let callback = *COMPLETION_CALLBACK.lock_or_recover();
+    if let Some(callback) = callback {
+        callback(request_id, status, payload.as_ptr(), payload.len());
+    }
+}
+
+/// Runs `task` on the bridge runtime and reports its outcome through
+/// `completion`. A panic inside the task becomes `WA_ERR_PANIC` (the panic
+/// hook has already logged it).
+fn spawn_request<F>(runtime: &Runtime, completion: Completion, task: F)
+where
+    F: std::future::Future<Output = TaskResult> + Send + 'static,
+{
+    let inner = runtime.spawn(task);
+    runtime.spawn(async move {
+        let result = match inner.await {
+            Ok(result) => result,
+            Err(e) if e.is_panic() => Err(WA_ERR_PANIC),
+            Err(_) => Err(WA_ERR_CANCELLED),
+        };
+        completion.finish(result);
+    });
+}
+
+/// SAFETY: `client_ptr` must be null or a pointer returned by
+/// `wa_create_client` that has not been passed to `wa_destroy_client`. C#
+/// guarantees this with `WhatsAppClientHandle`, a SafeHandle that holds a
+/// reference for the duration of every call.
+unsafe fn bridge_state<'a>(client_ptr: *mut c_void) -> Option<&'a WhatsAppBridgeState> {
+    if client_ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { &*(client_ptr as *const WhatsAppBridgeState) })
+    }
+}
+
+/// Copies a C string into an owned `String`. Null, invalid UTF-8 and strings
+/// over `MAX_INPUT_STRING_BYTES` give `None`.
+///
+/// SAFETY: `ptr` must be null or point to a NUL-terminated string that stays
+/// valid for the duration of the call.
+unsafe fn owned_str(ptr: *const c_char) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    let bytes = unsafe { CStr::from_ptr(ptr) }.to_bytes();
+    if bytes.len() > MAX_INPUT_STRING_BYTES {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok().map(str::to_owned)
+}
+
+/// The client inside `state`, or `WA_ERR_NO_CLIENT` before authentication.
+fn bridge_client(state: &WhatsAppBridgeState) -> Result<Arc<Client>, c_int> {
+    state.client.lock_or_recover().clone().ok_or(WA_ERR_NO_CLIENT)
+}
+
+/// Maps the outcome of `tokio::time::timeout(.., op)` to a status code,
+/// logging the error kind without its text (it can hold JIDs; SEC-LOG-01).
+fn map_timed<T, E>(op: &str, res: Result<Result<T, E>, tokio::time::error::Elapsed>) -> Result<T, c_int> {
+    match res {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(_)) => {
+            bridge_log(BRIDGE_LOG_WARNING, &format!("{op}: the server or protocol layer returned an error"));
+            Err(WA_ERR_REMOTE)
+        }
+        Err(_) => {
+            bridge_log(BRIDGE_LOG_WARNING, &format!("{op}: timed out"));
+            Err(WA_ERR_TIMEOUT)
+        }
+    }
 }
 
 fn is_valid_push_name_str(raw: &str) -> bool {
@@ -5526,75 +5713,72 @@ pub extern "C" fn wa_is_self_chat(client_ptr: *mut c_void, chat_id: *const c_cha
     })
 }
 
+/// Sends a text message, optionally quoting another one. Async command (see
+/// the FFI v2 notes above): on success the completion payload is the
+/// server-assigned message ID.
 #[unsafe(no_mangle)]
 pub extern "C" fn wa_send_message(
     client_ptr: *mut c_void,
+    request_id: u64,
     chat_id: *const c_char,
     text: *const c_char,
     quoted_id: *const c_char,
     quoted_text: *const c_char,
     quoted_sender: *const c_char,
-) -> *mut c_char {
-    ffi_guard("wa_send_message", std::ptr::null_mut(), || {
-    if client_ptr.is_null() || chat_id.is_null() || text.is_null() {
-        return std::ptr::null_mut();
-    }
+) -> c_int {
+    ffi_guard("wa_send_message", WA_ERR_PANIC, || {
+        let Some(state) = (unsafe { bridge_state(client_ptr) }) else { return WA_ERR_INVALID_ARGUMENT };
+        let Some(chat_id) = (unsafe { owned_str(chat_id) }) else { return WA_ERR_INVALID_ARGUMENT };
+        let Some(text) = (unsafe { owned_str(text) }) else { return WA_ERR_INVALID_ARGUMENT };
+        let quoted_id = unsafe { owned_str(quoted_id) };
+        let quoted_text = unsafe { owned_str(quoted_text) };
+        let quoted_sender = unsafe { owned_str(quoted_sender) };
+        let client_arc = match bridge_client(state) {
+            Ok(c) => c,
+            Err(status) => return status,
+        };
+        let completion = match Completion::try_new(request_id) {
+            Ok(c) => c,
+            Err(status) => return status,
+        };
+        spawn_request(
+            &state.runtime,
+            completion,
+            send_text_task(client_arc, chat_id, text, quoted_id, quoted_text, quoted_sender),
+        );
+        WA_OK
+    })
+}
 
-    let state = unsafe { &*(client_ptr as *mut WhatsAppBridgeState) };
-    let raw_chat_id = match unsafe { CStr::from_ptr(chat_id) }.to_str() {
-        Ok(s) => s,
-        Err(_) => return std::ptr::null_mut(),
-    };
-    let text_str = match unsafe { CStr::from_ptr(text) }.to_str() {
-        Ok(s) => s,
-        Err(_) => return std::ptr::null_mut(),
-    };
+async fn send_text_task(
+    client_arc: Arc<Client>,
+    raw_chat_id: String,
+    text_owned: String,
+    quoted_id: Option<String>,
+    quoted_text: Option<String>,
+    quoted_sender: Option<String>,
+) -> TaskResult {
+    if !client_arc.is_connected() {
+        return Err(WA_ERR_NOT_CONNECTED);
+    }
 
     let lid_mappings = LID_MAPPINGS.lock_or_recover().clone().unwrap_or_default();
-    let chat_id_str = canonicalize_chat_id(raw_chat_id, &lid_mappings);
+    let chat_id_str = canonicalize_chat_id(&raw_chat_id, &lid_mappings);
 
-    let jid: Result<Jid, _> = chat_id_str.parse();
-    let jid = match jid {
-        Ok(j) => j,
-        Err(_) => return std::ptr::null_mut(),
-    };
-
-    let client_arc = match state.client.lock() {
-        Ok(g) => match &*g {
-            Some(c) => c.clone(),
-            None => return std::ptr::null_mut(),
-        },
-        Err(_) => return std::ptr::null_mut(),
-    };
-
-    if !client_arc.is_connected() {
-        eprintln!("wa_send_message: client is not connected");
-        return std::ptr::null_mut();
-    }
+    let jid: Jid = chat_id_str.parse().map_err(|_| WA_ERR_INVALID_ARGUMENT)?;
 
     let now_ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
 
-    let text_owned = text_str.to_string();
-
-    let quoted_id_opt = if !quoted_id.is_null() {
-        unsafe { CStr::from_ptr(quoted_id) }
-            .to_str()
-            .ok()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty() && !s.starts_with("pending_"))
-    } else {
-        None
-    };
+    let quoted_id_opt = quoted_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("pending_"));
 
     let (q_text_opt, q_sender_opt, q_media_msg) = if let Some(q_id) = quoted_id_opt {
-        let qt = if !quoted_text.is_null() {
-            unsafe { CStr::from_ptr(quoted_text) }.to_str().ok().map(|s| s.to_string())
-        } else {
-            None
-        };
+        let qt = quoted_text.clone();
 
         // Resolve real quoted participant JID for WhatsApp mobile/web client protocol compatibility.
         // WhatsApp mobile drops quote banners if participant is an invalid JID (e.g. "me@s.whatsapp.net", "peer@s.whatsapp.net", or "@g.us").
@@ -5608,11 +5792,7 @@ pub extern "C" fn wa_send_message(
             })
         };
 
-        let raw_qs = if !quoted_sender.is_null() {
-            unsafe { CStr::from_ptr(quoted_sender) }.to_str().unwrap_or("").trim()
-        } else {
-            ""
-        };
+        let raw_qs = quoted_sender.as_deref().unwrap_or("").trim();
 
         let resolved_participant = if let Some(ref m) = found_cached {
             if m.isOutgoing {
@@ -5709,24 +5889,12 @@ pub extern "C" fn wa_send_message(
         wa::Message::text(text_owned.clone())
     };
 
-    let send_res = state.runtime.block_on(async {
-        tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            client_arc.send_message(jid.clone(), msg)
-        ).await
-    });
-
-    let real_id = match send_res {
-        Ok(Ok(res)) => res.message_id,
-        Ok(Err(e)) => {
-            eprintln!("wa_send_message failed: {:?}", e);
-            return std::ptr::null_mut();
-        }
-        Err(_) => {
-            eprintln!("wa_send_message timed out after 10s");
-            return std::ptr::null_mut();
-        }
-    };
+    let send_res = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client_arc.send_message(jid.clone(), msg),
+    )
+    .await;
+    let real_id = map_timed("wa_send_message", send_res)?.message_id;
 
     // Mark as sent immediately. Once client_arc.send_message returns res.message_id,
     // the frame has been encrypted and flushed to WhatsApp servers over the WebSocket.
@@ -5755,7 +5923,7 @@ pub extern "C" fn wa_send_message(
         senderId: "me".to_string(),
         senderName: "You".to_string(),
         isOutgoing: true,
-        text: text_str.to_string(),
+        text: text_owned,
         mediaType: "text".to_string(),
         quotedText: q_text_opt,
         quotedSender: q_sender_opt.clone(),
@@ -5791,83 +5959,83 @@ pub extern "C" fn wa_send_message(
     upsert_outgoing_message_chat(&chat_id_str, native_msg, now_ts, &lid_mappings);
 
     if let Some(json_str) = callback_json {
-        if let Ok(cb_guard) = MESSAGE_CALLBACK.lock() {
-            if let Some(cb) = *cb_guard {
-                if let Ok(c_str) = CString::new(json_str) {
-                    cb(c_str.as_ptr());
-                }
-            }
-        }
+        emit_message_json(json_str);
     }
 
     save_global_cache_to_disk();
 
     schedule_chats_updated();
 
-    CString::new(real_id).unwrap_or_else(|_| CString::new("").unwrap()).into_raw()
-    })
+    Ok(real_id)
 }
 
+/// Sends a message to the C# message callback. The function pointer is copied
+/// out first so no lock is held during the call (ARCH-FFI-15).
+fn emit_message_json(json_str: String) {
+    let callback = *MESSAGE_CALLBACK.lock_or_recover();
+    if let Some(cb) = callback {
+        if let Ok(c_str) = CString::new(json_str) {
+            cb(c_str.as_ptr());
+        }
+    }
+}
+
+/// Sends (or, with an empty `emoji`, removes) a reaction. Async command; the
+/// completion payload is empty.
 #[unsafe(no_mangle)]
 pub extern "C" fn wa_send_reaction(
     client_ptr: *mut c_void,
+    request_id: u64,
     chat_id: *const c_char,
     message_id: *const c_char,
     sender_id: *const c_char,
     from_me: c_int,
     emoji: *const c_char,
 ) -> c_int {
-    ffi_guard("wa_send_reaction", -1, || {
-    if client_ptr.is_null() || chat_id.is_null() || message_id.is_null() || emoji.is_null() {
-        return 0;
-    }
+    ffi_guard("wa_send_reaction", WA_ERR_PANIC, || {
+        let Some(state) = (unsafe { bridge_state(client_ptr) }) else { return WA_ERR_INVALID_ARGUMENT };
+        let Some(chat_id) = (unsafe { owned_str(chat_id) }) else { return WA_ERR_INVALID_ARGUMENT };
+        let Some(message_id) = (unsafe { owned_str(message_id) }) else { return WA_ERR_INVALID_ARGUMENT };
+        let Some(emoji) = (unsafe { owned_str(emoji) }) else { return WA_ERR_INVALID_ARGUMENT };
+        let sender_id = unsafe { owned_str(sender_id) };
+        let client_arc = match bridge_client(state) {
+            Ok(c) => c,
+            Err(status) => return status,
+        };
+        let completion = match Completion::try_new(request_id) {
+            Ok(c) => c,
+            Err(status) => return status,
+        };
+        spawn_request(
+            &state.runtime,
+            completion,
+            send_reaction_task(client_arc, chat_id, message_id, sender_id, from_me != 0, emoji),
+        );
+        WA_OK
+    })
+}
 
-    let state = unsafe { &*(client_ptr as *mut WhatsAppBridgeState) };
-    let raw_chat_id = match unsafe { CStr::from_ptr(chat_id) }.to_str() {
-        Ok(s) => s,
-        Err(_) => return 0,
-    };
-    let msg_id_str = match unsafe { CStr::from_ptr(message_id) }.to_str() {
-        Ok(s) => s,
-        Err(_) => return 0,
-    };
-    let sender_id_str = if sender_id.is_null() {
-        None
-    } else {
-        unsafe { CStr::from_ptr(sender_id) }.to_str().ok().map(|s| s.to_string())
-    };
-    let emoji_str = match unsafe { CStr::from_ptr(emoji) }.to_str() {
-        Ok(s) => s,
-        Err(_) => return 0,
-    };
+async fn send_reaction_task(
+    client_arc: Arc<Client>,
+    raw_chat_id: String,
+    msg_id_str: String,
+    sender_id_str: Option<String>,
+    is_from_me: bool,
+    emoji_owned: String,
+) -> TaskResult {
+    if !client_arc.is_connected() {
+        return Err(WA_ERR_NOT_CONNECTED);
+    }
 
     let lid_mappings = LID_MAPPINGS.lock_or_recover().clone().unwrap_or_default();
-    let chat_id_str = canonicalize_chat_id(raw_chat_id, &lid_mappings);
+    let chat_id_str = canonicalize_chat_id(&raw_chat_id, &lid_mappings);
 
-    let jid: Result<Jid, _> = chat_id_str.parse();
-    let jid = match jid {
-        Ok(j) => j,
-        Err(_) => return 0,
-    };
+    let jid: Jid = chat_id_str.parse().map_err(|_| WA_ERR_INVALID_ARGUMENT)?;
 
-    let client_arc = match state.client.lock() {
-        Ok(g) => match &*g {
-            Some(c) => c.clone(),
-            None => return 0,
-        },
-        Err(_) => return 0,
-    };
-
-    if !client_arc.is_connected() {
-        eprintln!("wa_send_reaction: client is not connected");
-        return 0;
-    }
-
-    let is_from_me = from_me != 0;
     let target_key = wa::MessageKey {
         remote_jid: Some(chat_id_str.clone()),
         from_me: Some(is_from_me),
-        id: Some(msg_id_str.to_string()),
+        id: Some(msg_id_str.clone()),
         participant: if jid.is_group() && !is_from_me {
             sender_id_str
         } else {
@@ -5875,16 +6043,15 @@ pub extern "C" fn wa_send_reaction(
         },
     };
 
-    let emoji_owned = emoji_str.to_string();
-    let send_res = state.runtime.block_on(async {
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            client_arc.send_reaction(jid.clone(), target_key, &emoji_owned)
-        ).await
-    });
+    let send_res = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        client_arc.send_reaction(jid.clone(), target_key, &emoji_owned),
+    )
+    .await;
+    let raw_chat_id = raw_chat_id.as_str();
 
-    match send_res {
-        Ok(Ok(_)) => {
+    match map_timed("wa_send_reaction", send_res) {
+        Ok(_) => {
             // Update local memory cache and notify callbacks
             let mut updated_msg = None;
             if let Ok(mut msgs_guard) = MESSAGES.lock() {
@@ -5951,93 +6118,84 @@ pub extern "C" fn wa_send_reaction(
             }
             if let Some(m) = updated_msg {
                 save_global_cache_to_disk();
-                if let Ok(cb_guard) = MESSAGE_CALLBACK.lock() {
-                    if let Some(cb) = *cb_guard {
-                        if let Ok(json) = serde_json::to_string(&m) {
-                            if let Ok(c_str) = CString::new(json) {
-                                cb(c_str.as_ptr());
-                            }
-                        }
-                    }
+                if let Ok(json) = serde_json::to_string(&m) {
+                    emit_message_json(json);
                 }
             }
-            1
+            Ok(String::new())
         }
-        Ok(Err(e)) => {
-            eprintln!("wa_send_reaction failed: {:?}", e);
-            0
-        }
-        Err(_) => {
-            eprintln!("wa_send_reaction timed out");
-            0
-        }
+        Err(status) => Err(status),
     }
-    })
 }
 
+/// Uploads a file and sends it as an image (0), video (1), audio (2) or
+/// document (any other value). Async command; the completion payload is the
+/// server-assigned message ID. The file is read on the runtime, not on the
+/// calling thread.
 #[unsafe(no_mangle)]
 pub extern "C" fn wa_send_media(
     client_ptr: *mut c_void,
+    request_id: u64,
     chat_id: *const c_char,
     file_path: *const c_char,
     media_type: c_int,
     caption: *const c_char,
     file_name: *const c_char,
-) -> *mut c_char {
-    ffi_guard("wa_send_media", std::ptr::null_mut(), || {
-    if client_ptr.is_null() || chat_id.is_null() || file_path.is_null() {
-        return std::ptr::null_mut();
+) -> c_int {
+    ffi_guard("wa_send_media", WA_ERR_PANIC, || {
+        let Some(state) = (unsafe { bridge_state(client_ptr) }) else { return WA_ERR_INVALID_ARGUMENT };
+        let Some(chat_id) = (unsafe { owned_str(chat_id) }) else { return WA_ERR_INVALID_ARGUMENT };
+        let Some(file_path) = (unsafe { owned_str(file_path) }) else { return WA_ERR_INVALID_ARGUMENT };
+        let caption = unsafe { owned_str(caption) };
+        let file_name = unsafe { owned_str(file_name) };
+        let client_arc = match bridge_client(state) {
+            Ok(c) => c,
+            Err(status) => return status,
+        };
+        let completion = match Completion::try_new(request_id) {
+            Ok(c) => c,
+            Err(status) => return status,
+        };
+        spawn_request(
+            &state.runtime,
+            completion,
+            send_media_task(client_arc, chat_id, file_path, media_type, caption, file_name),
+        );
+        WA_OK
+    })
+}
+
+async fn send_media_task(
+    client_arc: Arc<Client>,
+    raw_chat_id: String,
+    path_owned: String,
+    media_type: c_int,
+    caption_str: Option<String>,
+    file_name_str: Option<String>,
+) -> TaskResult {
+    if !client_arc.is_connected() {
+        return Err(WA_ERR_NOT_CONNECTED);
     }
+    let path_str = path_owned.as_str();
 
-    let state = unsafe { &*(client_ptr as *mut WhatsAppBridgeState) };
-    let raw_chat_id = match unsafe { CStr::from_ptr(chat_id) }.to_str() {
-        Ok(s) => s,
-        Err(_) => return std::ptr::null_mut(),
-    };
-    let path_str = match unsafe { CStr::from_ptr(file_path) }.to_str() {
-        Ok(s) => s,
-        Err(_) => return std::ptr::null_mut(),
-    };
-    let caption_str = if !caption.is_null() {
-        unsafe { CStr::from_ptr(caption) }.to_str().ok().map(|s| s.to_string())
-    } else {
-        None
-    };
-    let file_name_str = if !file_name.is_null() {
-        unsafe { CStr::from_ptr(file_name) }.to_str().ok().map(|s| s.to_string())
-    } else {
-        None
-    };
-
-    let file_data = match std::fs::read(path_str) {
+    // SEC-FFI-06: refuse files over WhatsApp's own limit before reading them into memory.
+    match tokio::fs::metadata(path_str).await {
+        Ok(meta) if meta.is_file() && meta.len() <= MAX_UPLOAD_BYTES => {}
+        Ok(_) => return Err(WA_ERR_INVALID_ARGUMENT),
+        Err(_) => return Err(WA_ERR_IO),
+    }
+    let file_data = match tokio::fs::read(path_str).await {
         Ok(b) => b,
-        Err(e) => {
-            eprintln!("wa_send_media: failed to read file {}: {:?}", path_str, e);
-            return std::ptr::null_mut();
+        Err(_) => {
+            bridge_log(BRIDGE_LOG_WARNING, "wa_send_media: could not read the file to upload");
+            return Err(WA_ERR_IO);
         }
     };
 
     let lid_mappings = LID_MAPPINGS.lock_or_recover().clone().unwrap_or_default();
-    let chat_id_str = canonicalize_chat_id(raw_chat_id, &lid_mappings);
+    let chat_id_str = canonicalize_chat_id(&raw_chat_id, &lid_mappings);
 
-    let jid: Result<Jid, _> = chat_id_str.parse();
-    let jid = match jid {
-        Ok(j) => j,
-        Err(_) => return std::ptr::null_mut(),
-    };
-
-    let client_arc = match state.client.lock() {
-        Ok(g) => match &*g {
-            Some(c) => c.clone(),
-            None => return std::ptr::null_mut(),
-        },
-        Err(_) => return std::ptr::null_mut(),
-    };
-
-    if !client_arc.is_connected() {
-        eprintln!("wa_send_media: client is not connected");
-        return std::ptr::null_mut();
-    }
+    let jid: Jid = chat_id_str.parse().map_err(|_| WA_ERR_INVALID_ARGUMENT)?;
 
     let now_ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -6059,20 +6217,17 @@ pub extern "C" fn wa_send_media(
             .map(|s| s.to_string())
     });
 
-    let send_res = state.runtime.block_on(async {
+    let send_res: Result<_, c_int> = async {
         let upload_res = tokio::time::timeout(
             std::time::Duration::from_secs(30),
             client_arc.upload(
                 file_data,
                 target_media_type,
                 whatsapp_rust::upload::UploadOptions::default(),
-            )
-        ).await.map_err(|_| "media upload timed out after 30s".to_string())?;
-
-        let upload = match upload_res {
-            Ok(u) => u,
-            Err(e) => return Err(format!("Upload failed: {:?}", e)),
-        };
+            ),
+        )
+        .await;
+        let upload = map_timed("wa_send_media upload", upload_res)?;
 
         let msg = match media_type {
             0 => {
@@ -6134,20 +6289,16 @@ pub extern "C" fn wa_send_media(
             }
         };
 
-        tokio::time::timeout(
+        let sent = tokio::time::timeout(
             std::time::Duration::from_secs(15),
-            client_arc.send_message(jid.clone(), msg)
-        ).await.map_err(|_| "send_message timed out after 15s".to_string())?
-        .map_err(|e| format!("send_message failed: {:?}", e))
-    });
+            client_arc.send_message(jid.clone(), msg),
+        )
+        .await;
+        map_timed("wa_send_media send", sent)
+    }
+    .await;
 
-    let real_id = match send_res {
-        Ok(res) => res.message_id,
-        Err(e) => {
-            eprintln!("wa_send_media failed: {:?}", e);
-            return std::ptr::null_mut();
-        }
-    };
+    let real_id = send_res?.message_id;
 
     let is_self = {
         let pn = client_arc.pn();
@@ -6215,21 +6366,14 @@ pub extern "C" fn wa_send_media(
     upsert_outgoing_message_chat(&chat_id_str, native_msg, now_ts, &lid_mappings);
 
     if let Some(json_str) = callback_json {
-        if let Ok(cb_guard) = MESSAGE_CALLBACK.lock() {
-            if let Some(cb) = *cb_guard {
-                if let Ok(c_str) = CString::new(json_str) {
-                    cb(c_str.as_ptr());
-                }
-            }
-        }
+        emit_message_json(json_str);
     }
 
     save_global_cache_to_disk();
 
     schedule_chats_updated();
 
-    CString::new(real_id).unwrap_or_else(|_| CString::new("").unwrap()).into_raw()
-    })
+    Ok(real_id)
 }
 
 struct ProgressFile {
@@ -6243,11 +6387,11 @@ impl std::io::Write for ProgressFile {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let n = self.file.write(buf)?;
         self.written += n as u64;
-        if let Ok(guard) = DOWNLOAD_PROGRESS_CALLBACK.lock() {
-            if let Some(cb) = *guard {
-                if let Ok(c_id) = CString::new(self.msg_id.clone()) {
-                    cb(c_id.as_ptr(), self.written as i64, self.total_len as i64);
-                }
+        // Copy the pointer out so the lock isn't held during the callback (ARCH-FFI-15).
+        let callback = *DOWNLOAD_PROGRESS_CALLBACK.lock_or_recover();
+        if let Some(cb) = callback {
+            if let Ok(c_id) = CString::new(self.msg_id.clone()) {
+                cb(c_id.as_ptr(), self.written as i64, self.total_len as i64);
             }
         }
         Ok(n)
@@ -6285,63 +6429,59 @@ pub extern "C" fn wa_register_download_progress_callback(
     })
 }
 
+/// Downloads a received attachment to `output_path`. Async command; the
+/// completion payload is the path written. Progress is reported through the
+/// download progress callback.
 #[unsafe(no_mangle)]
 pub extern "C" fn wa_download_media(
     client_ptr: *mut c_void,
+    request_id: u64,
     chat_id: *const c_char,
     message_id: *const c_char,
     output_path: *const c_char,
-) -> *mut c_char {
-    ffi_guard("wa_download_media", std::ptr::null_mut(), || {
-    if client_ptr.is_null() || message_id.is_null() || output_path.is_null() {
-        return std::ptr::null_mut();
-    }
+) -> c_int {
+    ffi_guard("wa_download_media", WA_ERR_PANIC, || {
+        let Some(state) = (unsafe { bridge_state(client_ptr) }) else { return WA_ERR_INVALID_ARGUMENT };
+        let Some(message_id) = (unsafe { owned_str(message_id) }) else { return WA_ERR_INVALID_ARGUMENT };
+        let Some(output_path) = (unsafe { owned_str(output_path) }) else { return WA_ERR_INVALID_ARGUMENT };
+        let chat_id = unsafe { owned_str(chat_id) }.unwrap_or_default();
+        let client_arc = match bridge_client(state) {
+            Ok(c) => c,
+            Err(status) => return status,
+        };
+        let completion = match Completion::try_new(request_id) {
+            Ok(c) => c,
+            Err(status) => return status,
+        };
+        spawn_request(
+            &state.runtime,
+            completion,
+            download_media_task(client_arc, chat_id, message_id, output_path),
+        );
+        WA_OK
+    })
+}
 
-    let msg_id_str = match unsafe { CStr::from_ptr(message_id) }.to_str() {
-        Ok(s) => s.to_string(),
-        Err(_) => return std::ptr::null_mut(),
-    };
-    let out_path_str = match unsafe { CStr::from_ptr(output_path) }.to_str() {
-        Ok(s) => s.to_string(),
-        Err(_) => return std::ptr::null_mut(),
-    };
-    let chat_id_str = if chat_id.is_null() {
-        String::new()
-    } else {
-        unsafe { CStr::from_ptr(chat_id) }.to_str().unwrap_or("").to_string()
-    };
-
-    // If file already exists on disk and is non-empty, return the path immediately
-    if let Ok(metadata) = std::fs::metadata(&out_path_str) {
+async fn download_media_task(
+    client_arc: Arc<Client>,
+    chat_id_str: String,
+    msg_id_str: String,
+    out_path_str: String,
+) -> TaskResult {
+    // A non-empty file at the target path is an earlier, finished download.
+    if let Ok(metadata) = tokio::fs::metadata(&out_path_str).await {
         if metadata.len() > 0 {
-            if let Ok(c) = CString::new(out_path_str.clone()) {
-                return c.into_raw();
-            }
+            return Ok(out_path_str);
         }
     }
 
-    let state = unsafe { &*(client_ptr as *mut WhatsAppBridgeState) };
-    let client_arc = match state.client.lock() {
-        Ok(g) => match &*g {
-            Some(c) => c.clone(),
-            None => {
-                eprintln!("wa_download_media: client not connected/ready");
-                return std::ptr::null_mut();
-            }
-        },
-        Err(_) => return std::ptr::null_mut(),
-    };
-
     let params = {
-        let guard = match MEDIA_PARAMS.lock() {
-            Ok(g) => g,
-            Err(_) => return std::ptr::null_mut(),
-        };
+        let guard = MEDIA_PARAMS.lock_or_recover();
         match guard.as_ref().and_then(|m| m.get(&msg_id_str)).cloned() {
             Some(p) => p,
             None => {
-                eprintln!("wa_download_media: no download params for msg {}", msg_id_str);
-                return std::ptr::null_mut();
+                bridge_log(BRIDGE_LOG_WARNING, "wa_download_media: no download parameters for this message");
+                return Err(WA_ERR_NOT_FOUND);
             }
         }
     };
@@ -6363,14 +6503,14 @@ pub extern "C" fn wa_download_media(
 
     // Ensure parent directory exists
     if let Some(parent) = std::path::Path::new(&out_path_str).parent() {
-        let _ = std::fs::create_dir_all(parent);
+        let _ = tokio::fs::create_dir_all(parent).await;
     }
 
-    let file = match std::fs::File::create(&out_path_str) {
+    let file = match create_std_file(&out_path_str).await {
         Ok(f) => f,
-        Err(e) => {
-            eprintln!("wa_download_media failed creating '{}': {:?}", out_path_str, e);
-            return std::ptr::null_mut();
+        Err(_) => {
+            bridge_log(BRIDGE_LOG_WARNING, "wa_download_media: could not create the target file");
+            return Err(WA_ERR_IO);
         }
     };
 
@@ -6381,13 +6521,11 @@ pub extern "C" fn wa_download_media(
         written: 0,
     };
 
-    eprintln!("wa_download_media: starting download for msg {} to {}", msg_id_str, out_path_str);
-    let download_res = state.runtime.block_on(async {
-        tokio::time::timeout(
-            std::time::Duration::from_secs(90),
-            client_arc.download_from_params_to_writer(&dl_params, writer)
-        ).await
-    });
+    let download_res = tokio::time::timeout(
+        std::time::Duration::from_secs(90),
+        client_arc.download_from_params_to_writer(&dl_params, writer),
+    )
+    .await;
 
     let download_success = match download_res {
         Ok(Ok(mut final_writer)) => {
@@ -6395,12 +6533,12 @@ pub extern "C" fn wa_download_media(
             let _ = final_writer.flush();
             true
         }
-        Ok(Err(e)) => {
-            eprintln!("wa_download_media download error: {:?}, attempting media reupload...", e);
+        Ok(Err(_)) => {
+            bridge_log(BRIDGE_LOG_WARNING, "wa_download_media: download failed; asking the sender's phone to re-upload");
             false
         }
         Err(_) => {
-            eprintln!("wa_download_media timed out after 90s, attempting media reupload...");
+            bridge_log(BRIDGE_LOG_WARNING, "wa_download_media: download timed out; asking the sender's phone to re-upload");
             false
         }
     };
@@ -6418,15 +6556,13 @@ pub extern "C" fn wa_download_media(
                     is_from_me: false,
                     participant: None,
                 };
-                let reupload_res = state.runtime.block_on(async {
-                    tokio::time::timeout(
-                        std::time::Duration::from_secs(15),
-                        client_arc.media_reupload().request(&req)
-                    ).await
-                });
+                let reupload_res = tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    client_arc.media_reupload().request(&req),
+                )
+                .await;
 
                 if let Ok(Ok(whatsapp_rust::wacore::media_retry::MediaRetryResult::Success { direct_path })) = reupload_res {
-                    eprintln!("wa_download_media: media reupload succeeded! New direct_path: {}", direct_path);
                     let fresh_dl_params = DownloadParams {
                         direct_path: direct_path.clone(),
                         media_key: dl_params.media_key,
@@ -6445,19 +6581,18 @@ pub extern "C" fn wa_download_media(
                         }
                     }
 
-                    if let Ok(file) = std::fs::File::create(&out_path_str) {
+                    if let Ok(file) = create_std_file(&out_path_str).await {
                         let retry_writer = ProgressFile {
                             file,
                             msg_id: msg_id_str.clone(),
                             total_len: fresh_dl_params.file_length,
                             written: 0,
                         };
-                        let retry_dl_res = state.runtime.block_on(async {
-                            tokio::time::timeout(
-                                std::time::Duration::from_secs(90),
-                                client_arc.download_from_params_to_writer(&fresh_dl_params, retry_writer)
-                            ).await
-                        });
+                        let retry_dl_res = tokio::time::timeout(
+                            std::time::Duration::from_secs(90),
+                            client_arc.download_from_params_to_writer(&fresh_dl_params, retry_writer),
+                        )
+                        .await;
 
                         if let Ok(Ok(mut retry_final)) = retry_dl_res {
                             use std::io::Write;
@@ -6470,8 +6605,8 @@ pub extern "C" fn wa_download_media(
         }
 
         if !reupload_succeeded {
-            let _ = std::fs::remove_file(&out_path_str);
-            return std::ptr::null_mut();
+            let _ = tokio::fs::remove_file(&out_path_str).await;
+            return Err(WA_ERR_REMOTE);
         }
     }
 
@@ -6489,61 +6624,58 @@ pub extern "C" fn wa_download_media(
         save_global_cache_to_disk();
     }
 
-    CString::new(out_path_str).unwrap_or_else(|_| CString::new("").unwrap()).into_raw()
-    })
+    Ok(out_path_str)
 }
 
+/// Creates (or truncates) a file without blocking a runtime worker thread.
+async fn create_std_file(path: &str) -> std::io::Result<std::fs::File> {
+    Ok(tokio::fs::File::create(path).await?.into_std().await)
+}
+
+/// Deletes one of the user's own messages for everyone. Async command; the
+/// completion payload is empty.
 #[unsafe(no_mangle)]
 pub extern "C" fn wa_revoke_message(
     client_ptr: *mut c_void,
+    request_id: u64,
     chat_id: *const c_char,
     message_id: *const c_char,
 ) -> c_int {
-    ffi_guard("wa_revoke_message", -1, || {
-    if client_ptr.is_null() || chat_id.is_null() || message_id.is_null() {
-        return -1;
-    }
+    ffi_guard("wa_revoke_message", WA_ERR_PANIC, || {
+        let Some(state) = (unsafe { bridge_state(client_ptr) }) else { return WA_ERR_INVALID_ARGUMENT };
+        let Some(chat_id) = (unsafe { owned_str(chat_id) }) else { return WA_ERR_INVALID_ARGUMENT };
+        let Some(message_id) = (unsafe { owned_str(message_id) }) else { return WA_ERR_INVALID_ARGUMENT };
+        let client_arc = match bridge_client(state) {
+            Ok(c) => c,
+            Err(status) => return status,
+        };
+        let completion = match Completion::try_new(request_id) {
+            Ok(c) => c,
+            Err(status) => return status,
+        };
+        spawn_request(&state.runtime, completion, revoke_message_task(client_arc, chat_id, message_id));
+        WA_OK
+    })
+}
 
-    let state = unsafe { &*(client_ptr as *mut WhatsAppBridgeState) };
-    let raw_chat_id = match unsafe { CStr::from_ptr(chat_id) }.to_str() {
-        Ok(s) => s,
-        Err(_) => return -2,
-    };
-    let msg_id_str = match unsafe { CStr::from_ptr(message_id) }.to_str() {
-        Ok(s) => s.to_string(),
-        Err(_) => return -3,
-    };
+async fn revoke_message_task(client_arc: Arc<Client>, raw_chat_id: String, msg_id_str: String) -> TaskResult {
+    if !client_arc.is_connected() {
+        return Err(WA_ERR_NOT_CONNECTED);
+    }
 
     let lid_mappings = LID_MAPPINGS.lock_or_recover().clone().unwrap_or_default();
-    let chat_id_str = canonicalize_chat_id(raw_chat_id, &lid_mappings);
-    let jid: Result<Jid, _> = chat_id_str.parse();
-    let jid = match jid {
-        Ok(j) => j,
-        Err(_) => return -4,
-    };
-
-    let client_arc = match state.client.lock() {
-        Ok(g) => match &*g {
-            Some(c) => c.clone(),
-            None => return -5,
-        },
-        Err(_) => return -6,
-    };
-
-    if !client_arc.is_connected() {
-        return -7;
-    }
+    let chat_id_str = canonicalize_chat_id(&raw_chat_id, &lid_mappings);
+    let jid: Jid = chat_id_str.parse().map_err(|_| WA_ERR_INVALID_ARGUMENT)?;
 
     let msg_id_for_async = msg_id_str.clone();
-    let res = state.runtime.block_on(async {
-        tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            client_arc.revoke_message(jid, msg_id_for_async, whatsapp_rust::send::RevokeType::Sender)
-        ).await
-    });
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client_arc.revoke_message(jid, msg_id_for_async, whatsapp_rust::send::RevokeType::Sender),
+    )
+    .await;
 
-    match res {
-        Ok(Ok(_)) => {
+    match map_timed("wa_revoke_message", res) {
+        Ok(_) => {
             // Update local in-memory message to revoked placeholder
             if let Ok(mut msgs_guard) = MESSAGES.lock() {
                 if let Some(ref mut map) = *msgs_guard {
@@ -6569,68 +6701,64 @@ pub extern "C" fn wa_revoke_message(
                 }
             }
             save_global_cache_to_disk();
-            0
+            Ok(String::new())
         }
-        Ok(Err(e)) => {
-            eprintln!("wa_revoke_message failed: {:?}", e);
-            -8
-        }
-        Err(_) => {
-            eprintln!("wa_revoke_message timed out");
-            -9
-        }
+        Err(status) => Err(status),
     }
-    })
 }
 
+/// Deletes a message from this device and syncs the deletion to the user's
+/// other devices. Async command; the completion payload is empty. The local
+/// copy is removed even when the sync fails, so the completion is `WA_OK`
+/// unless the arguments are invalid.
 #[unsafe(no_mangle)]
 pub extern "C" fn wa_delete_message_for_me(
     client_ptr: *mut c_void,
+    request_id: u64,
     chat_id: *const c_char,
     message_id: *const c_char,
     from_me: bool,
     timestamp_ms: i64,
 ) -> c_int {
-    ffi_guard("wa_delete_message_for_me", -1, || {
-    if client_ptr.is_null() || chat_id.is_null() || message_id.is_null() {
-        return -1;
-    }
+    ffi_guard("wa_delete_message_for_me", WA_ERR_PANIC, || {
+        let Some(state) = (unsafe { bridge_state(client_ptr) }) else { return WA_ERR_INVALID_ARGUMENT };
+        let Some(chat_id) = (unsafe { owned_str(chat_id) }) else { return WA_ERR_INVALID_ARGUMENT };
+        let Some(message_id) = (unsafe { owned_str(message_id) }) else { return WA_ERR_INVALID_ARGUMENT };
+        let client_arc = match bridge_client(state) {
+            Ok(c) => c,
+            Err(status) => return status,
+        };
+        let completion = match Completion::try_new(request_id) {
+            Ok(c) => c,
+            Err(status) => return status,
+        };
+        spawn_request(
+            &state.runtime,
+            completion,
+            delete_message_for_me_task(client_arc, chat_id, message_id, from_me, timestamp_ms),
+        );
+        WA_OK
+    })
+}
 
-    let state = unsafe { &*(client_ptr as *mut WhatsAppBridgeState) };
-    let raw_chat_id = match unsafe { CStr::from_ptr(chat_id) }.to_str() {
-        Ok(s) => s,
-        Err(_) => return -2,
-    };
-    let msg_id_str = match unsafe { CStr::from_ptr(message_id) }.to_str() {
-        Ok(s) => s.to_string(),
-        Err(_) => return -3,
-    };
-
+async fn delete_message_for_me_task(
+    client_arc: Arc<Client>,
+    raw_chat_id: String,
+    msg_id_str: String,
+    from_me: bool,
+    timestamp_ms: i64,
+) -> TaskResult {
     let lid_mappings = LID_MAPPINGS.lock_or_recover().clone().unwrap_or_default();
-    let chat_id_str = canonicalize_chat_id(raw_chat_id, &lid_mappings);
-    let jid: Result<Jid, _> = chat_id_str.parse();
-    let jid = match jid {
-        Ok(j) => j,
-        Err(_) => return -4,
-    };
-
-    let client_arc = match state.client.lock() {
-        Ok(g) => match &*g {
-            Some(c) => c.clone(),
-            None => return -5,
-        },
-        Err(_) => return -6,
-    };
+    let chat_id_str = canonicalize_chat_id(&raw_chat_id, &lid_mappings);
+    let jid: Jid = chat_id_str.parse().map_err(|_| WA_ERR_INVALID_ARGUMENT)?;
 
     let ts_opt = if timestamp_ms > 0 { Some(timestamp_ms) } else { None };
-    let msg_id_for_async = msg_id_str.clone();
 
-    let res = state.runtime.block_on(async {
-        tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            client_arc.chat_actions().delete_message_for_me(&jid, None, &msg_id_for_async, from_me, true, ts_opt)
-        ).await
-    });
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client_arc.chat_actions().delete_message_for_me(&jid, None, &msg_id_str, from_me, true, ts_opt),
+    )
+    .await;
 
     // Remove from local in-memory message list regardless of server response
     if let Ok(mut msgs_guard) = MESSAGES.lock() {
@@ -6642,18 +6770,9 @@ pub extern "C" fn wa_delete_message_for_me(
     }
     save_global_cache_to_disk();
 
-    match res {
-        Ok(Ok(_)) => 0,
-        Ok(Err(e)) => {
-            eprintln!("wa_delete_message_for_me app state error: {:?}", e);
-            0 // Still treat as local success
-        }
-        Err(_) => {
-            eprintln!("wa_delete_message_for_me timed out");
-            0
-        }
-    }
-    })
+    // Still a local success when the app-state sync fails (map_timed logs it).
+    let _ = map_timed("wa_delete_message_for_me", res);
+    Ok(String::new())
 }
 
 #[unsafe(no_mangle)]
@@ -7102,44 +7221,47 @@ fn upsert_outgoing_message_chat(
     }
 }
 
+/// Looks up preview pictures for a JSON array of group JIDs. Async command;
+/// the completion payload is a JSON array of `{ "chatId", "url" }` objects
+/// for the groups that have one (possibly `[]`).
 #[unsafe(no_mangle)]
 pub extern "C" fn wa_get_group_profile_pictures(
     client_ptr: *mut c_void,
+    request_id: u64,
     jids_json: *const c_char,
-) -> *mut c_char {
-    ffi_guard("wa_get_group_profile_pictures", std::ptr::null_mut(), || {
-    let empty_arr = || {
-        CString::new("[]")
-            .map(|c| c.into_raw())
-            .unwrap_or(std::ptr::null_mut())
-    };
-    if client_ptr.is_null() || jids_json.is_null() || is_picture_rate_limited() {
+) -> c_int {
+    ffi_guard("wa_get_group_profile_pictures", WA_ERR_PANIC, || {
+        let Some(state) = (unsafe { bridge_state(client_ptr) }) else { return WA_ERR_INVALID_ARGUMENT };
+        let Some(raw_json) = (unsafe { owned_str(jids_json) }) else { return WA_ERR_INVALID_ARGUMENT };
+        let client_arc = match bridge_client(state) {
+            Ok(c) => c,
+            Err(status) => return status,
+        };
+        let completion = match Completion::try_new(request_id) {
+            Ok(c) => c,
+            Err(status) => return status,
+        };
+        spawn_request(&state.runtime, completion, group_profile_pictures_task(client_arc, raw_json));
+        WA_OK
+    })
+}
+
+/// Most group JIDs one `wa_get_group_profile_pictures` call accepts (SEC-FFI-06).
+const MAX_GROUP_PICTURE_JIDS: usize = 1000;
+
+async fn group_profile_pictures_task(client_arc: Arc<Client>, raw_json: String) -> TaskResult {
+    let empty_arr = || -> TaskResult { Ok("[]".to_string()) };
+    if is_picture_rate_limited() || !client_arc.is_connected() {
         return empty_arr();
     }
 
-    let raw_json = unsafe {
-        match CStr::from_ptr(jids_json).to_str() {
-            Ok(s) => s.to_string(),
-            Err(_) => return empty_arr(),
-        }
-    };
-
-    let raw_jids: Vec<String> = match serde_json::from_str(&raw_json) {
-        Ok(v) => v,
-        Err(_) => return empty_arr(),
-    };
+    let raw_jids: Vec<String> = serde_json::from_str(&raw_json).map_err(|_| WA_ERR_INVALID_ARGUMENT)?;
+    if raw_jids.len() > MAX_GROUP_PICTURE_JIDS {
+        return Err(WA_ERR_INVALID_ARGUMENT);
+    }
     if raw_jids.is_empty() {
         return empty_arr();
     }
-
-    let state = unsafe { &*(client_ptr as *const WhatsAppBridgeState) };
-    let client_arc = {
-        let g = state.client.lock_or_recover();
-        match &*g {
-            Some(c) if c.is_connected() => c.clone(),
-            _ => return empty_arr(),
-        }
-    };
 
     let lid_mappings = LID_MAPPINGS
         .lock()
@@ -7171,7 +7293,7 @@ pub extern "C" fn wa_get_group_profile_pictures(
     let mut unresolved: Vec<(String, Jid)> = Vec::new();
     let total_chunks = (parsed.len() + 49) / 50;
 
-    state.runtime.block_on(async {
+    {
         let mut hit_rate_limit = false;
         for (idx, chunk) in parsed.chunks(50).enumerate() {
             if is_picture_rate_limited() {
@@ -7265,7 +7387,7 @@ pub extern "C" fn wa_get_group_profile_pictures(
                 }
             }
         }
-    });
+    }
 
     if !found_results.is_empty() {
         apply_group_picture_results(&found_results, &lid_mappings, false);
@@ -7275,47 +7397,69 @@ pub extern "C" fn wa_get_group_profile_pictures(
         .into_iter()
         .map(|(chat_id, url)| serde_json::json!({ "chatId": chat_id, "url": url }))
         .collect();
-    let serialized = serde_json::Value::Array(json_items).to_string();
-    CString::new(serialized)
-        .map(|c| c.into_raw())
-        .unwrap_or_else(|_| empty_arr())
-    })
+    Ok(serde_json::Value::Array(json_items).to_string())
 }
 
+/// Looks up the profile picture URL of a contact or group (`"self"` for the
+/// signed-in user). Async command; the completion payload is the URL, or
+/// `WA_ERR_NOT_FOUND` / `WA_ERR_RATE_LIMITED`. Answers that the bridge
+/// already knows complete on the calling thread, before this returns.
 #[unsafe(no_mangle)]
 pub extern "C" fn wa_get_profile_picture(
     client_ptr: *mut c_void,
+    request_id: u64,
     jid_str: *const c_char,
     preview: bool,
-) -> *mut c_char {
-    ffi_guard("wa_get_profile_picture", std::ptr::null_mut(), || {
-    if client_ptr.is_null() || jid_str.is_null() {
-        return std::ptr::null_mut();
-    }
+) -> c_int {
+    ffi_guard("wa_get_profile_picture", WA_ERR_PANIC, || {
+        let Some(state) = (unsafe { bridge_state(client_ptr) }) else { return WA_ERR_INVALID_ARGUMENT };
+        let Some(raw_input) = (unsafe { owned_str(jid_str) }) else { return WA_ERR_INVALID_ARGUMENT };
+        let raw_input = raw_input.trim();
+        let clean_input = raw_input.strip_prefix("wa_").unwrap_or(raw_input).trim();
+        if clean_input.is_empty() {
+            return WA_ERR_INVALID_ARGUMENT;
+        }
+        let client_opt = state.client.lock_or_recover().clone();
+        let completion = match Completion::try_new(request_id) {
+            Ok(c) => c,
+            Err(status) => return status,
+        };
+        match prepare_profile_picture_lookup(client_opt, clean_input) {
+            PictureLookup::Done(result) => completion.finish(result),
+            PictureLookup::Network(lookup) => {
+                spawn_request(&state.runtime, completion, profile_picture_task(lookup, preview));
+            }
+        }
+        WA_OK
+    })
+}
 
-    let jid_cstr = unsafe { CStr::from_ptr(jid_str) };
-    let raw_input = match jid_cstr.to_str() {
-        Ok(s) => s.trim().to_string(),
-        Err(_) => return std::ptr::null_mut(),
-    };
-    let clean_input = raw_input.strip_prefix("wa_").unwrap_or(&raw_input).trim();
-    if clean_input.is_empty() {
-        return std::ptr::null_mut();
-    }
+/// What a network lookup for one profile picture needs.
+struct PictureNetworkLookup {
+    client: Arc<Client>,
+    jid: Jid,
+    jid_string: String,
+    canonical: String,
+    lid_mappings: HashMap<String, String>,
+}
 
-    let state = unsafe { &*(client_ptr as *const WhatsAppBridgeState) };
-    let client_opt = state.client.lock().ok().and_then(|guard| guard.clone());
+enum PictureLookup {
+    /// Answered from memory (cached URL, negative cache, rate limit or bad input).
+    Done(TaskResult),
+    Network(PictureNetworkLookup),
+}
 
+fn prepare_profile_picture_lookup(client_opt: Option<Arc<Client>>, clean_input: &str) -> PictureLookup {
     let jid_string = if clean_input.eq_ignore_ascii_case("self") {
         let Some(ref c) = client_opt else {
-            return std::ptr::null_mut();
+            return PictureLookup::Done(Err(WA_ERR_NO_CLIENT));
         };
         if let Some(pn) = c.pn() {
             pn.to_string()
         } else if let Some(lid) = c.lid() {
             lid.to_string()
         } else {
-            return std::ptr::null_mut();
+            return PictureLookup::Done(Err(WA_ERR_NOT_FOUND));
         }
     } else {
         clean_input.to_string()
@@ -7339,9 +7483,7 @@ pub extern "C" fn wa_get_profile_picture(
                 if chat_ids_match(k, &jid_string, &lid_mappings) || chat_ids_match(k, &canonical, &lid_mappings) {
                     if let Some(ref url) = chat.pictureUrl {
                         if !url.is_empty() {
-                            if let Ok(c_url) = CString::new(url.as_str()) {
-                                return c_url.into_raw();
-                            }
+                            return PictureLookup::Done(Ok(url.clone()));
                         }
                     }
                 }
@@ -7350,24 +7492,32 @@ pub extern "C" fn wa_get_profile_picture(
     }
 
     // 2. Check rate limit & typed negative cache fast-path (0ms)
-    if is_picture_rate_limited() || is_picture_negatively_cached(&jid_string, &canonical) {
-        return std::ptr::null_mut();
+    if is_picture_rate_limited() {
+        return PictureLookup::Done(Err(WA_ERR_RATE_LIMITED));
+    }
+    if is_picture_negatively_cached(&jid_string, &canonical) {
+        return PictureLookup::Done(Err(WA_ERR_NOT_FOUND));
     }
 
     let jid: Jid = match canonical_jid_str.parse() {
         Ok(j) => j,
-        Err(_) => return std::ptr::null_mut(),
+        Err(_) => return PictureLookup::Done(Err(WA_ERR_INVALID_ARGUMENT)),
     };
 
     let Some(client) = client_opt else {
-        return std::ptr::null_mut();
+        return PictureLookup::Done(Err(WA_ERR_NO_CLIENT));
     };
     if !client.is_connected() {
-        return std::ptr::null_mut();
+        return PictureLookup::Done(Err(WA_ERR_NOT_CONNECTED));
     }
 
+    PictureLookup::Network(PictureNetworkLookup { client, jid, jid_string, canonical, lid_mappings })
+}
+
+async fn profile_picture_task(lookup: PictureNetworkLookup, preview: bool) -> TaskResult {
+    let PictureNetworkLookup { client, jid, jid_string, canonical, lid_mappings } = lookup;
     let timeout_dur = std::time::Duration::from_secs(6);
-    let (pic_res, perm_fail, rate_limited): (Option<String>, bool, bool) = state.runtime.block_on(async {
+    let (pic_res, perm_fail, rate_limited): (Option<String>, bool, bool) = async {
         use whatsapp_rust::wacore::iq::contacts::ProfilePictureLookup;
         if jid.is_group() {
             let mut perm = false;
@@ -7479,14 +7629,16 @@ pub extern "C" fn wa_get_profile_picture(
 
             (found, perm, rl)
         }
-    });
+    }
+    .await;
 
     if rate_limited {
         set_picture_rate_limited(60);
-        return std::ptr::null_mut();
+        return Err(WA_ERR_RATE_LIMITED);
     }
 
-    if let Some(ref url) = pic_res {
+    if let Some(url) = pic_res {
+        let url = &url;
         clear_picture_negative(&jid_string, &canonical);
         let mut changed = false;
         if let Ok(mut chats_guard) = CHATS.lock() {
@@ -7504,14 +7656,11 @@ pub extern "C" fn wa_get_profile_picture(
         if changed {
             save_global_cache_to_disk_throttled(false);
         }
-        return CString::new(url.as_str())
-            .map(|c| c.into_raw())
-            .unwrap_or(std::ptr::null_mut());
+        return Ok(url.clone());
     }
 
     record_picture_negative(&jid_string, &canonical, perm_fail);
-    std::ptr::null_mut()
-    })
+    Err(WA_ERR_NOT_FOUND)
 }
 
 #[unsafe(no_mangle)]
@@ -7541,30 +7690,49 @@ pub extern "C" fn wa_canonicalize_chat_id(chat_id: *const c_char) -> *mut c_char
     })
 }
 
+/// Starts tearing down a client and returns at once (ARCH-FFI-11). The
+/// disconnect and the runtime shutdown run on a background thread
+/// (`wa-teardown`); commands still in flight complete with
+/// `WA_ERR_CANCELLED`. Call it once per pointer, after the last call that uses
+/// it (C# does this from `WhatsAppClientHandle.ReleaseHandle`).
 #[unsafe(no_mangle)]
 pub extern "C" fn wa_destroy_client(client_ptr: *mut c_void) {
     ffi_guard("wa_destroy_client", (), || {
-    if client_ptr.is_null() {
-        return;
-    }
-    CONNECTION_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    NEEDS_SAVE_DISK.store(false, std::sync::atomic::Ordering::SeqCst);
-    for _ in 0..20 {
-        if !IS_SAVING_DISK.load(std::sync::atomic::Ordering::SeqCst) {
-            break;
+        if client_ptr.is_null() {
+            return;
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
+        CONNECTION_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        NEEDS_SAVE_DISK.store(false, std::sync::atomic::Ordering::SeqCst);
+        *BRIDGE_RUNTIME.lock_or_recover() = None;
 
-    if let Ok(mut rt_guard) = BRIDGE_RUNTIME.lock() {
-        *rt_guard = None;
-    }
+        // SAFETY: `client_ptr` came from `wa_create_client` (Box::into_raw) and
+        // C# passes it here exactly once, after every other call has returned.
+        let state = unsafe { Box::from_raw(client_ptr as *mut WhatsAppBridgeState) };
+        let spawned = std::thread::Builder::new()
+            .name("wa-teardown".to_string())
+            .spawn(move || teardown_client(*state));
+        if spawned.is_err() {
+            // The closure, and with it the state, was dropped on this thread.
+            bridge_log(BRIDGE_LOG_ERROR, "wa_destroy_client: could not start the teardown thread");
+        }
+    })
+}
 
-    let rt_to_shutdown: Option<Arc<Runtime>>;
-    unsafe {
-        let state = Box::from_raw(client_ptr as *mut WhatsAppBridgeState);
-        let client_opt = state.client.lock().ok().and_then(|mut g| g.take());
-        let runner_opt = state.runner.lock().ok().and_then(|mut r| r.take());
+/// Disconnects the client and shuts its runtime down. Runs on the
+/// `wa-teardown` thread, which is not a runtime thread, so `block_on` and
+/// dropping the runtime are allowed here.
+fn teardown_client(state: WhatsAppBridgeState) {
+    install_panic_hook();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        for _ in 0..20 {
+            if !IS_SAVING_DISK.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        let client_opt = state.client.lock_or_recover().take();
+        let runner_opt = state.runner.lock_or_recover().take();
 
         state.runtime.block_on(async {
             if let Some(c) = client_opt {
@@ -7578,16 +7746,30 @@ pub extern "C" fn wa_destroy_client(client_ptr: *mut c_void) {
             }
         });
 
-        rt_to_shutdown = Some(state.runtime.clone());
-        drop(state);
-    }
-
-    if let Some(rt_arc) = rt_to_shutdown {
-        if let Ok(rt) = Arc::try_unwrap(rt_arc) {
-            rt.shutdown_timeout(std::time::Duration::from_millis(1200));
+        // A runtime task can hold a clone of the runtime for a moment (for
+        // example `schedule_chats_updated`). Wait for it, so the runtime is
+        // shut down here and never dropped on one of its own worker threads.
+        let mut rt_arc = state.runtime;
+        for _ in 0..40 {
+            match Arc::try_unwrap(rt_arc) {
+                Ok(rt) => {
+                    rt.shutdown_timeout(std::time::Duration::from_millis(1200));
+                    return;
+                }
+                Err(shared) => {
+                    rt_arc = shared;
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
         }
+        bridge_log(
+            BRIDGE_LOG_WARNING,
+            "wa_destroy_client: the runtime was still shared after 2 s; its last owner will drop it",
+        );
+    }));
+    if result.is_err() {
+        bridge_log(BRIDGE_LOG_ERROR, "wa_destroy_client: panic during teardown");
     }
-    })
 }
 
 #[unsafe(no_mangle)]
@@ -7761,5 +7943,171 @@ mod tests {
         .join();
         assert!(m.is_poisoned());
         assert_eq!(*m.lock_or_recover(), 5);
+    }
+
+    // --- FFI v2 completions (plan-02 stage 1) ---------------------------------
+
+    /// Completions seen by `record_completion`: (request ID, status, payload).
+    static COMPLETIONS_SEEN: Mutex<Vec<(u64, c_int, Vec<u8>)>> = Mutex::new(Vec::new());
+    /// Serialises the completion tests: they share the global callback and in-flight count.
+    static COMPLETION_TEST_LOCK: Mutex<()> = Mutex::new(());
+    static NEXT_TEST_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1_000_000);
+
+    extern "C" fn record_completion(request_id: u64, status: c_int, payload: *const u8, len: usize) {
+        // SAFETY: the bridge passes a buffer of `len` bytes that is valid during this call.
+        let bytes = unsafe { std::slice::from_raw_parts(payload, len) }.to_vec();
+        COMPLETIONS_SEEN.lock_or_recover().push((request_id, status, bytes));
+    }
+
+    fn next_request_id() -> u64 {
+        NEXT_TEST_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn completions_for(request_id: u64) -> Vec<(c_int, Vec<u8>)> {
+        COMPLETIONS_SEEN
+            .lock_or_recover()
+            .iter()
+            .filter(|(id, _, _)| *id == request_id)
+            .map(|(_, status, payload)| (*status, payload.clone()))
+            .collect()
+    }
+
+    fn setup_completions() -> std::sync::MutexGuard<'static, ()> {
+        let guard = COMPLETION_TEST_LOCK.lock_or_recover();
+        assert_eq!(wa_register_completion_callback(record_completion), WA_OK);
+        guard
+    }
+
+    fn wait_for_completion(request_id: u64) -> Vec<(c_int, Vec<u8>)> {
+        for _ in 0..200 {
+            let seen = completions_for(request_id);
+            if !seen.is_empty() {
+                // Give a wrongly duplicated completion a moment to show up.
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                return completions_for(request_id);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Vec::new()
+    }
+
+    fn test_runtime() -> Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test runtime")
+    }
+
+    #[test]
+    fn abi_version_is_reported() {
+        assert_eq!(wa_abi_version(), WA_ABI_VERSION);
+    }
+
+    #[test]
+    fn a_finished_request_completes_once_with_its_payload() {
+        let _guard = setup_completions();
+        let rt = test_runtime();
+        let id = next_request_id();
+        let completion = Completion::try_new(id).expect("slot");
+        spawn_request(&rt, completion, async { Ok("3EB0ABC".to_string()) });
+        assert_eq!(wait_for_completion(id), vec![(WA_OK, b"3EB0ABC".to_vec())]);
+    }
+
+    #[test]
+    fn a_failed_request_completes_once_with_its_status() {
+        let _guard = setup_completions();
+        let rt = test_runtime();
+        let id = next_request_id();
+        let completion = Completion::try_new(id).expect("slot");
+        spawn_request(&rt, completion, async { Err(WA_ERR_TIMEOUT) });
+        assert_eq!(wait_for_completion(id), vec![(WA_ERR_TIMEOUT, Vec::new())]);
+    }
+
+    #[test]
+    fn a_panicking_request_completes_with_the_panic_status() {
+        let _guard = setup_completions();
+        let rt = test_runtime();
+        let id = next_request_id();
+        let completion = Completion::try_new(id).expect("slot");
+        spawn_request(&rt, completion, async {
+            if next_request_id() > 0 {
+                panic!("boom in a command task");
+            }
+            Ok(String::new())
+        });
+        assert_eq!(wait_for_completion(id), vec![(WA_ERR_PANIC, Vec::new())]);
+    }
+
+    #[test]
+    fn shutting_the_runtime_down_cancels_pending_requests_once() {
+        let _guard = setup_completions();
+        let rt = test_runtime();
+        let id = next_request_id();
+        let completion = Completion::try_new(id).expect("slot");
+        spawn_request(&rt, completion, async {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            Ok(String::new())
+        });
+        rt.shutdown_timeout(std::time::Duration::from_millis(500));
+        assert_eq!(wait_for_completion(id), vec![(WA_ERR_CANCELLED, Vec::new())]);
+    }
+
+    #[test]
+    fn a_dropped_completion_reports_cancelled() {
+        let _guard = setup_completions();
+        let id = next_request_id();
+        drop(Completion::try_new(id).expect("slot"));
+        assert_eq!(completions_for(id), vec![(WA_ERR_CANCELLED, Vec::new())]);
+    }
+
+    #[test]
+    fn requests_over_the_in_flight_limit_are_refused() {
+        let _guard = setup_completions();
+        let mut held = Vec::new();
+        let refused = loop {
+            match Completion::try_new(next_request_id()) {
+                Ok(c) => held.push(c),
+                Err(status) => break status,
+            }
+            assert!(held.len() <= MAX_IN_FLIGHT_REQUESTS, "the limit was not enforced");
+        };
+        assert_eq!(refused, WA_ERR_BUSY);
+        drop(held);
+        assert!(Completion::try_new(next_request_id()).is_ok());
+    }
+
+    #[test]
+    fn owned_str_rejects_null_bad_utf8_and_oversized_input() {
+        // SAFETY: every pointer below is null or a NUL-terminated buffer that outlives the call.
+        unsafe {
+            assert_eq!(owned_str(std::ptr::null()), None);
+            let ok = CString::new("chat@s.whatsapp.net").unwrap();
+            assert_eq!(owned_str(ok.as_ptr()).as_deref(), Some("chat@s.whatsapp.net"));
+            let bad = CString::new(vec![0xff, 0xfe]).unwrap();
+            assert_eq!(owned_str(bad.as_ptr()), None);
+            let big = CString::new(vec![b'a'; MAX_INPUT_STRING_BYTES + 1]).unwrap();
+            assert_eq!(owned_str(big.as_ptr()), None);
+        }
+    }
+
+    #[test]
+    fn command_exports_reject_a_null_client_without_completing() {
+        let _guard = setup_completions();
+        let id = next_request_id();
+        let chat = CString::new("1@s.whatsapp.net").unwrap();
+        let text = CString::new("hi").unwrap();
+        let status = wa_send_message(
+            std::ptr::null_mut(),
+            id,
+            chat.as_ptr(),
+            text.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+        );
+        assert_eq!(status, WA_ERR_INVALID_ARGUMENT);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(completions_for(id).is_empty());
     }
 }
