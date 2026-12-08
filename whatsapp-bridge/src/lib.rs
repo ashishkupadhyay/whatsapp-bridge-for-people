@@ -475,6 +475,60 @@ fn audio_mimetype(path: &str) -> &'static str {
     }
 }
 
+/// The mimetype of a document from its extension, for the common types people send. Anything
+/// else is `application/octet-stream`.
+fn document_mimetype(file_name: &str) -> &'static str {
+    let ext = std::path::Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "pdf" => "application/pdf",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+        "odp" => "application/vnd.oasis.opendocument.presentation",
+        "rtf" => "application/rtf",
+        "txt" | "log" => "text/plain",
+        "csv" => "text/csv",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "html" | "htm" => "text/html",
+        "epub" => "application/epub+zip",
+        "zip" => "application/zip",
+        "rar" => "application/vnd.rar",
+        "7z" => "application/x-7z-compressed",
+        "gz" => "application/gzip",
+        "tar" => "application/x-tar",
+        "apk" => "application/vnd.android.package-archive",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "heic" => "image/heic",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "avi" => "video/x-msvideo",
+        "3gp" => "video/3gpp",
+        "mp3" => "audio/mpeg",
+        "m4a" | "aac" => "audio/mp4",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "ogg" | "opus" => "audio/ogg",
+        _ => "application/octet-stream",
+    }
+}
+
 /// WhatsApp's size limits per media type, in bytes (UX-CHAT-33). Serialised as the payload of
 /// `wa_get_media_limits`.
 #[derive(serde::Serialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -6603,16 +6657,11 @@ async fn send_media_task(
                 },
             ),
             _ => {
-                let lower = path_str.to_lowercase();
-                let mime = if lower.ends_with(".pdf") {
-                    "application/pdf"
-                } else if lower.ends_with(".zip") {
-                    "application/zip"
-                } else if lower.ends_with(".txt") {
-                    "text/plain"
-                } else {
-                    "application/octet-stream"
-                }.to_string();
+                // The real type: phones name a received document from its mimetype, so the old
+                // application/octet-stream for anything but PDF, ZIP and TXT turned an .mkv into
+                // a .bin file on the phone (Ashish, 2026-12-09).
+                let type_source = actual_filename.as_deref().unwrap_or(path_str);
+                let mime = document_mimetype(type_source).to_string();
 
                 whatsapp_rust::media::document_message(
                     upload,
@@ -8236,6 +8285,12 @@ mod tests {
         assert_eq!(audio_mimetype("song.mp3"), "audio/mpeg");
         assert_eq!(audio_mimetype("note.m4a"), "audio/mp4");
         assert_eq!(audio_mimetype("voice.ogg"), "audio/ogg; codecs=opus");
+        assert_eq!(document_mimetype("Holiday Film.MKV"), "video/x-matroska");
+        assert_eq!(document_mimetype("report.docx"), "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+        assert_eq!(document_mimetype("notes.txt"), "text/plain");
+        assert_eq!(document_mimetype("archive.tar.gz"), "application/gzip");
+        assert_eq!(document_mimetype("README"), "application/octet-stream");
+        assert_eq!(document_mimetype("odd.xyz"), "application/octet-stream");
     }
 
     #[test]
