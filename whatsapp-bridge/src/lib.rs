@@ -18,6 +18,9 @@ use whatsapp_rust::buffa::MessageField;
 use whatsapp_rust::wacore::types::presence::ReceiptType;
 use base64::Engine;
 
+mod events;
+use events::BridgeEvent;
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct StoredDownloadParams {
     pub direct_path: String,
@@ -124,16 +127,12 @@ static CONTACT_NAMES: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 static MEDIA_PARAMS: Mutex<Option<HashMap<String, StoredDownloadParams>>> = Mutex::new(None);
 static CACHE_PATH: Mutex<Option<String>> = Mutex::new(None);
 
-static MESSAGE_CALLBACK: Mutex<Option<extern "C" fn(*const c_char)>> = Mutex::new(None);
-static SYNC_PROGRESS_CALLBACK: Mutex<Option<extern "C" fn(c_int)>> = Mutex::new(None);
-static CHATS_UPDATED_CALLBACK: Mutex<Option<extern "C" fn()>> = Mutex::new(None);
-static CHAT_READ_CALLBACK: Mutex<Option<extern "C" fn(*const c_char)>> = Mutex::new(None);
-static HISTORY_CHUNK_CALLBACK: Mutex<Option<extern "C" fn(*const c_char)>> = Mutex::new(None);
-static CONNECTION_STATE_CALLBACK: Mutex<Option<extern "C" fn(c_int)>> = Mutex::new(None);
-static PICTURE_UPDATED_CALLBACK: Mutex<Option<extern "C" fn(*const c_char, *const c_char)>> = Mutex::new(None);
 static ACK_WAITERS: Mutex<Option<HashMap<String, tokio::sync::oneshot::Sender<bool>>>> = Mutex::new(None);
 static PENDING_RECEIPTS: Mutex<Option<HashMap<String, i32>>> = Mutex::new(None);
-static DOWNLOAD_PROGRESS_CALLBACK: Mutex<Option<extern "C" fn(*const c_char, i64, i64)>> = Mutex::new(None);
+/// Hash of each chat as last sent in a `chatsChanged` event, so the next event carries only
+/// the chats that changed (plan-02 stage 2a). `None` until the first event after a reset,
+/// which then carries the full list.
+static CHATS_SENT: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 static FAILED_PICTURES: Mutex<Option<HashMap<String, (std::time::Instant, bool)>>> = Mutex::new(None);
 static PIC_RATE_LIMIT_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -280,7 +279,7 @@ pub extern "C" fn wa_register_log_callback(callback: extern "C" fn(c_int, *const
 /// Version of the C ABI. C# refuses to start with a bridge that reports a
 /// different value (ARCH-FFI-13). Bump it whenever an export's signature, a
 /// status code or a payload format changes.
-pub const WA_ABI_VERSION: u32 = 3;
+pub const WA_ABI_VERSION: u32 = 4;
 
 /// Status codes shared by command exports and completions. They mirror
 /// `People.Interop.BridgeStatus`; keep the two lists in step.
@@ -943,46 +942,90 @@ fn find_lids_for_pn_global(pn_bare: &str) -> Vec<String> {
 }
 
 fn notify_connection_state(state: c_int) {
-    if let Ok(cb_guard) = CONNECTION_STATE_CALLBACK.lock() {
-        if let Some(cb) = *cb_guard {
-            cb(state);
-        }
-    }
+    events::push(BridgeEvent::ConnectionState { state });
 }
 
 fn notify_history_chunk(chat_id: &str) {
-    if let Ok(cb_guard) = HISTORY_CHUNK_CALLBACK.lock() {
-        if let Some(cb) = *cb_guard {
-            if let Ok(c_str) = CString::new(chat_id) {
-                cb(c_str.as_ptr());
-            }
-        }
-    }
+    events::push(BridgeEvent::HistoryChunk { chat_id });
 }
 
 fn notify_chat_read(chat_id: &str) {
-    if let Ok(cb_guard) = CHAT_READ_CALLBACK.lock() {
-        if let Some(cb) = *cb_guard {
-            if let Ok(c_str) = CString::new(chat_id) {
-                cb(c_str.as_ptr());
-            }
-        }
-    }
+    events::push(BridgeEvent::ChatRead { chat_id });
 }
 
 fn notify_picture_updated(chat_id: &str, url: &str) {
-    let cb_opt = PICTURE_UPDATED_CALLBACK.lock().ok().and_then(|g| *g);
-    if let Some(cb) = cb_opt {
-        if let (Ok(c_id), Ok(c_url)) = (CString::new(chat_id), CString::new(url)) {
-            cb(c_id.as_ptr(), c_url.as_ptr());
-        }
+    events::push(BridgeEvent::PictureUpdated { chat_id, url });
+}
+
+fn notify_error(message: &str) {
+    events::push(BridgeEvent::Error { message });
+}
+
+/// Sends one serialized `NativeMessage` (new or changed) as a `message` event.
+fn emit_message<T: Serialize>(message: &T) {
+    if let Ok(json) = serde_json::to_string(message) {
+        events::push_encoded(events::encode_message_json(&json));
     }
 }
 
+/// Chats per `chatsChanged` event, so one event stays well under the batch size limit.
+const CHATS_PER_EVENT: usize = 100;
+
+/// Forgets which chats C# has, so the next `chatsChanged` event carries the full list.
+/// Called when a connection starts and when the session is cleared.
+fn reset_chat_delta() {
+    *CHATS_SENT.lock_or_recover() = None;
+}
+
+/// Sends the chats that changed since the last `chatsChanged` event (all of them, marked
+/// `full`, after a reset), instead of telling C# to read the whole list again.
 fn invoke_chats_updated_cb() {
-    let cb_opt = CHATS_UPDATED_CALLBACK.lock().ok().and_then(|g| *g);
-    if let Some(cb) = cb_opt {
-        cb();
+    use std::hash::{Hash, Hasher};
+    let chats = chat_list_snapshot();
+    let mut encoded: Vec<(String, String, u64)> = Vec::with_capacity(chats.len());
+    for chat in &chats {
+        if let Ok(json) = serde_json::to_string(chat) {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            json.hash(&mut hasher);
+            encoded.push((chat.id.clone(), json, hasher.finish()));
+        }
+    }
+
+    let (changed, removed, full) = {
+        let mut sent_guard = CHATS_SENT.lock_or_recover();
+        let full = sent_guard.is_none();
+        let sent = sent_guard.get_or_insert_with(HashMap::new);
+        let mut changed: Vec<usize> = Vec::new();
+        let mut current: HashSet<&str> = HashSet::with_capacity(encoded.len());
+        for (i, (id, _, hash)) in encoded.iter().enumerate() {
+            current.insert(id.as_str());
+            if full || sent.get(id) != Some(hash) {
+                changed.push(i);
+                sent.insert(id.clone(), *hash);
+            }
+        }
+        let removed: Vec<String> = sent.keys().filter(|id| !current.contains(id.as_str())).cloned().collect();
+        for id in &removed {
+            sent.remove(id);
+        }
+        (changed, removed, full)
+    };
+
+    if changed.is_empty() && removed.is_empty() && !full {
+        return;
+    }
+    if changed.is_empty() {
+        events::push_encoded(events::encode_chats_changed(&[], &removed, full, false));
+        return;
+    }
+    // A long list goes as several events (`more` on all but the last); the removed IDs ride
+    // on the last.
+    let chunks: Vec<&[usize]> = changed.chunks(CHATS_PER_EVENT).collect();
+    let last = chunks.len() - 1;
+    for (n, chunk) in chunks.into_iter().enumerate() {
+        let jsons: Vec<&str> = chunk.iter().map(|&i| encoded[i].1.as_str()).collect();
+        let removed_part: &[String] = if n == last { &removed } else { &[] };
+        events::push_encoded(events::encode_chats_changed(&jsons, removed_part, full, n != last));
     }
 }
 
@@ -1120,10 +1163,7 @@ fn clear_transient_failed_pictures() {
 }
 
 fn invoke_sync_progress_cb(pct: i32) {
-    let cb_opt = SYNC_PROGRESS_CALLBACK.lock().ok().and_then(|g| *g);
-    if let Some(cb) = cb_opt {
-        cb(pct);
-    }
+    events::push(BridgeEvent::SyncProgress { percent: pct });
 }
 
 fn now_unix_millis() -> u64 {
@@ -3322,6 +3362,7 @@ pub extern "C" fn wa_clear_session(db_path: *const c_char) -> c_int {
     if let Ok(mut g) = PENDING_RECEIPTS.lock() { *g = Some(HashMap::new()); }
     if let Ok(mut g) = FAILED_PICTURES.lock() { *g = Some(HashMap::new()); }
     if let Ok(mut g) = ACK_WAITERS.lock() { *g = Some(HashMap::new()); }
+    reset_chat_delta();
 
     PIC_RATE_LIMIT_UNTIL.store(0, std::sync::atomic::Ordering::Relaxed);
     INITIAL_SYNC_DONE.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -3394,10 +3435,9 @@ pub extern "C" fn wa_load_cache(db_path: *const c_char) -> c_int {
 pub extern "C" fn wa_authenticate_qr(
     client_ptr: *mut c_void,
     db_path: *const c_char,
-    qr_callback: extern "C" fn(*const c_char),
-    success_callback: extern "C" fn(),
-    error_callback: extern "C" fn(*const c_char),
 ) -> c_int {
+    // The QR code, "authenticated" and fatal errors arrive as `qr`, `authenticated` and
+    // `error` events on the event stream (plan-02 stage 2a).
     ffi_guard("wa_authenticate_qr", -1, || {
     if client_ptr.is_null() {
         return -1;
@@ -3421,6 +3461,8 @@ pub extern "C" fn wa_authenticate_qr(
         }
     }
     let conn_epoch = CONNECTION_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    // The first chat list event of a connection carries the full list, so C# starts in step.
+    reset_chat_delta();
     OFFLINE_IB_COMPLETED.store(false, std::sync::atomic::Ordering::SeqCst);
     SYNC_PAUSED_UI.store(false, std::sync::atomic::Ordering::SeqCst);
     INITIAL_SYNC_DONE.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -3447,9 +3489,7 @@ pub extern "C" fn wa_authenticate_qr(
                 let err_msg = format!("Failed to init SQLite store at '{}': {}", db_path_str, e);
                 eprintln!("{err_msg}");
                 notify_connection_state(-1);
-                if let Ok(c_err) = CString::new(err_msg) {
-                    error_callback(c_err.as_ptr());
-                }
+                notify_error(&err_msg);
                 return;
             }
         };
@@ -3499,20 +3539,14 @@ pub extern "C" fn wa_authenticate_qr(
                 whatsapp_rust::wacore::iq::abprops::web::DEFAULT_VIDEO_LIMIT_MB,
                 whatsapp_rust::wacore::iq::abprops::web::DEFAULT_AUDIO_LIMIT_MB,
             ])
-            .on_qr_code(move |code, _timeout| {
-                let cb = qr_callback;
-                async move {
-                    if let Ok(c_str) = CString::new(code) {
-                        cb(c_str.as_ptr());
-                    }
-                }
+            .on_qr_code(move |code, _timeout| async move {
+                events::push(BridgeEvent::Qr { code: &code });
             })
             .on_connected({
                 let cache_path = cache_path_conn;
                 let store = store_conn;
                 let client_ref = client_ref_conn;
                 move |client| {
-                    let cb = success_callback;
                     let cache_path = cache_path.clone();
                     let store = store.clone();
                     let client_ref = client_ref.clone();
@@ -3520,7 +3554,7 @@ pub extern "C" fn wa_authenticate_qr(
                         if let Ok(mut g) = client_ref.lock() {
                             *g = Some(client.clone());
                         }
-                        cb();
+                        events::push(BridgeEvent::Authenticated);
                         notify_connection_state(1);
                         clear_transient_failed_pictures();
                         if !INITIAL_SYNC_DONE.load(std::sync::atomic::Ordering::SeqCst) {
@@ -4268,15 +4302,9 @@ pub extern "C" fn wa_authenticate_qr(
                                 };
                                 eprintln!("{}", msg);
                                 save_global_cache_to_disk();
-                                if let Ok(guard) = SYNC_PROGRESS_CALLBACK.lock() {
-                                    if let Some(cb) = *guard {
-                                        cb(-1);
-                                    }
-                                }
+                                invoke_sync_progress_cb(-1);
                                 notify_connection_state(-1);
-                                if let Ok(c_err) = CString::new(msg) {
-                                    error_callback(c_err.as_ptr());
-                                }
+                                notify_error(&msg);
                             }
                             Event::Receipt(r) => {
                                 let raw_chat = r.source.chat.to_string();
@@ -4471,18 +4499,8 @@ pub extern "C" fn wa_authenticate_qr(
                                 }
 
                                 // 1. Notify message status update immediately to UI
-                                if !updated_messages.is_empty() {
-                                    if let Ok(cb_guard) = MESSAGE_CALLBACK.lock() {
-                                        if let Some(cb) = *cb_guard {
-                                            for um in &updated_messages {
-                                                if let Ok(json) = serde_json::to_string(um) {
-                                                    if let Ok(c_str) = CString::new(json) {
-                                                        cb(c_str.as_ptr());
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
+                                for um in &updated_messages {
+                                    emit_message(um);
                                 }
 
                                 // 2. Persist updated status to cache (throttled) and notify UI
@@ -4585,15 +4603,7 @@ pub extern "C" fn wa_authenticate_qr(
                                     if acked_msg.is_some() || chat_changed {
                                         save_global_cache_to_disk_throttled(false);
                                         if let Some(ref m) = acked_msg {
-                                            if let Ok(cb_guard) = MESSAGE_CALLBACK.lock() {
-                                                if let Some(cb) = *cb_guard {
-                                                    if let Ok(json) = serde_json::to_string(m) {
-                                                        if let Ok(c_str) = CString::new(json) {
-                                                            cb(c_str.as_ptr());
-                                                        }
-                                                    }
-                                                }
-                                            }
+                                            emit_message(m);
                                         }
                                         schedule_chats_updated();
                                     }
@@ -4902,15 +4912,7 @@ pub extern "C" fn wa_authenticate_qr(
                                 }
                                 if let Some(m) = updated_msg {
                                     save_global_cache_to_disk_throttled(false);
-                                    if let Ok(cb_guard) = MESSAGE_CALLBACK.lock() {
-                                        if let Some(cb) = *cb_guard {
-                                            if let Ok(json) = serde_json::to_string(&m) {
-                                                if let Ok(c_str) = CString::new(json) {
-                                                    cb(c_str.as_ptr());
-                                                }
-                                            }
-                                        }
-                                    }
+                                    emit_message(&m);
                                 }
                                 if early_learned_pushname {
                                     let mut updated_p = Vec::new();
@@ -5420,16 +5422,7 @@ pub extern "C" fn wa_authenticate_qr(
                         // Throttled cache write to prevent I/O disk thrashing during catch-up sync
                         save_global_cache_to_disk_throttled(false);
 
-                        // Notify message callback
-                        if let Ok(cb_guard) = MESSAGE_CALLBACK.lock() {
-                            if let Some(cb) = *cb_guard {
-                                if let Ok(json) = serde_json::to_string(&native_msg) {
-                                    if let Ok(c_str) = CString::new(json) {
-                                        cb(c_str.as_ptr());
-                                    }
-                                }
-                            }
-                        }
+                        emit_message(&native_msg);
 
                         for cid in &notified_chats {
                             notify_history_chunk(cid);
@@ -5447,9 +5440,7 @@ pub extern "C" fn wa_authenticate_qr(
             Err(e) => {
                 let err_msg = format!("Failed to build WhatsApp bot: {}", e);
                 eprintln!("{err_msg}");
-                if let Ok(c_err) = CString::new(err_msg) {
-                    error_callback(c_err.as_ptr());
-                }
+                notify_error(&err_msg);
                 return;
             }
         };
@@ -5465,11 +5456,7 @@ pub extern "C" fn wa_authenticate_qr(
         }
         save_global_cache_to_disk();
         if CONNECTION_EPOCH.load(std::sync::atomic::Ordering::Relaxed) == conn_epoch {
-            if let Ok(guard) = SYNC_PROGRESS_CALLBACK.lock() {
-                if let Some(cb) = *guard {
-                    cb(-1);
-                }
-            }
+            invoke_sync_progress_cb(-1);
             notify_connection_state(-1);
         }
     });
@@ -5522,6 +5509,16 @@ pub extern "C" fn wa_is_runner_alive(client_ptr: *mut c_void) -> c_int {
 #[unsafe(no_mangle)]
 pub extern "C" fn wa_get_chats(_client_ptr: *mut c_void) -> *mut c_char {
     ffi_guard("wa_get_chats", std::ptr::null_mut(), || {
+    let chats_vec = chat_list_snapshot();
+    let json = serde_json::to_string(&chats_vec).unwrap_or_else(|_| "[]".to_string());
+    CString::new(json).unwrap_or_else(|_| CString::new("[]").unwrap()).into_raw()
+    })
+}
+
+/// The chat list as C# shows it: chats with a message or a title, group subjects filled in,
+/// previews enriched with names, newest first. Shared by `wa_get_chats` and the
+/// `chatsChanged` event so both always agree.
+fn chat_list_snapshot() -> Vec<NativeChat> {
     let mut chats_vec: Vec<NativeChat> = {
         let mut guard = CHATS.lock_or_recover();
         let map = guard.get_or_insert_with(HashMap::new);
@@ -5561,10 +5558,7 @@ pub extern "C" fn wa_get_chats(_client_ptr: *mut c_void) -> *mut c_char {
 
     // Sort newest first
     chats_vec.sort_by(|a, b| b.lastMessageTimestamp.cmp(&a.lastMessageTimestamp));
-
-    let json = serde_json::to_string(&chats_vec).unwrap_or_else(|_| "[]".to_string());
-    CString::new(json).unwrap_or_else(|_| CString::new("[]").unwrap()).into_raw()
-    })
+    chats_vec
 }
 
 #[unsafe(no_mangle)]
@@ -6335,15 +6329,9 @@ async fn send_text_task(
     Ok(real_id)
 }
 
-/// Sends a message to the C# message callback. The function pointer is copied
-/// out first so no lock is held during the call (ARCH-FFI-15).
+/// Sends an already serialized message as a `message` event.
 fn emit_message_json(json_str: String) {
-    let callback = *MESSAGE_CALLBACK.lock_or_recover();
-    if let Some(cb) = callback {
-        if let Ok(c_str) = CString::new(json_str) {
-            cb(c_str.as_ptr());
-        }
-    }
+    events::push_encoded(events::encode_message_json(&json_str));
 }
 
 /// Sends (or, with an empty `emoji`, removes) a reaction. Async command; the
@@ -6773,13 +6761,8 @@ impl std::io::Write for ProgressFile {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let n = self.file.write(buf)?;
         self.written += n as u64;
-        // Copy the pointer out so the lock isn't held during the callback (ARCH-FFI-15).
-        let callback = *DOWNLOAD_PROGRESS_CALLBACK.lock_or_recover();
-        if let Some(cb) = callback {
-            if let Ok(c_id) = CString::new(self.msg_id.clone()) {
-                cb(c_id.as_ptr(), self.written as i64, self.total_len as i64);
-            }
-        }
+        // Coalesced on the event stream: C# sees at most one update per batch.
+        events::push_download_progress(&self.msg_id, self.written as i64, self.total_len as i64);
         Ok(n)
     }
 
@@ -6800,24 +6783,9 @@ impl whatsapp_rust::wacore::download::DownloadWriter for ProgressFile {
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn wa_register_download_progress_callback(
-    _client_ptr: *mut c_void,
-    callback: extern "C" fn(*const c_char, i64, i64),
-) -> c_int {
-    ffi_guard("wa_register_download_progress_callback", -1, || {
-    if let Ok(mut cb) = DOWNLOAD_PROGRESS_CALLBACK.lock() {
-        *cb = Some(callback);
-        0
-    } else {
-        -1
-    }
-    })
-}
-
 /// Downloads a received attachment to `output_path`. Async command; the
-/// completion payload is the path written. Progress is reported through the
-/// download progress callback.
+/// completion payload is the path written. Progress is reported as
+/// `downloadProgress` events.
 #[unsafe(no_mangle)]
 pub extern "C" fn wa_download_media(
     client_ptr: *mut c_void,
@@ -7287,108 +7255,21 @@ pub extern "C" fn wa_fetch_older_messages(
     })
 }
 
+/// Registers the callback for the event stream (plan-02 stage 2a), replacing the eight
+/// per-kind callbacks of ABI 3. Call it once at startup. `user_data` is passed back
+/// unchanged on every call. The callback receives a UTF-8 JSON array of events, borrowed
+/// for the call only, on the bridge's `wa-events` thread; it must copy the bytes and return
+/// without calling back into the bridge. Pass a null callback to stop delivery. Returns
+/// `WA_OK`.
 #[unsafe(no_mangle)]
-pub extern "C" fn wa_register_message_callback(
-    _client_ptr: *mut c_void,
-    callback: extern "C" fn(*const c_char),
+pub extern "C" fn wa_register_event_callback(
+    callback: Option<events::EventCallback>,
+    user_data: *mut c_void,
 ) -> c_int {
-    ffi_guard("wa_register_message_callback", -1, || {
-    if let Ok(mut cb) = MESSAGE_CALLBACK.lock() {
-        *cb = Some(callback);
-        0
-    } else {
-        -1
-    }
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn wa_register_sync_progress_callback(
-    _client_ptr: *mut c_void,
-    callback: extern "C" fn(c_int),
-) -> c_int {
-    ffi_guard("wa_register_sync_progress_callback", -1, || {
-    if let Ok(mut cb) = SYNC_PROGRESS_CALLBACK.lock() {
-        *cb = Some(callback);
-        0
-    } else {
-        -1
-    }
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn wa_register_chats_updated_callback(
-    _client_ptr: *mut c_void,
-    callback: extern "C" fn(),
-) -> c_int {
-    ffi_guard("wa_register_chats_updated_callback", -1, || {
-    if let Ok(mut cb) = CHATS_UPDATED_CALLBACK.lock() {
-        *cb = Some(callback);
-        0
-    } else {
-        -1
-    }
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn wa_register_chat_read_callback(
-    _client_ptr: *mut c_void,
-    callback: extern "C" fn(*const c_char),
-) -> c_int {
-    ffi_guard("wa_register_chat_read_callback", -1, || {
-    if let Ok(mut cb) = CHAT_READ_CALLBACK.lock() {
-        *cb = Some(callback);
-        0
-    } else {
-        -1
-    }
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn wa_register_history_chunk_callback(
-    _client_ptr: *mut c_void,
-    callback: extern "C" fn(*const c_char),
-) -> c_int {
-    ffi_guard("wa_register_history_chunk_callback", -1, || {
-    if let Ok(mut cb) = HISTORY_CHUNK_CALLBACK.lock() {
-        *cb = Some(callback);
-        0
-    } else {
-        -1
-    }
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn wa_register_connection_state_callback(
-    _client_ptr: *mut c_void,
-    callback: extern "C" fn(c_int),
-) -> c_int {
-    ffi_guard("wa_register_connection_state_callback", -1, || {
-    if let Ok(mut cb) = CONNECTION_STATE_CALLBACK.lock() {
-        *cb = Some(callback);
-        0
-    } else {
-        -1
-    }
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn wa_register_picture_updated_callback(
-    _client_ptr: *mut c_void,
-    callback: extern "C" fn(*const c_char, *const c_char),
-) -> c_int {
-    ffi_guard("wa_register_picture_updated_callback", -1, || {
-    if let Ok(mut cb) = PICTURE_UPDATED_CALLBACK.lock() {
-        *cb = Some(callback);
-        0
-    } else {
-        -1
-    }
+    ffi_guard("wa_register_event_callback", WA_ERR_PANIC, || {
+        install_panic_hook();
+        events::register(callback, user_data);
+        WA_OK
     })
 }
 
@@ -8173,6 +8054,90 @@ pub extern "C" fn wa_free_string(s: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_chat(id: &str, title: &str, ts: i64) -> NativeChat {
+        NativeChat {
+            id: id.to_string(),
+            platformId: "WhatsApp".to_string(),
+            title: title.to_string(),
+            isGroup: false,
+            unreadCount: 0,
+            lastMessageTimestamp: ts,
+            lastMessage: None,
+            pictureUrl: None,
+        }
+    }
+
+    #[test]
+    fn chat_list_events_carry_only_what_changed() {
+        let _events = events::tests::start_collecting();
+        let previous_chats = CHATS.lock_or_recover().take();
+        {
+            let mut chats = CHATS.lock_or_recover();
+            let map = chats.get_or_insert_with(HashMap::new);
+            map.insert("1@s.whatsapp.net".into(), test_chat("1@s.whatsapp.net", "Ana", 100));
+            map.insert("2@s.whatsapp.net".into(), test_chat("2@s.whatsapp.net", "Ben", 200));
+        }
+        reset_chat_delta();
+
+        // First event after a reset: the full list.
+        invoke_chats_updated_cb();
+        // Nothing changed: no event at all.
+        invoke_chats_updated_cb();
+        // One chat changes and one leaves the list.
+        {
+            let mut chats = CHATS.lock_or_recover();
+            let map = chats.get_or_insert_with(HashMap::new);
+            map.get_mut("1@s.whatsapp.net").expect("chat 1").unreadCount = 3;
+            map.remove("2@s.whatsapp.net");
+        }
+        invoke_chats_updated_cb();
+
+        let got = events::tests::collected_events(2);
+        let chat_events: Vec<_> = got.iter().filter(|e| e["type"] == "chatsChanged").collect();
+        assert_eq!(chat_events.len(), 2, "no event when nothing changed");
+        assert_eq!(chat_events[0]["full"], true);
+        assert_eq!(chat_events[0]["chats"].as_array().expect("chats").len(), 2);
+        assert_eq!(chat_events[1]["full"], false);
+        let changed = chat_events[1]["chats"].as_array().expect("chats");
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0]["id"], "1@s.whatsapp.net");
+        assert_eq!(changed[0]["unreadCount"], 3);
+        assert_eq!(chat_events[1]["removed"][0], "2@s.whatsapp.net");
+
+        *CHATS.lock_or_recover() = previous_chats;
+        reset_chat_delta();
+        events::register(None, std::ptr::null_mut());
+    }
+
+    #[test]
+    fn a_long_chat_list_is_split_into_parts() {
+        let _events = events::tests::start_collecting();
+        let previous_chats = CHATS.lock_or_recover().take();
+        {
+            let mut chats = CHATS.lock_or_recover();
+            let map = chats.get_or_insert_with(HashMap::new);
+            for i in 0..(CHATS_PER_EVENT + 50) {
+                let id = format!("{i}@s.whatsapp.net");
+                map.insert(id.clone(), test_chat(&id, "Chat", i as i64 + 1));
+            }
+        }
+        reset_chat_delta();
+        invoke_chats_updated_cb();
+
+        let got = events::tests::collected_events(2);
+        let parts: Vec<_> = got.iter().filter(|e| e["type"] == "chatsChanged").collect();
+        assert_eq!(parts.len(), 2);
+        assert!(parts.iter().all(|p| p["full"] == true));
+        assert_eq!(parts[0]["more"], true);
+        assert_eq!(parts[1]["more"], false);
+        let total: usize = parts.iter().map(|p| p["chats"].as_array().expect("chats").len()).sum();
+        assert_eq!(total, CHATS_PER_EVENT + 50);
+
+        *CHATS.lock_or_recover() = previous_chats;
+        reset_chat_delta();
+        events::register(None, std::ptr::null_mut());
+    }
 
     #[test]
     fn staged_upload_encrypts_to_disk_and_cleans_up() {
