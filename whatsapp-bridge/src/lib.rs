@@ -2620,6 +2620,24 @@ fn format_chat_title(
     group_names: &HashMap<String, String>,
     lid_mappings: &HashMap<String, String>,
 ) -> String {
+    // One-off callers only: this builds the reverse LID index from every mapping. Loops over
+    // chats call format_chat_title_with_rev with an index built once (about 1 ms per build
+    // with 4,642 mappings, which made each name backfill take 0.6 s; 2026-12-10 retest).
+    if chat_id.ends_with("@g.us") {
+        return format_chat_title_with_rev(chat_id, conv_name, contact_names, group_names, lid_mappings, &HashMap::new());
+    }
+    let rev_lids = build_reverse_lid_index(lid_mappings);
+    format_chat_title_with_rev(chat_id, conv_name, contact_names, group_names, lid_mappings, &rev_lids)
+}
+
+fn format_chat_title_with_rev(
+    chat_id: &str,
+    conv_name: Option<&str>,
+    contact_names: &HashMap<String, String>,
+    group_names: &HashMap<String, String>,
+    lid_mappings: &HashMap<String, String>,
+    rev_lids: &HashMap<String, Vec<String>>,
+) -> String {
     if chat_id.ends_with("@g.us") {
         if let Some(name) = conv_name {
             let trimmed = name.trim();
@@ -2636,8 +2654,7 @@ fn format_chat_title(
         return "Group Chat".to_string();
     }
 
-    let rev_lids = build_reverse_lid_index(lid_mappings);
-    let keys = collect_lookup_keys(chat_id, lid_mappings, &rev_lids);
+    let keys = collect_lookup_keys(chat_id, lid_mappings, rev_lids);
     if let Some(cname) = lookup_first_valid(&keys, contact_names, false) {
         return cname.to_string();
     }
@@ -2708,7 +2725,7 @@ fn backfill_names_in_maps(
 
     for (cid, chat) in chats_map.iter_mut() {
         if !chat.isGroup {
-            let new_title = format_chat_title(cid, None, contact_names, pushnames, &HashMap::new(), lid_mappings);
+            let new_title = format_chat_title_with_rev(cid, None, contact_names, &HashMap::new(), lid_mappings, rev_lids);
             if should_upgrade_name(&chat.title, &new_title) {
                 chat.title = new_title;
                 dirty_cids.insert(cid.clone());
@@ -2773,6 +2790,102 @@ fn run_global_name_backfill(updated_chat_ids: Option<&mut Vec<String>>) {
     let msgs_map = msgs_guard.as_mut().unwrap_or(&mut empty_msgs);
 
     backfill_names_in_maps(chats_map, msgs_map, &contact_names, &pushnames, &lid_mappings, &rev_lids, updated_chat_ids);
+}
+
+// Name backfills asked for by events. A backfill walks every chat and message while holding
+// CHATS and MESSAGES (0.06 to 0.2 s for a large account, `name_backfill_cost_probe`; 0.6 to 0.8 s
+// before the chat titles shared one reverse LID index), and sign-in brings hundreds of contact,
+// push name, presence and group events. Running one per event kept both locks taken for minutes
+// in the 2026-12-10 retest, which stalled the sync bar, the sync screen and picture lookups. So
+// events only ask for one, and a single worker runs it after a short settle time, at most about
+// once a second; every request made before a run starts is covered by that run.
+static NAME_BACKFILL: CoalescedJob = CoalescedJob::new(
+    "wa-name-backfill",
+    std::time::Duration::from_millis(250),
+    std::time::Duration::from_secs(1),
+    run_name_backfill_and_notify,
+);
+
+/// Asks for a name backfill. Returns at once; the chats whose names change are announced with
+/// `historyChunk` and `chatsChanged` events when the backfill has run.
+fn request_name_backfill() {
+    NAME_BACKFILL.request();
+}
+
+/// A job that many callers can ask for and that one worker thread runs: after a request it waits
+/// `settle` so a burst of requests is covered by one run, and it starts runs at most once per
+/// `min_gap`. A request made while a run is going gets one more run after it.
+struct CoalescedJob {
+    name: &'static str,
+    settle: std::time::Duration,
+    min_gap: std::time::Duration,
+    work: fn(),
+    pending: std::sync::atomic::AtomicBool,
+    worker: std::sync::OnceLock<Option<std::thread::Thread>>,
+}
+
+impl CoalescedJob {
+    const fn new(name: &'static str, settle: std::time::Duration, min_gap: std::time::Duration, work: fn()) -> Self {
+        Self {
+            name,
+            settle,
+            min_gap,
+            work,
+            pending: std::sync::atomic::AtomicBool::new(false),
+            worker: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn request(&'static self) {
+        self.pending.store(true, std::sync::atomic::Ordering::SeqCst);
+        let worker = self.worker.get_or_init(|| {
+            match std::thread::Builder::new().name(self.name.to_string()).spawn(move || self.run_worker()) {
+                Ok(handle) => Some(handle.thread().clone()),
+                Err(_) => {
+                    bridge_log(BRIDGE_LOG_WARNING, "Couldn't start a bridge worker thread; its job runs on the caller's thread.");
+                    None
+                }
+            }
+        });
+        match worker {
+            Some(thread) => thread.unpark(),
+            None => {
+                if self.pending.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    (self.work)();
+                }
+            }
+        }
+    }
+
+    fn run_worker(&'static self) {
+        loop {
+            if !self.pending.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::park();
+                continue;
+            }
+            // Let the rest of a burst arrive, so one run covers it.
+            std::thread::sleep(self.settle);
+            let started = std::time::Instant::now();
+            self.pending.store(false, std::sync::atomic::Ordering::SeqCst);
+            if std::panic::catch_unwind(self.work).is_err() {
+                bridge_log(BRIDGE_LOG_ERROR, "A bridge worker job failed; it runs again on the next request.");
+            }
+            if let Some(rest) = self.min_gap.checked_sub(started.elapsed() + self.settle) {
+                std::thread::sleep(rest);
+            }
+        }
+    }
+}
+fn run_name_backfill_and_notify() {
+    let mut updated = Vec::new();
+    run_global_name_backfill(Some(&mut updated));
+    save_global_cache_to_disk_throttled(false);
+    for cid in &updated {
+        notify_history_chunk(cid);
+    }
+    if !updated.is_empty() {
+        schedule_chats_updated();
+    }
 }
 
 fn enrich_native_messages_from_globals(msgs: &mut [NativeMessage]) {
@@ -3015,7 +3128,7 @@ fn process_single_conversation(
         }
     }
 
-    let title = format_chat_title(&chat_id, conv_name, contact_names, pushnames, group_names, lid_mappings);
+    let title = format_chat_title_with_rev(&chat_id, conv_name, contact_names, group_names, lid_mappings, rev_lids);
 
     let mut chat_msgs = Vec::new();
     let mut latest_ts: i64 = 0;
@@ -3747,7 +3860,7 @@ pub extern "C" fn wa_authenticate_qr(
                                 }
                             }
                         }
-                        run_global_name_backfill(None);
+                        request_name_backfill();
 
                         let lid_mappings = {
                             let g = LID_MAPPINGS.lock_or_recover();
@@ -3804,7 +3917,7 @@ pub extern "C" fn wa_authenticate_qr(
                                 }
                             }
 
-                            run_global_name_backfill(None);
+                            request_name_backfill();
                             save_global_cache_to_disk_throttled(false);
                             schedule_chats_updated();
 
@@ -3856,9 +3969,7 @@ pub extern "C" fn wa_authenticate_qr(
                                     }
                                 }
                                 if learned_any_group_lids {
-                                    run_global_name_backfill(None);
-                                    save_global_cache_to_disk_throttled(false);
-                                    schedule_chats_updated();
+                                    request_name_backfill();
                                 }
                             }
 
@@ -4157,7 +4268,7 @@ pub extern "C" fn wa_authenticate_qr(
 
                                 // Run full backfill for history syncs or when new identity/pushname mappings arrived; skip full scan on routine PDO scroll chunks
                                 if (!is_pdo && !convs_slice.is_empty()) || !pn_slice.is_empty() || !lid_slice.is_empty() || !ic_slice.is_empty() {
-                                    run_global_name_backfill(Some(&mut updated_chats));
+                                    request_name_backfill();
                                 }
 
                                 static LAST_HS_SAVE_TIME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -4213,24 +4324,12 @@ pub extern "C" fn wa_authenticate_qr(
                                         }
                                     }
 
-                                    let mut updated = Vec::new();
-                                    run_global_name_backfill(Some(&mut updated));
-                                    save_global_cache_to_disk_throttled(false);
-                                    for cid in &updated {
-                                        notify_history_chunk(cid);
-                                    }
-                                    schedule_chats_updated();
+                                    request_name_backfill();
                                 } else if let Some(uname) = u.action.username.as_deref() {
                                     let lid_s = lid_opt.unwrap_or("");
                                     let pn_s = pn_opt.unwrap_or("");
                                     if record_pushname_global(&[&jid_str, lid_s, pn_s], uname) {
-                                        let mut updated = Vec::new();
-                                        run_global_name_backfill(Some(&mut updated));
-                                        save_global_cache_to_disk_throttled(false);
-                                        for cid in &updated {
-                                            notify_history_chunk(cid);
-                                        }
-                                        schedule_chats_updated();
+                                        request_name_backfill();
                                     }
                                 }
                             }
@@ -4260,13 +4359,7 @@ pub extern "C" fn wa_authenticate_qr(
                                     }
                                 }
                                 if learned {
-                                    let mut updated = Vec::new();
-                                    run_global_name_backfill(Some(&mut updated));
-                                    save_global_cache_to_disk_throttled(false);
-                                    for cid in &updated {
-                                        notify_history_chunk(cid);
-                                    }
-                                    schedule_chats_updated();
+                                    request_name_backfill();
                                 }
                             }
                             Event::BusinessStatusUpdate(b) => {
@@ -4274,13 +4367,7 @@ pub extern "C" fn wa_authenticate_qr(
                                     let jid_s = b.jid.to_string();
                                     let target_s = b.target_jid.as_ref().map(|j| j.to_string()).unwrap_or_default();
                                     if record_pushname_global(&[&jid_s, &target_s], vname) {
-                                        let mut updated = Vec::new();
-                                        run_global_name_backfill(Some(&mut updated));
-                                        save_global_cache_to_disk_throttled(false);
-                                        for cid in &updated {
-                                            notify_history_chunk(cid);
-                                        }
-                                        schedule_chats_updated();
+                                        request_name_backfill();
                                     }
                                 }
                             }
@@ -4296,13 +4383,7 @@ pub extern "C" fn wa_authenticate_qr(
                                             let pn_map = pn_guard.get_or_insert_with(HashMap::new);
                                             insert_pushname_expanded_with_rev(pn_map, &jid_str, trimmed, &lid_mappings, Some(&rev_lids));
                                         }
-                                        let mut updated = Vec::new();
-                                        run_global_name_backfill(Some(&mut updated));
-                                        save_global_cache_to_disk_throttled(false);
-                                        for cid in &updated {
-                                            notify_history_chunk(cid);
-                                        }
-                                        schedule_chats_updated();
+                                        request_name_backfill();
                                     }
                                 }
                             }
@@ -4322,7 +4403,7 @@ pub extern "C" fn wa_authenticate_qr(
                             }
                             Event::OfflineSyncCompleted(_) => {
                                 OFFLINE_IB_COMPLETED.store(true, std::sync::atomic::Ordering::SeqCst);
-                                run_global_name_backfill(None);
+                                request_name_backfill();
                                 save_global_cache_to_disk_throttled(false);
                                 schedule_chats_updated();
                                 spawn_sync_progress_monitor(client.clone(), conn_epoch);
@@ -5054,13 +5135,7 @@ pub extern "C" fn wa_authenticate_qr(
                                     emit_message(&m);
                                 }
                                 if early_learned_pushname {
-                                    let mut updated_p = Vec::new();
-                                    run_global_name_backfill(Some(&mut updated_p));
-                                    save_global_cache_to_disk_throttled(false);
-                                    for cid in &updated_p {
-                                        notify_history_chunk(cid);
-                                    }
-                                    schedule_chats_updated();
+                                    request_name_backfill();
                                 }
                             }
                             return;
@@ -5071,13 +5146,7 @@ pub extern "C" fn wa_authenticate_qr(
                         // Skip empty protocol, sync or stub messages (e.g. E2EE notices, security alerts)
                         if !is_real_media && extracted.text.trim().is_empty() {
                             if early_learned_pushname {
-                                let mut updated_p = Vec::new();
-                                run_global_name_backfill(Some(&mut updated_p));
-                                save_global_cache_to_disk_throttled(false);
-                                for cid in &updated_p {
-                                    notify_history_chunk(cid);
-                                }
-                                schedule_chats_updated();
+                                request_name_backfill();
                             }
                             return;
                         }
@@ -5174,7 +5243,6 @@ pub extern "C" fn wa_authenticate_qr(
                                         learned_lid = true;
                                     } else if let Ok(s_jid) = raw_sender_id.parse::<whatsapp_rust::wacore_binary::Jid>() {
                                         let c_bg = c.clone();
-                                        let chat_bg = chat_id.clone();
                                         tokio::spawn(async move {
                                             if let Ok(info_map) = c_bg.contacts().get_user_info(&[s_jid.to_non_ad()]).await {
                                                 let mut got = false;
@@ -5204,11 +5272,8 @@ pub extern "C" fn wa_authenticate_qr(
                                                     }
                                                 }
                                                 if got {
-                                                    let mut updated = Vec::new();
-                                                    run_global_name_backfill(Some(&mut updated));
-                                                    save_global_cache_to_disk_throttled(false);
-                                                    notify_history_chunk(&chat_bg);
-                                                    schedule_chats_updated();
+                                                    // The backfill announces every chat whose names change.
+                                                    request_name_backfill();
                                                 }
                                             }
                                         });
@@ -5550,7 +5615,8 @@ pub extern "C" fn wa_authenticate_qr(
 
                         let mut notified_chats: Vec<String> = Vec::new();
                         if learned_lid || learned_new_push {
-                            run_global_name_backfill(Some(&mut notified_chats));
+                            // Other chats whose names change are announced by the backfill.
+                            request_name_backfill();
                         }
                         if (ctx.info.unavailable_request_id.is_some() || learned_lid || learned_new_push)
                             && !notified_chats.iter().any(|c| c == &target_key)
@@ -7846,7 +7912,6 @@ struct PictureNetworkLookup {
     jid: Jid,
     jid_string: String,
     canonical: String,
-    lid_mappings: HashMap<String, String>,
 }
 
 enum PictureLookup {
@@ -7871,31 +7936,33 @@ fn prepare_profile_picture_lookup(client_opt: Option<Arc<Client>>, clean_input: 
         clean_input.to_string()
     };
 
-    let lid_mappings = {
-        let g = LID_MAPPINGS.lock_or_recover();
-        g.clone().unwrap_or_default()
+    // 1. Check in-memory CHATS map fast-path (0ms). This runs on the caller's (C#) thread, so it
+    // never waits for the CHATS lock: when another thread holds it (a name backfill, a history
+    // chunk), the lookup goes to the network instead. Waiting here stalled every avatar lookup for
+    // minutes in the 2026-12-10 sign-in retest. LID_MAPPINGS is read in place, after CHATS (the
+    // documented lock order), instead of copying every mapping for each lookup.
+    let (canonical, cached_url) = {
+        let chats_guard = CHATS.try_lock().ok();
+        let lid_guard = LID_MAPPINGS.lock_or_recover();
+        let no_mappings = HashMap::new();
+        let lid_mappings = lid_guard.as_ref().unwrap_or(&no_mappings);
+        let canonical = canonicalize_chat_id(&jid_string, lid_mappings);
+        let cached_url = chats_guard.as_ref().and_then(|g| g.as_ref()).and_then(|map| {
+            map.iter().find_map(|(k, chat)| {
+                let matches = chat_ids_match(k, &jid_string, lid_mappings) || chat_ids_match(k, &canonical, lid_mappings);
+                chat.pictureUrl.as_ref().filter(|url| matches && !url.is_empty()).cloned()
+            })
+        });
+        (canonical, cached_url)
     };
-    let canonical = canonicalize_chat_id(&jid_string, &lid_mappings);
+    if let Some(url) = cached_url {
+        return PictureLookup::Done(Ok(url));
+    }
     let canonical_jid_str = if canonical.contains('@') {
         canonical.clone()
     } else {
         format!("{}@s.whatsapp.net", canonical)
     };
-
-    // 1. Check in-memory CHATS map fast-path (0ms)
-    if let Ok(guard) = CHATS.lock() {
-        if let Some(ref map) = *guard {
-            for (k, chat) in map.iter() {
-                if chat_ids_match(k, &jid_string, &lid_mappings) || chat_ids_match(k, &canonical, &lid_mappings) {
-                    if let Some(ref url) = chat.pictureUrl {
-                        if !url.is_empty() {
-                            return PictureLookup::Done(Ok(url.clone()));
-                        }
-                    }
-                }
-            }
-        }
-    }
 
     // 2. Check rate limit & typed negative cache fast-path (0ms)
     if is_picture_rate_limited() {
@@ -7917,11 +7984,11 @@ fn prepare_profile_picture_lookup(client_opt: Option<Arc<Client>>, clean_input: 
         return PictureLookup::Done(Err(WA_ERR_NOT_CONNECTED));
     }
 
-    PictureLookup::Network(PictureNetworkLookup { client, jid, jid_string, canonical, lid_mappings })
+    PictureLookup::Network(PictureNetworkLookup { client, jid, jid_string, canonical })
 }
 
 async fn profile_picture_task(lookup: PictureNetworkLookup, preview: bool) -> TaskResult {
-    let PictureNetworkLookup { client, jid, jid_string, canonical, lid_mappings } = lookup;
+    let PictureNetworkLookup { client, jid, jid_string, canonical } = lookup;
     let timeout_dur = std::time::Duration::from_secs(6);
     let (pic_res, perm_fail, rate_limited): (Option<String>, bool, bool) = async {
         use whatsapp_rust::wacore::iq::contacts::ProfilePictureLookup;
@@ -8048,10 +8115,14 @@ async fn profile_picture_task(lookup: PictureNetworkLookup, preview: bool) -> Ta
         clear_picture_negative(&jid_string, &canonical);
         let mut changed = false;
         if let Ok(mut chats_guard) = CHATS.lock() {
+            // CHATS, then LID_MAPPINGS: the documented lock order.
+            let lid_guard = LID_MAPPINGS.lock_or_recover();
+            let no_mappings = HashMap::new();
+            let lid_mappings = lid_guard.as_ref().unwrap_or(&no_mappings);
             if let Some(chats_map) = chats_guard.as_mut() {
                 for (cid, c) in chats_map.iter_mut() {
-                    if chat_ids_match(cid, &jid_string, &lid_mappings)
-                        || chat_ids_match(cid, &canonical, &lid_mappings)
+                    if chat_ids_match(cid, &jid_string, lid_mappings)
+                        || chat_ids_match(cid, &canonical, lid_mappings)
                     {
                         c.pictureUrl = Some(url.clone());
                         changed = true;
@@ -8824,6 +8895,84 @@ mod tests {
         assert_eq!(status, WA_ERR_INVALID_ARGUMENT);
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(completions_for(id).is_empty());
+    }
+
+    static COALESCE_TEST_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn coalesce_test_work() {
+        COALESCE_TEST_RUNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    static COALESCE_TEST_JOB: CoalescedJob = CoalescedJob::new(
+        "wa-test-coalesced-job",
+        std::time::Duration::from_millis(100),
+        std::time::Duration::from_millis(300),
+        coalesce_test_work,
+    );
+
+    fn coalesce_test_runs() -> usize {
+        COALESCE_TEST_RUNS.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[test]
+    fn a_burst_of_requests_runs_a_coalesced_job_once() {
+        for _ in 0..200 {
+            COALESCE_TEST_JOB.request();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        let after_burst = coalesce_test_runs();
+        assert!((1..=2).contains(&after_burst), "200 requests at once ran the job {after_burst} times");
+
+        // Requests spread over about a second run at most once per 300 ms gap.
+        let started = std::time::Instant::now();
+        for _ in 0..100 {
+            COALESCE_TEST_JOB.request();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let spread_for = started.elapsed();
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        let spread_runs = coalesce_test_runs() - after_burst;
+        let most = (spread_for.as_millis() / 300) as usize + 2;
+        assert!(spread_runs >= 1 && spread_runs <= most, "100 requests over {spread_for:?} ran the job {spread_runs} times (at most {most})");
+
+        // A request after the worker went idle still runs the job.
+        let before = coalesce_test_runs();
+        COALESCE_TEST_JOB.request();
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        assert_eq!(coalesce_test_runs(), before + 1);
+    }
+
+    #[test]
+    fn chat_titles_are_the_same_with_a_shared_reverse_index() {
+        let mut lid_mappings: HashMap<String, String> = HashMap::new();
+        lid_mappings.insert("200000000000001".to_string(), "919000000001".to_string());
+        let rev_lids = build_reverse_lid_index(&lid_mappings);
+        let mut contact_names: HashMap<String, String> = HashMap::new();
+        contact_names.insert("200000000000001@lid".to_string(), "Asha".to_string());
+        let mut group_names: HashMap<String, String> = HashMap::new();
+        group_names.insert("120363000000000001@g.us".to_string(), "Family".to_string());
+        for id in ["919000000001@s.whatsapp.net", "200000000000001@lid", "919000000002@s.whatsapp.net", "120363000000000001@g.us", "120363000000000002@g.us"] {
+            assert_eq!(
+                format_chat_title(id, None, &contact_names, &HashMap::new(), &group_names, &lid_mappings),
+                format_chat_title_with_rev(id, None, &contact_names, &group_names, &lid_mappings, &rev_lids),
+                "title for {id}"
+            );
+        }
+        assert_eq!(format_chat_title_with_rev("919000000001@s.whatsapp.net", None, &contact_names, &group_names, &lid_mappings, &rev_lids), "Asha");
+    }
+
+    #[test]
+    fn a_picture_lookup_does_not_wait_for_a_taken_chats_lock() {
+        let held = CHATS.lock_or_recover();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let answered = matches!(prepare_profile_picture_lookup(None, "15551230000@s.whatsapp.net"), PictureLookup::Done(_));
+            let _ = tx.send(answered);
+        });
+        let answer = rx.recv_timeout(std::time::Duration::from_secs(3));
+        drop(held);
+        assert_eq!(answer, Ok(true), "the lookup waited for the chats lock");
     }
 
     /// Times one full name backfill (what every contact, push name, group and history event
