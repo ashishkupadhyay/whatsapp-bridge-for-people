@@ -8825,4 +8825,82 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(completions_for(id).is_empty());
     }
+
+    /// Times one full name backfill (what every contact, push name, group and history event
+    /// runs while holding CHATS and MESSAGES) with made-up data at the sizes of a real account:
+    /// 518 chats, 4,642 LID mappings, 704 contact name keys, 1,886 push name keys.
+    /// Run with `cargo test --release name_backfill_cost_probe -- --ignored --nocapture`;
+    /// WA_BACKFILL_PROBE_MSGS sets the messages per chat (default 100).
+    #[test]
+    #[ignore]
+    fn name_backfill_cost_probe() {
+        let per_chat: usize = std::env::var("WA_BACKFILL_PROBE_MSGS").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
+        let mut lid_mappings: HashMap<String, String> = HashMap::new();
+        for i in 0..4642u64 {
+            lid_mappings.insert(format!("{}", 200_000_000_000_000u64 + i), format!("{}", 919_000_000_000u64 + i));
+        }
+        let rev_lids = build_reverse_lid_index(&lid_mappings);
+        let mut contact_names: HashMap<String, String> = HashMap::new();
+        for i in 0..176u64 {
+            let pn = 919_000_000_000u64 + i;
+            contact_names.insert(format!("{}", pn), format!("Contact {}", i));
+            contact_names.insert(format!("{}@s.whatsapp.net", pn), format!("Contact {}", i));
+            contact_names.insert(format!("{}", 200_000_000_000_000u64 + i), format!("Contact {}", i));
+            contact_names.insert(format!("{}@lid", 200_000_000_000_000u64 + i), format!("Contact {}", i));
+        }
+        let mut pushnames: HashMap<String, String> = HashMap::new();
+        for i in 0..943u64 {
+            let lid = 200_000_000_000_000u64 + 1000 + i;
+            pushnames.insert(format!("{}", lid), format!("Push {}", i));
+            pushnames.insert(format!("{}@lid", lid), format!("Push {}", i));
+        }
+        let mut chats: HashMap<String, NativeChat> = HashMap::new();
+        let mut messages: HashMap<String, Vec<NativeMessage>> = HashMap::new();
+        for c in 0..518u64 {
+            let is_group = c >= 450;
+            let cid = if is_group { format!("120363{:012}@g.us", c) } else { format!("{}@s.whatsapp.net", 919_000_000_000u64 + c) };
+            let mut chat = test_chat(&cid, "", 1_700_000_000 + c as i64);
+            chat.isGroup = is_group;
+            chats.insert(cid.clone(), chat);
+            let mut list = Vec::with_capacity(per_chat);
+            for m in 0..per_chat as u64 {
+                let sender = if is_group { format!("{}@lid", 200_000_000_000_000u64 + (c * 37 + m) % 4642) } else { cid.clone() };
+                list.push(NativeMessage {
+                    id: format!("M{}_{}", c, m),
+                    chatId: cid.clone(),
+                    senderId: sender,
+                    senderName: String::new(),
+                    isOutgoing: m % 3 == 0,
+                    text: String::new(),
+                    mediaType: "text".to_string(),
+                    quotedText: None,
+                    quotedSender: None,
+                    quotedParticipant: if m % 10 == 0 { Some(format!("{}@lid", 200_000_000_000_000u64 + (c * 11 + m) % 4642)) } else { None },
+                    reactions: Vec::new(),
+                    reactionDetails: None,
+                    timestamp: 1_700_000_000 + m as i64,
+                    status: 0,
+                    mediaUrl: None,
+                    fileName: None,
+                    fileSize: None,
+                    mimeType: None,
+                    thumbnailBase64: None,
+                    caption: None,
+                    durationSeconds: None,
+                    isEdited: false,
+                    isRevoked: false,
+                });
+            }
+            messages.insert(cid, list);
+        }
+        for pass in 1..=2 {
+            let mut updated = Vec::new();
+            let start = std::time::Instant::now();
+            backfill_names_in_maps(&mut chats, &mut messages, &contact_names, &pushnames, &lid_mappings, &rev_lids, Some(&mut updated));
+            println!("pass {pass}: {} messages per chat, backfill took {:?}, {} chats updated", per_chat, start.elapsed(), updated.len());
+        }
+        let start = std::time::Instant::now();
+        let _ = build_reverse_lid_index(&lid_mappings);
+        println!("one build_reverse_lid_index: {:?}", start.elapsed());
+    }
 }
