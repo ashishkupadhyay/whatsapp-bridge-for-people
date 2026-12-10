@@ -117,6 +117,14 @@ struct BridgeCache {
     media_params: HashMap<String, StoredDownloadParams>,
 }
 
+// Lock order for the global maps below. A thread that holds one of them may only take one that
+// comes later in this list, and never two of the name maps at once:
+//   CHATS, MESSAGES, LID_MAPPINGS, PN_TO_LIDS, then at most one of PUSHNAMES, GROUP_NAMES or
+//   CONTACT_NAMES, then the small maps (MEDIA_PARAMS, CHATS_SENT, FAILED_PICTURES and so on),
+//   and LOG_CALLBACK last.
+// Prefer copying what you need under one lock and releasing it before taking the next. Taking
+// them in another order deadlocks the bridge: the cache save and the message reader did this in
+// the 2026-12-10 sign-in retest and froze every bridge thread (plan-02 stage 2a report).
 static CHATS: Mutex<Option<HashMap<String, NativeChat>>> = Mutex::new(None);
 static MESSAGES: Mutex<Option<HashMap<String, Vec<NativeMessage>>>> = Mutex::new(None);
 static PUSHNAMES: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
@@ -195,6 +203,93 @@ fn bridge_log(level: c_int, message: &str) {
             callback(level, text.as_ptr());
         }
     }
+}
+
+/// How often the lock watchdog looks at the global map locks, how long each look watches a lock,
+/// and after how many looks in a row that found a lock taken all along it reports it (about 30 s).
+/// A busy but working lock is free at some moment of a look; a deadlocked one never is.
+const LOCK_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+const LOCK_WATCH_WINDOW: std::time::Duration = std::time::Duration::from_millis(200);
+const LOCK_WATCH_REPORT_AFTER: u32 = 6;
+static LOCK_WATCHDOG: std::sync::Once = std::sync::Once::new();
+
+/// True if some thread holds the lock right now. Never blocks. When the lock is free this takes
+/// it for a moment and releases it at once.
+fn lock_is_taken<T>(lock: &Mutex<T>) -> bool {
+    matches!(lock.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+}
+
+/// True if the lock was taken at every try for the whole window (tries 5 ms apart). Returns as
+/// soon as one try finds it free.
+fn lock_stays_taken<T>(lock: &Mutex<T>, window: std::time::Duration) -> bool {
+    let start = std::time::Instant::now();
+    loop {
+        if !lock_is_taken(lock) {
+            return false;
+        }
+        if start.elapsed() >= window {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// Starts (once per process) a thread that reports a global map lock that stayed taken through
+/// every look for about 30 s: the bridge is then deadlocked or holding a lock far too long, which
+/// before only a memory dump could show (2026-12-10 sign-in retest). It only uses try_lock, so
+/// it can't take part in a deadlock, and it logs lock names only (SEC-LOG-01).
+fn start_lock_watchdog() {
+    LOCK_WATCHDOG.call_once(|| {
+        let spawned = std::thread::Builder::new().name("wa-lock-watch".to_string()).spawn(|| {
+            fn watch<T>(lock: &Mutex<T>) -> bool {
+                lock_stays_taken(lock, LOCK_WATCH_WINDOW)
+            }
+            let checks: [(&str, fn() -> bool); 10] = [
+                ("CHATS", || watch(&CHATS)),
+                ("MESSAGES", || watch(&MESSAGES)),
+                ("LID_MAPPINGS", || watch(&LID_MAPPINGS)),
+                ("PN_TO_LIDS", || watch(&PN_TO_LIDS)),
+                ("PUSHNAMES", || watch(&PUSHNAMES)),
+                ("GROUP_NAMES", || watch(&GROUP_NAMES)),
+                ("CONTACT_NAMES", || watch(&CONTACT_NAMES)),
+                ("MEDIA_PARAMS", || watch(&MEDIA_PARAMS)),
+                ("CHATS_SENT", || watch(&CHATS_SENT)),
+                ("CACHE_PATH", || watch(&CACHE_PATH)),
+            ];
+            let mut taken_looks = [0u32; 10];
+            loop {
+                std::thread::sleep(LOCK_WATCH_INTERVAL);
+                for (i, (name, is_taken)) in checks.iter().enumerate() {
+                    if is_taken() {
+                        taken_looks[i] += 1;
+                        if taken_looks[i] == LOCK_WATCH_REPORT_AFTER {
+                            bridge_log(
+                                BRIDGE_LOG_ERROR,
+                                &format!(
+                                    "The bridge's {name} lock stayed taken through every check for about {} s; the bridge may be deadlocked.",
+                                    LOCK_WATCH_INTERVAL.as_secs() * u64::from(LOCK_WATCH_REPORT_AFTER)
+                                ),
+                            );
+                        }
+                    } else {
+                        if taken_looks[i] >= LOCK_WATCH_REPORT_AFTER {
+                            bridge_log(
+                                BRIDGE_LOG_WARNING,
+                                &format!(
+                                    "The bridge's {name} lock is free again after about {} s.",
+                                    LOCK_WATCH_INTERVAL.as_secs() * u64::from(taken_looks[i])
+                                ),
+                            );
+                        }
+                        taken_looks[i] = 0;
+                    }
+                }
+            }
+        });
+        if spawned.is_err() {
+            bridge_log(BRIDGE_LOG_WARNING, "Could not start the bridge's lock watchdog thread.");
+        }
+    });
 }
 
 fn panic_payload_text(payload: &(dyn std::any::Any + Send)) -> String {
@@ -1653,33 +1748,30 @@ fn save_global_cache_to_disk_throttled(force: bool) {
     }
     LAST_DISK_SAVE.store(now, std::sync::atomic::Ordering::Relaxed);
 
-    if let Ok(guard) = CACHE_PATH.lock() {
-        if let Some(ref path) = *guard {
-            let empty_chats = HashMap::new();
-            let empty_msgs = HashMap::new();
-            let empty_pushnames = HashMap::new();
-            let empty_groups = HashMap::new();
-            let empty_lids = HashMap::new();
-            let empty_contacts = HashMap::new();
-
-            let chats_guard = CHATS.lock_or_recover();
-            let msgs_guard = MESSAGES.lock_or_recover();
-            let push_guard = PUSHNAMES.lock_or_recover();
-            let groups_guard = GROUP_NAMES.lock_or_recover();
-            let lids_guard = LID_MAPPINGS.lock_or_recover();
-            let contacts_guard = CONTACT_NAMES.lock_or_recover();
-
-            save_cache_to_disk(
-                path,
-                chats_guard.as_ref().unwrap_or(&empty_chats),
-                msgs_guard.as_ref().unwrap_or(&empty_msgs),
-                push_guard.as_ref().unwrap_or(&empty_pushnames),
-                groups_guard.as_ref().unwrap_or(&empty_groups),
-                lids_guard.as_ref().unwrap_or(&empty_lids),
-                contacts_guard.as_ref().unwrap_or(&empty_contacts),
-            );
-        }
+    let Some(path) = CACHE_PATH.lock_or_recover().clone() else {
+        return;
+    };
+    if !try_begin_cache_write() {
+        return;
     }
+
+    // One global lock at a time (see the lock order note at the statics): each map is copied
+    // under its own lock, released at the end of its own statement, before the next is taken.
+    // Holding all of them while copying deadlocked against readers that take two of them in
+    // another order, which froze the bridge in the 2026-12-10 sign-in retest. The copies can be
+    // a moment apart, which is fine for a cache that is rewritten every few seconds.
+    let chats = CHATS.lock_or_recover().clone().unwrap_or_default();
+    let messages = MESSAGES.lock_or_recover().clone().unwrap_or_default();
+    let pushnames = PUSHNAMES.lock_or_recover().clone().unwrap_or_default();
+    let group_names = GROUP_NAMES.lock_or_recover().clone().unwrap_or_default();
+    let lid_mappings = LID_MAPPINGS.lock_or_recover().clone().unwrap_or_default();
+    let contact_names = CONTACT_NAMES.lock_or_recover().clone().unwrap_or_default();
+    let media_params = MEDIA_PARAMS.lock_or_recover().clone().unwrap_or_default();
+
+    write_cache_in_background(
+        path,
+        BridgeCache { chats, messages, pushnames, group_names, lid_mappings, contact_names, media_params },
+    );
 }
 
 const MAX_CACHED_MESSAGES_PER_CHAT: usize = 500;
@@ -1696,25 +1788,40 @@ fn save_cache_to_disk(
     lid_mappings: &HashMap<String, String>,
     contact_names: &HashMap<String, String>,
 ) {
-    if IS_SAVING_DISK.compare_exchange(false, true, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst).is_err() {
-        // A background disk-save thread is already active; mark that another save is needed so we don't lose data
-        NEEDS_SAVE_DISK.store(true, std::sync::atomic::Ordering::SeqCst);
+    if !try_begin_cache_write() {
         return;
     }
+    let media_params = MEDIA_PARAMS.lock_or_recover().clone().unwrap_or_default();
+    write_cache_in_background(
+        cache_path.to_string(),
+        BridgeCache {
+            chats: chats.clone(),
+            messages: msgs.clone(),
+            pushnames: pushnames.clone(),
+            group_names: group_names.clone(),
+            lid_mappings: lid_mappings.clone(),
+            contact_names: contact_names.clone(),
+            media_params,
+        },
+    );
+}
 
-    let path = cache_path.to_string();
-    let chats_c = chats.clone();
-    let msgs_c = msgs.clone();
-    let pn_c = pushnames.clone();
-    let gn_c = group_names.clone();
-    let lm_c = lid_mappings.clone();
-    let cn_c = contact_names.clone();
-    let mp_c = {
-        let empty_params = HashMap::new();
-        let guard = MEDIA_PARAMS.lock_or_recover();
-        guard.as_ref().unwrap_or(&empty_params).clone()
-    };
+/// Claims the single cache writer. False if a write is already running: that write saves once
+/// more when it ends, so no change is lost.
+fn try_begin_cache_write() -> bool {
+    if IS_SAVING_DISK
+        .compare_exchange(false, true, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst)
+        .is_err()
+    {
+        NEEDS_SAVE_DISK.store(true, std::sync::atomic::Ordering::SeqCst);
+        return false;
+    }
+    true
+}
 
+/// Writes a copy of the cache on its own thread. The caller has claimed the writer with
+/// try_begin_cache_write; this releases it when the write ends.
+fn write_cache_in_background(path: String, cache: BridgeCache) {
     std::thread::spawn(move || {
         struct SaveGuard;
         impl Drop for SaveGuard {
@@ -1726,6 +1833,16 @@ fn save_cache_to_disk(
             }
         }
         let _guard = SaveGuard;
+
+        let BridgeCache {
+            chats: chats_c,
+            messages: msgs_c,
+            pushnames: pn_c,
+            group_names: gn_c,
+            lid_mappings: lm_c,
+            contact_names: cn_c,
+            media_params: mp_c,
+        } = cache;
 
         let mut trimmed_msgs: HashMap<String, Vec<NativeMessage>> = HashMap::new();
         for (chat_id, mut sorted) in msgs_c {
@@ -2703,31 +2820,52 @@ fn enrich_native_messages_from_globals(msgs: &mut [NativeMessage]) {
         }
     }
 
-    let mut resolved_by_id: HashMap<String, String> = HashMap::with_capacity(unique_ids.len());
+    // One name map at a time (see the lock order note at the statics). Holding CONTACT_NAMES
+    // while taking PUSHNAMES was the reverse of the cache save's order and deadlocked the
+    // bridge in the 2026-12-10 sign-in retest.
+    let mut contact_by_id: HashMap<String, String> = HashMap::new();
     {
         let cn_guard = CONTACT_NAMES.lock_or_recover();
-        let pn_guard = PUSHNAMES.lock_or_recover();
-        let empty = HashMap::new();
-        let cn_map = cn_guard.as_ref().unwrap_or(&empty);
-        let pn_map = pn_guard.as_ref().unwrap_or(&empty);
-        for id in &unique_ids {
-            let effective = canon_by_id.get(id).map(|s| s.as_str()).unwrap_or(id.as_str());
-            let keys = &keys_by_id[id];
-            let resolved = if let Some(c) = lookup_first_valid(keys, cn_map, false) {
-                c.to_string()
-            } else if let Some(p) = lookup_first_valid(keys, pn_map, true) {
-                format!("~{}", p)
-            } else {
-                let bare = bare_user_part(effective);
-                if !effective.ends_with("@lid") && bare.len() >= 5 && bare.chars().all(|ch| ch.is_ascii_digit()) {
-                    format!("+{}", bare)
-                } else {
-                    String::new()
+        if let Some(cn_map) = cn_guard.as_ref() {
+            for id in &unique_ids {
+                if let Some(c) = lookup_first_valid(&keys_by_id[id], cn_map, false) {
+                    contact_by_id.insert(id.clone(), c.to_string());
                 }
-            };
-            if !resolved.is_empty() {
-                resolved_by_id.insert(id.clone(), resolved);
             }
+        }
+    }
+    let mut push_by_id: HashMap<String, String> = HashMap::new();
+    {
+        let pn_guard = PUSHNAMES.lock_or_recover();
+        if let Some(pn_map) = pn_guard.as_ref() {
+            for id in &unique_ids {
+                if contact_by_id.contains_key(id) {
+                    continue;
+                }
+                if let Some(p) = lookup_first_valid(&keys_by_id[id], pn_map, true) {
+                    push_by_id.insert(id.clone(), p.to_string());
+                }
+            }
+        }
+    }
+
+    let mut resolved_by_id: HashMap<String, String> = HashMap::with_capacity(unique_ids.len());
+    for id in &unique_ids {
+        let effective = canon_by_id.get(id).map(|s| s.as_str()).unwrap_or(id.as_str());
+        let resolved = if let Some(c) = contact_by_id.remove(id) {
+            c
+        } else if let Some(p) = push_by_id.remove(id) {
+            format!("~{}", p)
+        } else {
+            let bare = bare_user_part(effective);
+            if !effective.ends_with("@lid") && bare.len() >= 5 && bare.chars().all(|ch| ch.is_ascii_digit()) {
+                format!("+{}", bare)
+            } else {
+                String::new()
+            }
+        };
+        if !resolved.is_empty() {
+            resolved_by_id.insert(id.clone(), resolved);
         }
     }
 
@@ -3264,6 +3402,7 @@ fn process_single_conversation(
 #[unsafe(no_mangle)]
 pub extern "C" fn wa_create_client() -> *mut c_void {
     ffi_guard("wa_create_client", std::ptr::null_mut(), || {
+    start_lock_watchdog();
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -8144,6 +8283,7 @@ mod tests {
         use std::io::Read;
         use whatsapp_rust::wacore::upload::UploadSource;
 
+        let _serial = CACHE_TEST_LOCK.lock_or_recover();
         let dir = std::env::temp_dir().join(format!("wa-bridge-staging-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("session.db");
@@ -8197,6 +8337,7 @@ mod tests {
     fn staging_memory_probe() {
         use std::io::Write;
         let mb: usize = std::env::var("WA_STAGING_PROBE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(400);
+        let _serial = CACHE_TEST_LOCK.lock_or_recover();
         let dir = std::env::temp_dir().join(format!("wa-bridge-staging-probe-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         *CACHE_PATH.lock_or_recover() = Some(format!("{}.cache.json", dir.join("session.db").display()));
@@ -8424,6 +8565,99 @@ mod tests {
         .join();
         assert!(m.is_poisoned());
         assert_eq!(*m.lock_or_recover(), 5);
+    }
+
+    /// Serialises the tests that point CACHE_PATH at a temporary file.
+    static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn wait_for_cache_writer_to_finish() {
+        for _ in 0..500 {
+            if !IS_SAVING_DISK.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the cache writer did not finish within 5 s");
+    }
+
+    #[test]
+    fn the_cache_save_does_not_hold_a_name_map_while_waiting_for_another() {
+        // The 2026-12-10 sign-in hang: the save held PUSHNAMES (and four more maps) while it
+        // waited for CONTACT_NAMES, and the message reader held CONTACT_NAMES while it waited for
+        // PUSHNAMES. Re-create the reader's half and check that PUSHNAMES stays free.
+        let _serial = CACHE_TEST_LOCK.lock_or_recover();
+        wait_for_cache_writer_to_finish();
+        let dir = std::env::temp_dir().join(format!("wa-bridge-lock-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_file = dir.join("cache.json");
+        let previous_path = CACHE_PATH.lock_or_recover().replace(cache_file.to_string_lossy().into_owned());
+
+        let contact_names = CONTACT_NAMES.lock_or_recover();
+        let saver = std::thread::spawn(|| save_global_cache_to_disk_throttled(true));
+        // Let the save copy the maps it can and reach CONTACT_NAMES.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+
+        let mut pushnames_free = false;
+        for _ in 0..50 {
+            if let Ok(g) = PUSHNAMES.try_lock() {
+                drop(g);
+                pushnames_free = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let save_was_waiting = !saver.is_finished();
+        drop(contact_names);
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = saver.join();
+            let _ = done_tx.send(());
+        });
+        let save_finished = done_rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok();
+
+        wait_for_cache_writer_to_finish();
+        *CACHE_PATH.lock_or_recover() = previous_path;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(save_was_waiting, "the save should have been waiting for CONTACT_NAMES");
+        assert!(pushnames_free, "the save held PUSHNAMES while it waited for CONTACT_NAMES");
+        assert!(save_finished, "the save did not finish once CONTACT_NAMES was free");
+    }
+
+    #[test]
+    fn the_lock_watchdog_sees_a_taken_lock() {
+        let m = Mutex::new(0);
+        assert!(!lock_is_taken(&m));
+        let g = m.lock().unwrap();
+        let taken = std::thread::scope(|s| s.spawn(|| lock_is_taken(&m)).join().unwrap());
+        drop(g);
+        assert!(taken);
+        assert!(!lock_is_taken(&m));
+    }
+
+    #[test]
+    fn the_lock_watchdog_ignores_a_lock_that_is_freed_during_its_look() {
+        let window = std::time::Duration::from_millis(400);
+        let m = Mutex::new(0);
+        let g = m.lock().unwrap();
+        // Held for the whole look: reported.
+        let held_all_along = std::thread::scope(|s| {
+            s.spawn(|| lock_stays_taken(&m, std::time::Duration::from_millis(50))).join().unwrap()
+        });
+        assert!(held_all_along);
+        // Freed partway through the look: not reported, and the look ends early.
+        let (freed_during_look, look_took) = std::thread::scope(|s| {
+            let probe = s.spawn(|| {
+                let started = std::time::Instant::now();
+                (lock_stays_taken(&m, window), started.elapsed())
+            });
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            drop(g);
+            probe.join().unwrap()
+        });
+        assert!(!freed_during_look);
+        assert!(look_took < window, "the look should end as soon as the lock is free");
     }
 
     // --- FFI v2 completions (plan-02 stage 1) ---------------------------------
