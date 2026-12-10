@@ -3049,8 +3049,20 @@ fn resolve_sender_name(
     pushnames: &HashMap<String, String>,
     lid_mappings: &HashMap<String, String>,
 ) -> String {
-    let rev_lids = PN_TO_LIDS.lock().ok().and_then(|g| g.clone()).unwrap_or_else(|| build_reverse_lid_index(lid_mappings));
-    resolve_sender_name_with_rev(sender_id, push_name, contact_names, pushnames, lid_mappings, &rev_lids)
+    // Reads PN_TO_LIDS in place: copying it took about 0.8 ms per call with 4,642 mappings, and
+    // the history handler called this for every message while holding CHATS and MESSAGES, which
+    // kept both taken for over 30 s at sign-in (2026-12-10 fifth retest). Callers may hold CHATS,
+    // MESSAGES or LID_MAPPINGS (earlier in the lock order) but not PN_TO_LIDS or a name map.
+    // Loops should call `resolve_sender_name_with_rev` with an index they already have.
+    let guard = PN_TO_LIDS.lock_or_recover();
+    match guard.as_ref() {
+        Some(rev_lids) => resolve_sender_name_with_rev(sender_id, push_name, contact_names, pushnames, lid_mappings, rev_lids),
+        None => {
+            drop(guard);
+            let rev_lids = build_reverse_lid_index(lid_mappings);
+            resolve_sender_name_with_rev(sender_id, push_name, contact_names, pushnames, lid_mappings, &rev_lids)
+        }
+    }
 }
 
 fn expand_pushnames_with_rev(
@@ -3250,7 +3262,7 @@ fn process_single_conversation(
             let sender_name = if from_me {
                 "You".to_string()
             } else {
-                resolve_sender_name(&sender_id, effective_push, contact_names, pushnames, lid_mappings)
+                resolve_sender_name_with_rev(&sender_id, effective_push, contact_names, pushnames, lid_mappings, rev_lids)
             };
 
             let extracted = if let Some(m) = wmsg.message.as_option() {
@@ -3298,7 +3310,7 @@ fn process_single_conversation(
                         canonicalize_chat_id(p, lid_mappings)
                     });
                     let qsender = qparticipant.as_deref().map(|p| {
-                        resolve_sender_name(p, None, contact_names, pushnames, lid_mappings)
+                        resolve_sender_name_with_rev(p, None, contact_names, pushnames, lid_mappings, rev_lids)
                     });
                     (qtext, qsender, qparticipant)
                 } else {
@@ -3328,7 +3340,7 @@ fn process_single_conversation(
                     let r_name = if r_from_me {
                         Some("You".to_string())
                     } else {
-                        Some(resolve_sender_name(&r_sender, None, contact_names, pushnames, lid_mappings))
+                        Some(resolve_sender_name_with_rev(&r_sender, None, contact_names, pushnames, lid_mappings, rev_lids))
                     };
                     Some(NativeReaction {
                         emoji,
@@ -3410,8 +3422,10 @@ fn process_single_conversation(
 
     let mut touched_count: usize = 0;
     let existing_msgs = msgs_map.entry(chat_id.clone()).or_default();
+    // Index the chat's messages by ID once, instead of a linear search per history message.
+    let mut index_by_id: HashMap<String, usize> = existing_msgs.iter().enumerate().map(|(i, m)| (m.id.clone(), i)).collect();
     for m in chat_msgs {
-        if let Some(pos) = existing_msgs.iter().position(|ex| ex.id == m.id) {
+        if let Some(pos) = index_by_id.get(&m.id).copied() {
             if m.isRevoked {
                 existing_msgs[pos].text = m.text;
                 existing_msgs[pos].mediaType = "revoked".to_string();
@@ -3473,6 +3487,7 @@ fn process_single_conversation(
                 }
             }
         } else {
+            index_by_id.insert(m.id.clone(), existing_msgs.len());
             existing_msgs.push(m);
             touched_count += 1;
         }
@@ -8944,6 +8959,40 @@ mod tests {
     }
 
     #[test]
+    fn a_history_chunk_merges_messages_by_id() {
+        fn history_message(id: &str, text: &str, ts: u64) -> wa::HistorySyncMsg {
+            wa::HistorySyncMsg {
+                message: MessageField::some(wa::WebMessageInfo {
+                    key: MessageField::some(wa::MessageKey {
+                        id: Some(id.to_string()),
+                        from_me: Some(false),
+                        remote_jid: Some("15550001111@s.whatsapp.net".to_string()),
+                        ..Default::default()
+                    }),
+                    message: MessageField::some(wa::Message::text(text.to_string())),
+                    message_timestamp: Some(ts),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        }
+        let conv = wa::Conversation {
+            id: "15550001111@s.whatsapp.net".to_string(),
+            messages: vec![history_message("A1", "one", 10), history_message("B2", "two", 20), history_message("A1", "one", 10)],
+            ..Default::default()
+        };
+        let mut chats = HashMap::new();
+        let mut messages = HashMap::new();
+        let empty: HashMap<String, String> = HashMap::new();
+        let no_rev: HashMap<String, Vec<String>> = HashMap::new();
+        for _ in 0..2 {
+            process_single_conversation(&conv, &mut chats, &mut messages, &empty, &empty, &empty, &empty, &no_rev);
+        }
+        let list = &messages["15550001111@s.whatsapp.net"];
+        assert_eq!(list.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["A1", "B2"]);
+    }
+
+    #[test]
     fn chat_titles_are_the_same_with_a_shared_reverse_index() {
         let mut lid_mappings: HashMap<String, String> = HashMap::new();
         lid_mappings.insert("200000000000001".to_string(), "919000000001".to_string());
@@ -9051,5 +9100,21 @@ mod tests {
         let start = std::time::Instant::now();
         let _ = build_reverse_lid_index(&lid_mappings);
         println!("one build_reverse_lid_index: {:?}", start.elapsed());
+
+        // The history handler names each message's sender while it holds CHATS and MESSAGES.
+        // `resolve_sender_name` copies PN_TO_LIDS on every call; `_with_rev` uses a shared index.
+        *PN_TO_LIDS.lock_or_recover() = Some(rev_lids.clone());
+        let senders: Vec<String> = (0..1000u64).map(|i| format!("{}@lid", 200_000_000_000_000u64 + i * 4)).collect();
+        let start = std::time::Instant::now();
+        for s in &senders {
+            let _ = resolve_sender_name(s, None, &contact_names, &pushnames, &lid_mappings);
+        }
+        println!("1000 senders, copying PN_TO_LIDS each time: {:?}", start.elapsed());
+        let start = std::time::Instant::now();
+        for s in &senders {
+            let _ = resolve_sender_name_with_rev(s, None, &contact_names, &pushnames, &lid_mappings, &rev_lids);
+        }
+        println!("1000 senders, shared index: {:?}", start.elapsed());
+        *PN_TO_LIDS.lock_or_recover() = None;
     }
 }
