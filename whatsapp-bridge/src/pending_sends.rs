@@ -219,16 +219,17 @@ impl PendingSends {
     }
 
     /// The write of `attempt` failed. The entry stays, so a late ack (the stanza may have gone
-    /// out before the error) still confirms it, and the app's next request writes it again.
-    /// Returns the chat key when this attempt was still the current one, for a caller that
-    /// shows the stored copy as not sent (a media message, until plan-02 stage 2b).
-    pub fn write_failed(&mut self, id: &str, attempt: u32) -> Option<String> {
-        let entry = self.map.get_mut(id)?;
-        if entry.attempt != attempt || entry.state != SendState::Writing {
-            return None;
+    /// out before the error) still confirms it, and the app's next request writes it again (for
+    /// media, from the stored message, without uploading again). False when `attempt` was no
+    /// longer the current one.
+    pub fn write_failed(&mut self, id: &str, attempt: u32) -> bool {
+        match self.map.get_mut(id) {
+            Some(entry) if entry.attempt == attempt && entry.state == SendState::Writing => {
+                entry.state = SendState::WriteFailed;
+                true
+            }
+            _ => false,
         }
-        entry.state = SendState::WriteFailed;
-        Some(entry.chat_key.clone())
     }
 
     /// Removes the send an ack or nack is for.
@@ -432,12 +433,12 @@ mod tests {
     fn a_failed_write_can_be_retried_and_still_takes_a_late_ack() {
         let mut sends = PendingSends::default();
         claim(&mut sends, "3EB0AAAA", 1);
-        assert_eq!(sends.write_failed("3EB0AAAA", 1).as_deref(), Some("15550001111@s.whatsapp.net"));
+        assert!(sends.write_failed("3EB0AAAA", 1));
         assert_eq!(sends.state_of("3EB0AAAA"), Some(SendState::WriteFailed));
         // The outbox, or Retry, on the same socket.
         assert_eq!(claim(&mut sends, "3EB0AAAA", 1), Claim::Write { attempt: 2 });
         // A stale failure report from attempt 1 changes nothing.
-        assert_eq!(sends.write_failed("3EB0AAAA", 1), None);
+        assert!(!sends.write_failed("3EB0AAAA", 1));
         assert_eq!(sends.state_of("3EB0AAAA"), Some(SendState::Writing));
     }
 

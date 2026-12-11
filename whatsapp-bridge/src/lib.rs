@@ -26,6 +26,8 @@ use pending_sends::{Claim, PENDING_SENDS, SOCKET_GENERATION, StoredClaim, Timeou
 
 mod reconnect;
 
+mod uploads;
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct StoredDownloadParams {
     pub direct_path: String,
@@ -398,7 +400,7 @@ pub extern "C" fn wa_register_log_callback(callback: extern "C" fn(c_int, *const
 /// Version of the C ABI. C# refuses to start with a bridge that reports a
 /// different value (ARCH-FFI-13). Bump it whenever an export's signature, a
 /// status code or a payload format changes.
-pub const WA_ABI_VERSION: u32 = 6;
+pub const WA_ABI_VERSION: u32 = 7;
 
 /// Status codes shared by command exports and completions. They mirror
 /// `People.Interop.BridgeStatus`; keep the two lists in step.
@@ -417,27 +419,23 @@ pub const WA_ERR_NOT_REGISTERED: c_int = 11;
 pub const WA_ERR_BUSY: c_int = 12;
 /// The file is over WhatsApp's limit for the media type it was sent as (UX-CHAT-33).
 pub const WA_ERR_TOO_LARGE: c_int = 13;
+/// A media send that a later try can finish (plan-02 stage 2b, ABI 7): the upload lost its
+/// connection, or the message couldn't be written after the upload. Like `WA_ERR_TIMEOUT` (no
+/// data moved for 30 s), the message keeps the clock and the app sends it again (ADR-P11).
+pub const WA_ERR_NETWORK: c_int = 14;
 
 /// Largest string the bridge accepts from C# (SEC-FFI-06). WhatsApp caps a
 /// text message at 65,536 characters, so 1 MiB leaves ample room.
 const MAX_INPUT_STRING_BYTES: usize = 1024 * 1024;
-/// Largest file `wa_send_media` reads into memory (WhatsApp's document limit).
+/// Largest file `wa_send_media` sends (WhatsApp's document limit).
 const MAX_UPLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-/// Slowest upload speed a media send waits for before it gives up (128 KiB/s, about 1 Mbit/s).
-/// The upload runs on a blocking HTTP thread that a timeout can't stop, so a timeout shorter
-/// than the transfer only throws away an upload that is still going. Plan-02 stage 2
-/// replaces this with a stall timeout driven by upload progress.
-const MIN_UPLOAD_BYTES_PER_SEC: u64 = 128 * 1024;
 
-/// Time allowed for encrypting and uploading `len` bytes: 30 s plus the transfer time at
-/// `MIN_UPLOAD_BYTES_PER_SEC`.
-fn upload_timeout(len: u64) -> std::time::Duration {
-    std::time::Duration::from_secs(30 + len / MIN_UPLOAD_BYTES_PER_SEC)
-}
-
-/// Files above this size wait for `LARGE_UPLOAD_GATE`, so only one large upload runs at a time.
+/// Files above this size wait for `LARGE_UPLOAD_GATE`: at most `LARGE_UPLOADS_AT_ONCE` large
+/// uploads run together, like the phone (Ashish, 2026-12-12). Each costs about 64 KiB of memory
+/// and a staging file the size of its file, so the cap bounds the disk used, not the memory.
 const LARGE_UPLOAD_BYTES: u64 = 16 * 1024 * 1024;
-static LARGE_UPLOAD_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+const LARGE_UPLOADS_AT_ONCE: usize = 3;
+static LARGE_UPLOAD_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(LARGE_UPLOADS_AT_ONCE);
 /// Guards creating the staging folder; the first use per process also clears files that a
 /// crash left behind.
 static STAGING_DIR_READY: Mutex<bool> = Mutex::new(false);
@@ -471,22 +469,35 @@ impl Drop for StagingFile {
 const MAX_UPLOAD_ATTEMPTS: u32 = 3;
 
 /// Feeds the upload from the encrypted staging file, reopened at the requested offset for each
-/// attempt (host failover and server-driven resume read it more than once).
+/// attempt (host failover and server-driven resume read it more than once). The reader counts
+/// the bytes for the progress event and fails once the upload is stopped (plan-02 stage 2b).
 struct StagedUploadSource {
     path: std::path::PathBuf,
     len: u64,
     attempts: std::sync::atomic::AtomicU32,
+    /// Bodies read to the end: the server got the whole file at least that many times.
+    full_bodies: Arc<std::sync::atomic::AtomicU64>,
+    control: Arc<uploads::UploadControl>,
     started: std::time::Instant,
 }
 
 impl StagedUploadSource {
-    fn new(path: std::path::PathBuf, len: u64) -> Self {
+    fn new(path: std::path::PathBuf, len: u64, control: Arc<uploads::UploadControl>) -> Self {
         Self {
             path,
             len,
             attempts: std::sync::atomic::AtomicU32::new(0),
+            full_bodies: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            control,
             started: std::time::Instant::now(),
         }
+    }
+
+    /// True when the attempt cap was reached after at least one attempt sent the whole body:
+    /// the servers got the file and didn't take it (see `uploads::classify`).
+    fn cap_hit_after_whole_body(&self) -> bool {
+        self.attempts.load(std::sync::atomic::Ordering::Relaxed) > MAX_UPLOAD_ATTEMPTS
+            && self.full_bodies.load(std::sync::atomic::Ordering::Relaxed) > 0
     }
 }
 
@@ -497,12 +508,19 @@ impl whatsapp_rust::wacore::upload::UploadSource for StagedUploadSource {
 
     fn reader_from(&self, offset: u64) -> std::io::Result<Box<dyn std::io::Read + Send>> {
         use std::io::Seek;
+        if self.control.stopped().is_some() {
+            // Stopped: the library's failover to the next host ends here too.
+            return Err(std::io::Error::other("upload stopped"));
+        }
         let attempt = self.attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if attempt > MAX_UPLOAD_ATTEMPTS {
             // The library treats a body error as "try the next host", so every remaining
             // host fails at once and the upload ends with an error.
             return Err(std::io::Error::other("upload attempt limit reached"));
         }
+        // Each attempt starts the stall clock again (the library may have spent a while on the
+        // resume check or a new media connection).
+        self.control.note_activity();
         // Sizes, counts and times only: never the URL, which carries the media auth token.
         bridge_log(
             BRIDGE_LOG_INFO,
@@ -514,7 +532,14 @@ impl whatsapp_rust::wacore::upload::UploadSource for StagedUploadSource {
         );
         let mut file = std::fs::File::open(&self.path)?;
         file.seek(std::io::SeekFrom::Start(offset))?;
-        Ok(Box::new(std::io::BufReader::with_capacity(STAGING_BUFFER_BYTES, file)))
+        let buffered = std::io::BufReader::with_capacity(STAGING_BUFFER_BYTES, file);
+        Ok(Box::new(uploads::ProgressReader::for_body(
+            buffered,
+            Arc::clone(&self.control),
+            offset,
+            self.len,
+            Arc::clone(&self.full_bodies),
+        )))
     }
 }
 
@@ -723,10 +748,12 @@ pub extern "C" fn wa_get_media_limits(client_ptr: *mut c_void, request_id: u64) 
 }
 
 /// Encrypts `source_path` into a new staging file with constant memory. Returns the file's
-/// guard, the encryption details for `upload_stream`, and the ciphertext length.
+/// guard, the encryption details for `upload_stream`, and the ciphertext length. A stop of
+/// `control` ends the encryption within one buffer (its reads fail).
 async fn stage_encrypted_upload(
     source_path: String,
     media_type: MediaType,
+    control: Arc<uploads::UploadControl>,
 ) -> Result<(StagingFile, whatsapp_rust::wacore::upload::EncryptedMediaInfo, u64), c_int> {
     let Some(dir) = upload_staging_dir() else {
         bridge_log(BRIDGE_LOG_WARNING, "wa_send_media: no session folder for the upload staging file");
@@ -753,12 +780,12 @@ async fn stage_encrypted_upload(
             .map_err(|_| WA_ERR_IO)?;
         let guard = StagingFile { path };
         let mut writer = std::io::BufWriter::with_capacity(STAGING_BUFFER_BYTES, target);
-        let info = whatsapp_rust::wacore::upload::encrypt_media_streaming(
+        let reader = uploads::ProgressReader::for_encryption(
             std::io::BufReader::with_capacity(STAGING_BUFFER_BYTES, source),
-            &mut writer,
-            media_type,
-        )
-        .map_err(|_| WA_ERR_IO)?;
+            Arc::clone(&control),
+        );
+        let info = whatsapp_rust::wacore::upload::encrypt_media_streaming(reader, &mut writer, media_type)
+            .map_err(|_| if control.stopped().is_some() { WA_ERR_CANCELLED } else { WA_ERR_IO })?;
         // The file may have grown since the size check.
         if info.file_length > MAX_UPLOAD_BYTES {
             return Err(WA_ERR_INVALID_ARGUMENT);
@@ -771,6 +798,7 @@ async fn stage_encrypted_upload(
     .await;
     match staged {
         Ok(Ok(staged)) => Ok(staged),
+        Ok(Err(WA_ERR_CANCELLED)) => Err(WA_ERR_CANCELLED),
         Ok(Err(status)) => {
             bridge_log(BRIDGE_LOG_WARNING, "wa_send_media: could not read or encrypt the file to upload");
             Err(status)
@@ -3706,6 +3734,8 @@ pub extern "C" fn wa_clear_session(db_path: *const c_char) -> c_int {
     if let Ok(mut g) = PENDING_RECEIPTS.lock() { *g = Some(HashMap::new()); }
     if let Ok(mut g) = FAILED_PICTURES.lock() { *g = Some(HashMap::new()); }
     PENDING_SENDS.lock_or_recover().clear();
+    // Uploads stop and kept encrypted files go; the folder itself is deleted below.
+    uploads::stop_all();
     reset_chat_delta();
 
     PIC_RATE_LIMIT_UNTIL.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -6681,7 +6711,6 @@ async fn send_text_task(
         attempt,
         std::time::Duration::from_secs(10),
         "wa_send_message",
-        OnWriteError::KeepSending,
     )
     .await?;
     Ok(id)
@@ -6701,19 +6730,8 @@ enum SendOutcome {
     /// The server accepted it. `server_ts` is the ack's `t` attribute (Unix
     /// seconds), WhatsApp's time for the message.
     Acked { server_ts: Option<i64> },
-    /// The server rejected it, or a media message's write failed.
+    /// The server rejected it.
     Failed,
-}
-
-/// What a failed write leaves the stored copy showing.
-#[derive(Clone, Copy)]
-enum OnWriteError {
-    /// A text keeps showing as sending; C# queues it and its outbox writes it
-    /// again (Ashish, 2026-12-11).
-    KeepSending,
-    /// A media message shows as not sent, as C# does: its upload may have run,
-    /// so the user retries it (plan-02 stage 2b revisits this).
-    ShowNotSent,
 }
 
 fn current_socket_generation() -> u64 {
@@ -6923,11 +6941,9 @@ fn handle_message_ack(id: &str, server_ts: Option<i64>, error: Option<&str>) {
 }
 
 /// Writes a claimed send under its ID and, once written, starts its ack timer.
-/// C# gets a write error from the command and decides whether to write the
-/// message again: its outbox does for a text, which keeps showing as sending
-/// here too; for a media message the user retries, and the stored copy shows as
-/// not sent (`on_write_error`).
-#[allow(clippy::too_many_arguments)]
+/// A write error goes back to C# with the command, and the stored copy keeps
+/// showing as sending: the app's outbox writes the message again, a media
+/// message from what was stored, without uploading it again (ADR-P11).
 async fn write_claimed_send(
     client: &Arc<Client>,
     id: &str,
@@ -6936,7 +6952,6 @@ async fn write_claimed_send(
     attempt: u32,
     write_timeout: std::time::Duration,
     op: &'static str,
-    on_write_error: OnWriteError,
 ) -> Result<(), c_int> {
     let options = SendOptions::default().with_message_id(id.to_string());
     let sent = tokio::time::timeout(write_timeout, client.send_message_with_options(to, message, options)).await;
@@ -6948,19 +6963,16 @@ async fn write_claimed_send(
             Ok(())
         }
         Err(status) => {
-            record_write_failure(id, attempt, on_write_error);
+            record_write_failure(id, attempt);
             Err(status)
         }
     }
 }
 
-/// Records that the write of `attempt` failed and, for `ShowNotSent`, shows the
-/// stored copy as not sent. No event: C# learns it from the command's result.
-fn record_write_failure(id: &str, attempt: u32, on_write_error: OnWriteError) {
-    let failed = PENDING_SENDS.lock_or_recover().write_failed(id, attempt);
-    if let (Some(chat_key), OnWriteError::ShowNotSent) = (failed, on_write_error) {
-        apply_send_outcome(&chat_key, id, false, &SendOutcome::Failed, false);
-    }
+/// Records that the write of `attempt` failed. The stored copy keeps showing as
+/// sending, and no event goes out: C# learns it from the command's result.
+fn record_write_failure(id: &str, attempt: u32) {
+    PENDING_SENDS.lock_or_recover().write_failed(id, attempt);
 }
 
 /// Logs a written send that gets no ack within `ACK_TIMEOUT` on a connection
@@ -7370,6 +7382,8 @@ async fn send_media_task(
     match stored {
         StoredClaim::InFlight => return Ok(id),
         StoredClaim::Write(write) => {
+            // Nothing to upload: the app's ring for this message goes (UX-CHAT-32).
+            events::push_upload_progress(&id, uploads::Phase::Uploaded.as_str(), file_len as i64, file_len as i64);
             native_msg.chatId = write.chat_key.clone();
             store_pending_outgoing(&write.chat_key, native_msg, &lid_mappings);
             write_claimed_send(
@@ -7380,42 +7394,17 @@ async fn send_media_task(
                 write.attempt,
                 std::time::Duration::from_secs(15),
                 "wa_send_media send",
-                OnWriteError::ShowNotSent,
             )
-            .await?;
+            .await
+            .map_err(media_write_status)?;
             return Ok(id);
         }
         StoredClaim::None => {}
     }
 
-    let built: Result<wa::Message, c_int> = async {
-        // Large files upload one at a time; small ones (photos, voice notes) never wait behind them.
-        let _large_upload_permit = if file_len > LARGE_UPLOAD_BYTES {
-            Some(LARGE_UPLOAD_GATE.acquire().await.map_err(|_| WA_ERR_CANCELLED)?)
-        } else {
-            None
-        };
-
-        // Encrypt from disk into a staging file, then upload from that file, so memory stays at a
-        // few buffers whatever the file size (the old path held the file plus its ciphertext).
-        let (staging_file, info, ciphertext_len) =
-            stage_encrypted_upload(path_owned.clone(), target_media_type).await?;
-        let file_len = info.file_length;
-        let source = Arc::new(StagedUploadSource::new(staging_file.path.clone(), ciphertext_len));
-        let upload_started = std::time::Instant::now();
-        let upload_res = tokio::time::timeout(
-            upload_timeout(file_len),
-            client_arc.upload_stream(SharedUploadSource(Arc::clone(&source)), info, target_media_type),
-        )
-        .await;
-        // Deletes the staging file. If a timed-out upload thread still has it open, Windows
-        // removes it when that handle closes (Rust opens files with FILE_SHARE_DELETE).
-        drop(staging_file);
-        if let Ok(Err(err)) = &upload_res {
-            let attempts = source.attempts.load(std::sync::atomic::Ordering::Relaxed);
-            log_upload_failure(err.as_ref(), attempts.min(MAX_UPLOAD_ATTEMPTS), upload_started.elapsed());
-        }
-        let upload = map_timed("wa_send_media upload", upload_res)?;
+    let built: Result<(wa::Message, uploads::UploadGuard), c_int> = async {
+        let (upload, upload_guard) =
+            upload_media_file(&client_arc, &id, path_owned.clone(), target_media_type, source_len).await?;
 
         let msg = match media_type {
             0 => {
@@ -7471,11 +7460,13 @@ async fn send_media_task(
                 )
             }
         };
-        Ok(msg)
+        Ok((msg, upload_guard))
     }
     .await;
 
-    let message = Arc::new(built?);
+    // Held until the write below ends (see `upload_media_file`).
+    let (message, _upload_guard) = built?;
+    let message = Arc::new(message);
     let claim = PENDING_SENDS.lock_or_recover().claim(
         &id,
         &chat_id_str,
@@ -7491,6 +7482,8 @@ async fn send_media_task(
     };
     store_pending_outgoing(&chat_id_str, native_msg, &lid_mappings);
 
+    // A failed write keeps the clock, as for a text (ADR-P11): the app's next request writes
+    // the stored message without uploading the file again (`claim_stored` above).
     write_claimed_send(
         &client_arc,
         &id,
@@ -7499,10 +7492,161 @@ async fn send_media_task(
         attempt,
         std::time::Duration::from_secs(15),
         "wa_send_media send",
-        OnWriteError::ShowNotSent,
     )
-    .await?;
+    .await
+    .map_err(media_write_status)?;
     Ok(id)
+}
+
+/// The status a media send reports when writing its message failed after the upload. Every
+/// such failure is worth another try, as the app treats a text's (ADR-P11): a timeout stays
+/// `WA_ERR_TIMEOUT`, anything else becomes `WA_ERR_NETWORK`, so the app never takes it for
+/// the media server refusing the file (`WA_ERR_REMOTE`, "Not sent").
+fn media_write_status(status: c_int) -> c_int {
+    if status == WA_ERR_TIMEOUT { status } else { WA_ERR_NETWORK }
+}
+
+/// Uploads the file of media message `id` (plan-02 stage 2b, UX-CHAT-32), with progress events,
+/// Cancel and the 30 s stall timeout. After a stall or a lost connection it keeps the encrypted
+/// file and its keys for the next try, so a large upload resumes where the server stopped.
+/// Errors: `WA_ERR_CANCELLED` (Cancel or delete; the app knows which messages the user
+/// cancelled), `WA_ERR_NO_CLIENT` (sign-out or quit), `WA_ERR_TIMEOUT` (stalled) and
+/// `WA_ERR_NETWORK` (lost connection) keep the clock in the app; `WA_ERR_REMOTE` (the server
+/// refused the file), `WA_ERR_IO` and `WA_ERR_BUSY` (already uploading) come back as before.
+///
+/// On success it also returns the upload's registration: hold it until the message is written,
+/// so a Cancel in between answers `WA_ERR_BUSY` instead of reporting nothing running.
+async fn upload_media_file(
+    client: &Arc<Client>,
+    id: &str,
+    path: String,
+    media_type: MediaType,
+    source_len: u64,
+) -> Result<(whatsapp_rust::upload::UploadResponse, uploads::UploadGuard), c_int> {
+    let Some(guard) = uploads::begin(id) else {
+        bridge_log(BRIDGE_LOG_INFO, "wa_send_media: that message is already uploading");
+        return Err(WA_ERR_BUSY);
+    };
+    let control = Arc::clone(guard.control());
+    let size = source_len as i64;
+    control.report(uploads::Phase::Preparing, 0, source_len, true);
+    match upload_with_control(client, id, path, media_type, source_len, &control).await {
+        Ok(upload) => {
+            events::push_upload_progress(id, uploads::Phase::Uploaded.as_str(), size, size);
+            Ok((upload, guard))
+        }
+        Err(status) => {
+            events::push_upload_progress(id, uploads::Phase::Stopped.as_str(), 0, size);
+            Err(status)
+        }
+    }
+}
+
+async fn upload_with_control(
+    client: &Arc<Client>,
+    id: &str,
+    path: String,
+    media_type: MediaType,
+    source_len: u64,
+    control: &Arc<uploads::UploadControl>,
+) -> Result<whatsapp_rust::upload::UploadResponse, c_int> {
+    use uploads::{Ended, Failure};
+    let stopped = |stop: uploads::Stop| {
+        let failure = Failure::from_stop(stop);
+        bridge_log(BRIDGE_LOG_INFO, &format!("wa_send_media: upload {} before it started", failure.describe()));
+        failure.status()
+    };
+
+    // At most three large files upload at once; small ones (photos, voice notes) never wait.
+    let _large_upload_permit = if source_len > LARGE_UPLOAD_BYTES {
+        match uploads::watch(control, LARGE_UPLOAD_GATE.acquire(), false).await {
+            Ended::Done(Ok(permit)) => Some(permit),
+            Ended::Done(Err(_)) => return Err(WA_ERR_CANCELLED),
+            Ended::Stopped(stop) => return Err(stopped(stop)),
+        }
+    } else {
+        None
+    };
+
+    // Encrypt from disk into a staging file, then upload from that file, so memory stays at a few
+    // buffers whatever the file size. A try after a stall or a lost connection reuses the file and
+    // its keys: the server resumes only the same ciphertext (its upload token is its hash).
+    let staged = match uploads::take_staged(id, source_len) {
+        Some(staged) => {
+            bridge_log(
+                BRIDGE_LOG_INFO,
+                &format!("wa_send_media: reusing the encrypted file of the last try ({} bytes)", staged.ciphertext_len),
+            );
+            staged
+        }
+        None => match uploads::watch(control, stage_encrypted_upload(path, media_type, Arc::clone(control)), false).await {
+            Ended::Done(Ok((file, info, ciphertext_len))) => uploads::Staged::new(file, info, ciphertext_len, source_len),
+            Ended::Done(Err(status)) => return Err(control.stopped().map_or(status, stopped)),
+            Ended::Stopped(stop) => return Err(stopped(stop)),
+        },
+    };
+
+    let source = Arc::new(StagedUploadSource::new(staged.file.path.clone(), staged.ciphertext_len, Arc::clone(control)));
+    let upload_started = std::time::Instant::now();
+    let ended = uploads::watch(
+        control,
+        client.upload_stream(SharedUploadSource(Arc::clone(&source)), staged.info_copy(), media_type),
+        true,
+    )
+    .await;
+    let failure = match ended {
+        // `staged` drops on return: the staging file is deleted.
+        Ended::Done(Ok(upload)) if control.mark_uploaded() => return Ok(upload),
+        // Stopped just as the server took the file: the message isn't written.
+        Ended::Done(Ok(_)) => Failure::from_stop(control.stopped().unwrap_or(uploads::Stop::Cancelled)),
+        Ended::Done(Err(err)) => {
+            let attempts = source.attempts.load(std::sync::atomic::Ordering::Relaxed);
+            log_upload_failure(err.as_ref(), attempts.min(MAX_UPLOAD_ATTEMPTS), upload_started.elapsed());
+            uploads::classify(err.as_ref(), source.cap_hit_after_whole_body())
+        }
+        // The library's upload thread ends at its next read, which fails.
+        Ended::Stopped(stop) => Failure::from_stop(stop),
+    };
+    let kept = failure.keeps_staging_file();
+    // Sizes and times only (SEC-LOG-01).
+    bridge_log(
+        BRIDGE_LOG_INFO,
+        &format!(
+            "wa_send_media: upload of {} bytes ended after {} s: {}{}",
+            staged.ciphertext_len,
+            upload_started.elapsed().as_secs(),
+            failure.describe(),
+            if kept { "; the encrypted file is kept for the next try" } else { "" }
+        ),
+    );
+    if kept {
+        uploads::keep_staged(id, staged);
+    }
+    Err(failure.status())
+}
+
+/// Stops the upload of media message `message_id` (plan-02 stage 2b, ABI 7). Returns at once
+/// and never blocks (ARCH-FFI-11):
+/// * `WA_OK`: it was uploading and stops within one buffer; its `wa_send_media` completes with
+///   `WA_ERR_CANCELLED`.
+/// * `WA_ERR_NOT_FOUND`: no upload was running (one kept for a retry is deleted); the app stops
+///   the message itself.
+/// * `WA_ERR_BUSY`: the server already has the file and the message is being written; nothing
+///   changes.
+/// * `WA_ERR_INVALID_ARGUMENT`: not a message ID this app sends under.
+#[unsafe(no_mangle)]
+pub extern "C" fn wa_cancel_upload(message_id: *const c_char) -> c_int {
+    ffi_guard("wa_cancel_upload", WA_ERR_PANIC, || {
+        let Some(id) = (unsafe { owned_str(message_id) }) else { return WA_ERR_INVALID_ARGUMENT };
+        if !pending_sends::is_valid_outgoing_message_id(&id) {
+            return WA_ERR_INVALID_ARGUMENT;
+        }
+        match uploads::cancel(&id) {
+            uploads::CancelResult::Stopped => WA_OK,
+            uploads::CancelResult::NotRunning => WA_ERR_NOT_FOUND,
+            uploads::CancelResult::TooLate => WA_ERR_BUSY,
+        }
+    })
 }
 
 struct ProgressFile {
@@ -7875,6 +8019,10 @@ async fn delete_message_for_me_task(
         }
     };
     PENDING_SENDS.lock_or_recover().forget(&msg_id_str);
+    // A media message deleted while it uploads stops uploading (plan-02 stage 2b).
+    if from_me {
+        uploads::cancel(&msg_id_str);
+    }
     // CHATS only once MESSAGES is released (lock order above the statics, ARCH-FFI-15).
     let preview_key = stored_key.as_deref().unwrap_or(&chat_id_str);
     if replace_deleted_preview(preview_key, &msg_id_str, from_me, new_preview) {
@@ -8807,6 +8955,9 @@ pub extern "C" fn wa_destroy_client(client_ptr: *mut c_void) {
         CONNECTION_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         NEEDS_SAVE_DISK.store(false, std::sync::atomic::Ordering::SeqCst);
         *BRIDGE_RUNTIME.lock_or_recover() = None;
+        // Uploads in flight stop at their next read, so their blocking threads don't keep the
+        // runtime's shutdown waiting (plan-02 stage 2b).
+        uploads::stop_all();
 
         // SAFETY: `client_ptr` came from `wa_create_client` (Box::into_raw) and
         // C# passes it here exactly once, after every other call has returned.
@@ -9197,30 +9348,53 @@ mod tests {
     }
 
     #[test]
-    fn a_text_whose_write_failed_keeps_showing_as_sending() {
-        let state = SendTestState::new(Some(test_outgoing(SEND_TEST_ID, 0, 1_000)));
-        let attempt = track_send();
-
-        record_write_failure(SEND_TEST_ID, attempt, OnWriteError::KeepSending);
-
-        // The 2c retests showed "Not sent" here and then sent it anyway (2026-12-11).
-        assert_eq!(state.stored_state(), (0, 1_000));
-        assert_eq!(state.preview().0, 0);
-        assert_eq!(message_events_so_far(), Vec::<(i64, i64)>::new(), "C# learns it from the command's result");
-        // The outbox's next request writes it again.
-        assert_eq!(track_send(), attempt + 1);
+    fn a_media_message_whose_write_failed_is_reported_as_worth_another_try() {
+        // ADR-P11: after the upload, a failed write keeps the clock. The app retries on
+        // TIMEOUT and NETWORK; REMOTE would show "Not sent".
+        assert_eq!(media_write_status(WA_ERR_TIMEOUT), WA_ERR_TIMEOUT);
+        for status in [WA_ERR_REMOTE, WA_ERR_NOT_CONNECTED, WA_ERR_NO_CLIENT, WA_ERR_IO] {
+            assert_eq!(media_write_status(status), WA_ERR_NETWORK);
+        }
     }
 
     #[test]
-    fn a_media_message_whose_write_failed_shows_as_not_sent_without_an_event() {
+    fn a_message_whose_write_failed_keeps_showing_as_sending() {
         let state = SendTestState::new(Some(test_outgoing(SEND_TEST_ID, 0, 1_000)));
         let attempt = track_send();
 
-        record_write_failure(SEND_TEST_ID, attempt, OnWriteError::ShowNotSent);
+        record_write_failure(SEND_TEST_ID, attempt);
 
-        assert_eq!(state.stored_state(), (4, 1_000));
-        assert_eq!(state.preview().0, 4);
+        // The 2c retests showed "Not sent" here and then sent it anyway (2026-12-11). Since
+        // stage 2b a media message keeps the clock too (ADR-P11).
+        assert_eq!(state.stored_state(), (0, 1_000));
+        assert_eq!(state.preview().0, 0);
         assert_eq!(message_events_so_far(), Vec::<(i64, i64)>::new(), "C# learns it from the command's result");
+        // The outbox's next request writes it again, a media message from what was stored.
+        assert!(matches!(
+            PENDING_SENDS.lock_or_recover().claim_stored(SEND_TEST_ID, current_socket_generation()),
+            StoredClaim::Write(_)
+        ));
+    }
+
+    #[test]
+    fn cancel_upload_answers_by_what_the_upload_is_doing() {
+        let id = "3EB0CANCEL0000000001";
+        let id_c = CString::new(id).unwrap();
+        assert_eq!(wa_cancel_upload(id_c.as_ptr()), WA_ERR_NOT_FOUND, "nothing uploading");
+        let guard = uploads::begin(id).expect("registered");
+        assert_eq!(wa_cancel_upload(id_c.as_ptr()), WA_OK);
+        assert!(guard.control().stopped().is_some());
+        drop(guard);
+
+        let guard = uploads::begin(id).expect("registered again");
+        assert!(guard.control().mark_uploaded());
+        assert_eq!(wa_cancel_upload(id_c.as_ptr()), WA_ERR_BUSY, "the server has the file");
+        assert!(guard.control().stopped().is_none());
+        drop(guard);
+
+        let bad = CString::new("not an id").unwrap();
+        assert_eq!(wa_cancel_upload(bad.as_ptr()), WA_ERR_INVALID_ARGUMENT);
+        assert_eq!(wa_cancel_upload(std::ptr::null()), WA_ERR_INVALID_ARGUMENT);
     }
 
     #[test]
@@ -9302,8 +9476,9 @@ mod tests {
         std::fs::write(&source, &plaintext).unwrap();
 
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let control = Arc::clone(uploads::begin("3EB0STAGINGTEST00001").expect("registered").control());
         let (guard, info, ciphertext_len) = rt
-            .block_on(stage_encrypted_upload(source.display().to_string(), MediaType::Video))
+            .block_on(stage_encrypted_upload(source.display().to_string(), MediaType::Video, Arc::clone(&control)))
             .unwrap();
 
         assert_eq!(info.file_length, plaintext.len() as u64);
@@ -9314,19 +9489,32 @@ mod tests {
         assert!(info.streaming_sidecar.is_some(), "video gets a streaming sidecar");
         assert!(guard.path.starts_with(dir.join("session.db.upload")));
 
-        // The upload source reads the staged ciphertext from any offset.
+        // The upload source reads the staged ciphertext from any offset, and counts a body read
+        // to the end.
         let staged_bytes = std::fs::read(&guard.path).unwrap();
-        let src = StagedUploadSource::new(guard.path.clone(), ciphertext_len);
+        let src = StagedUploadSource::new(guard.path.clone(), ciphertext_len, Arc::clone(&control));
         let mut tail = Vec::new();
         src.reader_from(1000).unwrap().read_to_end(&mut tail).unwrap();
         assert_eq!(tail, staged_bytes[1000..]);
+        assert_eq!(src.full_bodies.load(std::sync::atomic::Ordering::Relaxed), 1);
 
         // The body is sent at most MAX_UPLOAD_ATTEMPTS times; the next attempt fails at once.
         for _ in 1..MAX_UPLOAD_ATTEMPTS {
             src.reader_from(0).unwrap();
         }
+        assert!(!src.cap_hit_after_whole_body());
         assert!(src.reader_from(0).is_err(), "attempts past the cap fail without reading");
+        assert!(src.cap_hit_after_whole_body(), "the cap after a whole body means the server refused it");
         assert_ne!(&staged_bytes[..64], &plaintext[..64], "staged bytes are ciphertext");
+
+        // A stopped upload's source refuses new attempts, and its open readers fail.
+        let stopped_src = StagedUploadSource::new(guard.path.clone(), ciphertext_len, Arc::clone(&control));
+        let mut open_reader = stopped_src.reader_from(0).unwrap();
+        control.request_stop(uploads::Stop::Cancelled);
+        assert!(stopped_src.reader_from(0).is_err());
+        assert!(open_reader.read(&mut [0u8; 16]).is_err());
+        drop(open_reader);
+        drop(stopped_src);
 
         let staged_path = guard.path.clone();
         drop(src);
@@ -9357,8 +9545,9 @@ mod tests {
             }
         }
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let upload = uploads::begin("3EB0STAGINGPROBE0001").expect("registered");
         let (guard, info, _) = rt
-            .block_on(stage_encrypted_upload(source.display().to_string(), MediaType::Video))
+            .block_on(stage_encrypted_upload(source.display().to_string(), MediaType::Video, Arc::clone(upload.control())))
             .unwrap();
         assert_eq!(info.file_length, (mb * 1024 * 1024) as u64);
         drop(guard);
@@ -9414,17 +9603,6 @@ mod tests {
         assert_eq!(recent_wait_progress(99), 83);
         assert_eq!(recent_wait_progress(500), 83);
         assert_eq!(recent_wait_progress(-4), 12);
-    }
-
-    #[test]
-    fn upload_timeout_scales_with_file_size() {
-        // Small files keep the old 30 s budget.
-        assert_eq!(upload_timeout(0).as_secs(), 30);
-        assert_eq!(upload_timeout(100 * 1024).as_secs(), 30);
-        // 300 MiB at 128 KiB/s takes 2400 s; the budget must cover it.
-        assert_eq!(upload_timeout(300 * 1024 * 1024).as_secs(), 30 + 2400);
-        // The 2 GiB maximum still has a finite budget (about 4.6 hours).
-        assert_eq!(upload_timeout(MAX_UPLOAD_BYTES).as_secs(), 30 + 16384);
     }
 
     #[test]

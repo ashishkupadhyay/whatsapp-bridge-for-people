@@ -205,6 +205,9 @@ pub enum BridgeEvent<'a> {
     PictureUpdated { chat_id: &'a str, url: &'a str },
     /// Bytes written so far for a media download.
     DownloadProgress { message_id: &'a str, written: i64, total: i64 },
+    /// A media upload's progress (plan-02 stage 2b): `phase` is `preparing`, `uploading` (`done`
+    /// of `total` bytes sent), `uploaded` (the server has the file) or `stopped`.
+    UploadProgress { message_id: &'a str, phase: &'a str, done: i64, total: i64 },
     /// A pairing QR code to show.
     Qr { code: &'a str },
     /// The client connected with a valid session.
@@ -231,6 +234,31 @@ pub fn push_download_progress(message_id: &str, written: i64, total: i64) {
     if let Some(encoded) = encode(&BridgeEvent::DownloadProgress { message_id, written, total }) {
         push_progress(format!("download:{message_id}"), encoded);
     }
+}
+
+/// Byte counts (`uploading`) are coalesced like download progress, so only the latest per
+/// message reaches C#. The other phases are queued in order and never dropped, and each one
+/// drops that message's byte count still waiting, which belongs to the attempt it ends or
+/// follows. A count the upload thread reports just after its attempt ended can still arrive
+/// after `stopped`; C# ignores it until the next `preparing`.
+pub fn push_upload_progress(message_id: &str, phase: &str, done: i64, total: i64) {
+    if !is_registered() {
+        return;
+    }
+    let Some(encoded) = encode(&BridgeEvent::UploadProgress { message_id, phase, done, total }) else { return };
+    let key = format!("upload:{message_id}");
+    if phase == "uploading" {
+        push_progress(key, encoded);
+        return;
+    }
+    let (queue, wake) = &*QUEUE;
+    let mut q = lock(queue);
+    if q.progress.remove(&key).is_some() {
+        q.progress_order.retain(|k| k != &key);
+    }
+    q.bytes += encoded.len();
+    q.events.push_back(encoded);
+    wake.notify_one();
 }
 
 /// Wraps an already serialized `NativeMessage` as a `message` event.
@@ -341,6 +369,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn upload_phases_are_never_coalesced_and_byte_counts_are() {
+        let _g = start_collecting();
+        push_upload_progress("UP1", "preparing", 0, 100);
+        push_upload_progress("UP1", "uploading", 10, 100);
+        push_upload_progress("UP1", "uploading", 20, 100);
+        push_upload_progress("UP1", "stopped", 20, 100);
+        push_upload_progress("UP1", "preparing", 0, 100);
+        push_upload_progress("UP1", "uploading", 30, 100);
+        let events = collected_events(4);
+        let phases: Vec<(String, i64)> = events
+            .iter()
+            .filter(|e| e["type"] == "uploadProgress")
+            .map(|e| (e["phase"].as_str().unwrap_or_default().to_string(), e["done"].as_i64().unwrap_or(-1)))
+            .collect();
+        // Every phase change arrives, in order. The first attempt's byte counts went with its
+        // `stopped`; only the latest count of the second attempt follows.
+        assert_eq!(
+            phases,
+            [
+                ("preparing".to_string(), 0),
+                ("stopped".to_string(), 20),
+                ("preparing".to_string(), 0),
+                ("uploading".to_string(), 30)
+            ]
+        );
+        register(None, std::ptr::null_mut());
+    }
+
+    #[test]
     fn events_without_a_callback_are_dropped() {
         let _g = lock(&EVENT_TEST_LOCK);
         register(None, std::ptr::null_mut());
@@ -387,13 +444,21 @@ pub(crate) mod tests {
             encode(&BridgeEvent::Error { message: "x" }),
             encode(&BridgeEvent::HistoryChunk { chat_id: "g@g.us" }),
             encode(&BridgeEvent::DownloadProgress { message_id: "M", written: 1, total: 2 }),
+            encode(&BridgeEvent::UploadProgress { message_id: "U", phase: "uploading", done: 3, total: 4 }),
         ];
         let batch: Vec<String> = all.into_iter().map(|e| e.expect("encodes")).collect();
         let parsed: Vec<serde_json::Value> = serde_json::from_str(&batch_json(&batch)).expect("batch");
         let types: Vec<&str> = parsed.iter().map(|e| e["type"].as_str().expect("type")).collect();
-        assert_eq!(types, ["pictureUpdated", "qr", "authenticated", "error", "historyChunk", "downloadProgress"]);
+        assert_eq!(
+            types,
+            ["pictureUpdated", "qr", "authenticated", "error", "historyChunk", "downloadProgress", "uploadProgress"]
+        );
         assert_eq!(parsed[0]["chatId"], "1");
         assert_eq!(parsed[5]["messageId"], "M");
+        assert_eq!(parsed[6]["messageId"], "U");
+        assert_eq!(parsed[6]["phase"], "uploading");
+        assert_eq!(parsed[6]["done"], 3);
+        assert_eq!(parsed[6]["total"], 4);
         // The type tag comes first, which the C# polymorphic reader relies on.
         assert!(batch.iter().all(|e| e.starts_with("{\"type\":")));
     }

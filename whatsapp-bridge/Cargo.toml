@@ -14,6 +14,10 @@ whatsapp-rust = { path = "../whatsapp-rust-local" }
 libsqlite3-sys = "0.38"
 base64 = "0.22"
 
+[dev-dependencies]
+# Tests only: a paused clock for the upload watchdog tests (no new crate, one more tokio feature).
+tokio = { version = "1.0", features = ["full", "test-util"] }
+
 # Shipping profile for whatsapp_bridge.dll (plan-01 section 2, ARCH-FFI-16).
 [profile.release]
 opt-level = 3
