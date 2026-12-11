@@ -6439,10 +6439,11 @@ unsafe fn optional_message_id(ptr: *const c_char) -> Result<Option<String>, c_in
 /// message ID, and success means the message was written to WhatsApp, not that
 /// WhatsApp accepted it. The stored copy stays Sending (0) until the server's
 /// ack, which arrives as a `message` event with status Sent (1) and WhatsApp's
-/// time, or Failed (4) after a rejection or no ack in 30 s while connected
-/// (plan-02 stage 2c). Asking again for an ID that is still in flight writes
-/// nothing; asking again for one the server already confirmed sends its
-/// `message` event again instead.
+/// time, or Failed (4) after a rejection (plan-02 stage 2c). A failed write or
+/// a missing ack leaves it Sending, for the app to write again (Ashish,
+/// 2026-12-11). Asking again for an ID that is still in flight writes nothing;
+/// asking again for one the server already confirmed sends its `message` event
+/// again instead.
 #[unsafe(no_mangle)]
 pub extern "C" fn wa_send_message(
     client_ptr: *mut c_void,
@@ -6680,6 +6681,7 @@ async fn send_text_task(
         attempt,
         std::time::Duration::from_secs(10),
         "wa_send_message",
+        OnWriteError::KeepSending,
     )
     .await?;
     Ok(id)
@@ -6688,8 +6690,10 @@ async fn send_text_task(
 // ---------------------------------------------------------------------------
 // Sent only after the server's ack (plan-02 stage 2c; REL-SEND-01, REL-SEND-02,
 // REL-TIME-01). The send exports store the message as Sending, claim its ID in
-// pending_sends::PENDING_SENDS and write it under that ID; the ack (or nack, or
-// the timer) then settles the stored copy and tells C# with a `message` event.
+// pending_sends::PENDING_SENDS and write it under that ID; the ack or nack then
+// settles the stored copy and tells C# with a `message` event. Until then it
+// shows as sending, also when the write fails or no ack comes (Ashish's choice
+// after the third 2c retest, 2026-12-11): the app's outbox writes it again.
 // ---------------------------------------------------------------------------
 
 /// How a tracked send ended.
@@ -6697,8 +6701,19 @@ enum SendOutcome {
     /// The server accepted it. `server_ts` is the ack's `t` attribute (Unix
     /// seconds), WhatsApp's time for the message.
     Acked { server_ts: Option<i64> },
-    /// The server rejected it, or no ack came while connected.
+    /// The server rejected it, or a media message's write failed.
     Failed,
+}
+
+/// What a failed write leaves the stored copy showing.
+#[derive(Clone, Copy)]
+enum OnWriteError {
+    /// A text keeps showing as sending; C# queues it and its outbox writes it
+    /// again (Ashish, 2026-12-11).
+    KeepSending,
+    /// A media message shows as not sent, as C# does: its upload may have run,
+    /// so the user retries it (plan-02 stage 2b revisits this).
+    ShowNotSent,
 }
 
 fn current_socket_generation() -> u64 {
@@ -6908,10 +6923,11 @@ fn handle_message_ack(id: &str, server_ts: Option<i64>, error: Option<&str>) {
 }
 
 /// Writes a claimed send under its ID and, once written, starts its ack timer.
-/// On a write error the stored copy becomes Failed, so the bridge cache never
-/// shows as sending a message the app has given up on; C# gets the error from
-/// the command and decides whether to write it again (its outbox retries a
-/// text, the user retries a media message).
+/// C# gets a write error from the command and decides whether to write the
+/// message again: its outbox does for a text, which keeps showing as sending
+/// here too; for a media message the user retries, and the stored copy shows as
+/// not sent (`on_write_error`).
+#[allow(clippy::too_many_arguments)]
 async fn write_claimed_send(
     client: &Arc<Client>,
     id: &str,
@@ -6920,6 +6936,7 @@ async fn write_claimed_send(
     attempt: u32,
     write_timeout: std::time::Duration,
     op: &'static str,
+    on_write_error: OnWriteError,
 ) -> Result<(), c_int> {
     let options = SendOptions::default().with_message_id(id.to_string());
     let sent = tokio::time::timeout(write_timeout, client.send_message_with_options(to, message, options)).await;
@@ -6931,45 +6948,38 @@ async fn write_claimed_send(
             Ok(())
         }
         Err(status) => {
-            let failed = PENDING_SENDS.lock_or_recover().write_failed(id, attempt);
-            if let Some(chat_key) = failed {
-                apply_send_outcome(&chat_key, id, false, &SendOutcome::Failed, false);
-            }
+            record_write_failure(id, attempt, on_write_error);
             Err(status)
         }
     }
 }
 
-/// Fails a written send that gets no ack within `ACK_TIMEOUT` while connected
-/// (REL-SEND-02). While offline it keeps showing as sending: the app's outbox
-/// writes it again after the reconnect, which supersedes this attempt. Holds
-/// the client weakly, so a timer never keeps a torn-down client alive.
+/// Records that the write of `attempt` failed and, for `ShowNotSent`, shows the
+/// stored copy as not sent. No event: C# learns it from the command's result.
+fn record_write_failure(id: &str, attempt: u32, on_write_error: OnWriteError) {
+    let failed = PENDING_SENDS.lock_or_recover().write_failed(id, attempt);
+    if let (Some(chat_key), OnWriteError::ShowNotSent) = (failed, on_write_error) {
+        apply_send_outcome(&chat_key, id, false, &SendOutcome::Failed, false);
+    }
+}
+
+/// Logs a written send that gets no ack within `ACK_TIMEOUT` on a connection
+/// that still looks up (REL-SEND-02). It keeps showing as sending, as in
+/// WhatsApp (Ashish's choice, 2026-12-11): the library drops a dead connection
+/// itself (20 s without data after a send), and the app's outbox writes the
+/// message again after the reconnect. Holds the client weakly, so a timer never
+/// keeps a torn-down client alive.
 fn spawn_ack_timer(client: &Arc<Client>, id: String, attempt: u32) {
     let client = Arc::downgrade(client);
     tokio::spawn(async move {
-        let mut rearmed = false;
-        loop {
-            tokio::time::sleep(pending_sends::ACK_TIMEOUT).await;
-            let Some(connected) = client.upgrade().map(|c| c.is_connected()) else { return };
-            let action = PENDING_SENDS.lock_or_recover().on_ack_timeout(
-                &id,
-                attempt,
-                current_socket_generation(),
-                connected,
-                rearmed,
+        tokio::time::sleep(pending_sends::ACK_TIMEOUT).await;
+        let Some(connected) = client.upgrade().map(|c| c.is_connected()) else { return };
+        let action = PENDING_SENDS.lock_or_recover().on_ack_timeout(&id, attempt, current_socket_generation(), connected);
+        if action == TimeoutAction::StillWaiting {
+            bridge_log(
+                BRIDGE_LOG_WARNING,
+                "a sent message had no reply from WhatsApp after 30 s; it keeps showing as sending until WhatsApp confirms it",
             );
-            match action {
-                TimeoutAction::Nothing => return,
-                TimeoutAction::Rearm => rearmed = true,
-                TimeoutAction::Fail { chat_key, is_self } => {
-                    bridge_log(
-                        BRIDGE_LOG_WARNING,
-                        "a sent message had no reply from WhatsApp after 30 s; it shows as not sent",
-                    );
-                    apply_send_outcome(&chat_key, &id, is_self, &SendOutcome::Failed, true);
-                    return;
-                }
-            }
         }
     });
 }
@@ -7370,6 +7380,7 @@ async fn send_media_task(
                 write.attempt,
                 std::time::Duration::from_secs(15),
                 "wa_send_media send",
+                OnWriteError::ShowNotSent,
             )
             .await?;
             return Ok(id);
@@ -7488,6 +7499,7 @@ async fn send_media_task(
         attempt,
         std::time::Duration::from_secs(15),
         "wa_send_media send",
+        OnWriteError::ShowNotSent,
     )
     .await?;
     Ok(id)
@@ -9158,25 +9170,20 @@ mod tests {
     }
 
     #[test]
-    fn a_send_failed_for_want_of_an_ack_recovers_when_the_ack_comes_late() {
+    fn a_send_with_no_ack_keeps_showing_as_sending_until_the_ack_comes() {
         let state = SendTestState::new(Some(test_outgoing(SEND_TEST_ID, 0, 1_000)));
         let attempt = track_written_send();
 
-        let action = PENDING_SENDS.lock_or_recover().on_ack_timeout(
-            SEND_TEST_ID,
-            attempt,
-            current_socket_generation(),
-            true,
-            false,
-        );
-        let TimeoutAction::Fail { chat_key, is_self } = action else { panic!("expected a failure, got {action:?}") };
-        apply_send_outcome(&chat_key, SEND_TEST_ID, is_self, &SendOutcome::Failed, true);
-        assert_eq!(state.stored_state(), (4, 1_000));
+        // Ashish, 2026-12-11: the timer only logs; the message keeps the clock.
+        let action = PENDING_SENDS.lock_or_recover().on_ack_timeout(SEND_TEST_ID, attempt, current_socket_generation(), true);
+        assert_eq!(action, TimeoutAction::StillWaiting);
+        assert_eq!(state.stored_state(), (0, 1_000));
+        assert_eq!(state.preview().0, 0);
 
         handle_message_ack(SEND_TEST_ID, Some(1_234), None);
         assert_eq!(state.stored_state(), (1, 1_234));
         assert_eq!(state.preview(), (1, 1_234, 1_234));
-        assert_eq!(message_events_so_far(), vec![(4, 1_000), (1, 1_234)]);
+        assert_eq!(message_events_so_far(), vec![(1, 1_234)]);
     }
 
     #[test]
@@ -9190,12 +9197,26 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_write_marks_the_stored_copy_failed_without_an_event() {
+    fn a_text_whose_write_failed_keeps_showing_as_sending() {
         let state = SendTestState::new(Some(test_outgoing(SEND_TEST_ID, 0, 1_000)));
         let attempt = track_send();
 
-        let chat_key = PENDING_SENDS.lock_or_recover().write_failed(SEND_TEST_ID, attempt).expect("the current attempt");
-        apply_send_outcome(&chat_key, SEND_TEST_ID, false, &SendOutcome::Failed, false);
+        record_write_failure(SEND_TEST_ID, attempt, OnWriteError::KeepSending);
+
+        // The 2c retests showed "Not sent" here and then sent it anyway (2026-12-11).
+        assert_eq!(state.stored_state(), (0, 1_000));
+        assert_eq!(state.preview().0, 0);
+        assert_eq!(message_events_so_far(), Vec::<(i64, i64)>::new(), "C# learns it from the command's result");
+        // The outbox's next request writes it again.
+        assert_eq!(track_send(), attempt + 1);
+    }
+
+    #[test]
+    fn a_media_message_whose_write_failed_shows_as_not_sent_without_an_event() {
+        let state = SendTestState::new(Some(test_outgoing(SEND_TEST_ID, 0, 1_000)));
+        let attempt = track_send();
+
+        record_write_failure(SEND_TEST_ID, attempt, OnWriteError::ShowNotSent);
 
         assert_eq!(state.stored_state(), (4, 1_000));
         assert_eq!(state.preview().0, 4);

@@ -3,10 +3,12 @@
 //! The app commits a message under its WhatsApp ID before sending it (REL-SEND-01), and the
 //! bridge writes it under that ID. It stays "sending" until the server acks the ID: an ack
 //! makes it Sent with the server's time, a nack makes it Failed (REL-SEND-02, REL-TIME-01).
-//! This table is how the ack handler finds the message without scanning every chat
-//! (performance review P16), how a written message with no ack after `ACK_TIMEOUT` becomes
-//! Failed, and how a message the app asks for twice (its outbox runs again on every reconnect)
-//! is not written twice while the first write is still waiting for its ack.
+//! A text that can't be written, or gets no ack, keeps showing as sending until it goes, as in
+//! WhatsApp (Ashish's choice after the third 2c retest, 2026-12-11): the app's outbox writes it
+//! again, and gives up only after two hours. This table is how the ack handler finds the
+//! message without scanning every chat (performance review P16), and how a message the app asks
+//! for twice (its outbox runs again on every reconnect) is not written twice while the first
+//! write is still waiting for its ack.
 //!
 //! The app owns every write after the first: its outbox writes a message that is still
 //! sending again after a reconnect or a restart, and the user's Retry writes a failed one,
@@ -20,17 +22,23 @@
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use whatsapp_rust::prelude::{Jid, wa};
 
-/// How long a written message waits for its server ack, while connected, before it shows as
-/// failed with a Retry action (REL-SEND-02, UX-CHAT-29).
+/// How long a written message waits for its server ack, while connected, before the bridge logs
+/// that it is still waiting. It keeps showing as sending: the library drops a dead connection
+/// itself (20 s without data after a send), and the app's outbox writes the message again after
+/// the reconnect.
 pub(crate) const ACK_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Most sends the table holds. Past this the oldest is dropped, failed ones first; a dropped
-/// send that is still waiting simply never gets its ack applied, and the app's outbox writes it
-/// again on the next reconnect.
+/// The app gives up on a message that hasn't gone for this long and shows it as not sent. A send
+/// last written longer ago than this no longer keeps reconnect waits short.
+pub(crate) const GIVE_UP_AFTER: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// Most sends the table holds. Past this the oldest is dropped, ones whose write failed first; a
+/// dropped send that is still waiting simply never gets its ack applied, and the app's outbox
+/// writes it again on the next reconnect.
 pub(crate) const MAX_PENDING_SENDS: usize = 500;
 
 pub(crate) static PENDING_SENDS: LazyLock<Mutex<PendingSends>> =
@@ -45,9 +53,9 @@ pub(crate) enum SendState {
     Writing,
     /// Written, waiting for the server's ack.
     AwaitingAck,
-    /// Not in flight: the write failed or no ack came in time. Only the app writes it again
-    /// (its outbox or the user's Retry); a late ack still confirms it.
-    Failed,
+    /// Not in flight: the write failed. Only the app writes it again (its outbox, or the user's
+    /// Retry); a late ack still confirms it, since the stanza may have gone out before the error.
+    WriteFailed,
 }
 
 pub(crate) struct PendingSend {
@@ -64,6 +72,8 @@ pub(crate) struct PendingSend {
     pub socket_gen: u64,
     /// Bumped on every claim, so a write result or a timer from an older attempt is ignored.
     pub attempt: u32,
+    /// When it was last claimed for a write.
+    last_claimed: Instant,
     /// Claim order, used to drop the oldest entry first.
     order: u64,
 }
@@ -76,7 +86,7 @@ impl PendingSend {
         match self.state {
             SendState::Writing => true,
             SendState::AwaitingAck => self.socket_gen == socket_gen,
-            SendState::Failed => false,
+            SendState::WriteFailed => false,
         }
     }
 }
@@ -109,18 +119,16 @@ pub(crate) enum StoredClaim {
     Write(StoredWrite),
 }
 
-/// What the ack timer of one attempt does when it fires.
+/// What the ack timer of one attempt does when it fires. Neither changes the send: it keeps
+/// showing as sending until an ack or a nack comes (Ashish, 2026-12-11).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum TimeoutAction {
-    /// Acked, superseded by a newer attempt, already failed, or offline. While offline the
-    /// message keeps showing as sending; the app's outbox writes it again after the reconnect.
+    /// Acked, superseded by a newer attempt, its write failed, offline, or written on a socket
+    /// that has since dropped. In the last two cases the app's outbox writes it again after the
+    /// reconnect.
     Nothing,
-    /// Written on a socket that has since been replaced, so its ack went with that socket. The
-    /// app's outbox writes it again after the reconnect, which supersedes this attempt; wait one
-    /// more timeout before calling it failed, in case the outbox never does.
-    Rearm,
-    /// No ack while connected: show it as failed.
-    Fail { chat_key: String, is_self: bool },
+    /// Still no ack on the socket it was written on, which still looks connected. Only logged.
+    StillWaiting,
 }
 
 #[derive(Default)]
@@ -152,6 +160,7 @@ impl PendingSends {
             entry.state = SendState::Writing;
             entry.socket_gen = socket_gen;
             entry.attempt = entry.attempt.wrapping_add(1);
+            entry.last_claimed = Instant::now();
             return Claim::Write { attempt: entry.attempt };
         }
 
@@ -170,6 +179,7 @@ impl PendingSends {
                 state: SendState::Writing,
                 socket_gen,
                 attempt: 1,
+                last_claimed: Instant::now(),
                 order,
             },
         );
@@ -187,6 +197,7 @@ impl PendingSends {
         entry.state = SendState::Writing;
         entry.socket_gen = socket_gen;
         entry.attempt = entry.attempt.wrapping_add(1);
+        entry.last_claimed = Instant::now();
         StoredClaim::Write(StoredWrite {
             chat_key: entry.chat_key.clone(),
             to: entry.to.clone(),
@@ -207,15 +218,16 @@ impl PendingSends {
         }
     }
 
-    /// The write of `attempt` failed. The entry stays, as Failed, so a late ack (the stanza may
-    /// have gone out before the error) still confirms it. Returns the chat key when this attempt
-    /// was still the current one, so the caller can mark the stored copy failed.
+    /// The write of `attempt` failed. The entry stays, so a late ack (the stanza may have gone
+    /// out before the error) still confirms it, and the app's next request writes it again.
+    /// Returns the chat key when this attempt was still the current one, for a caller that
+    /// shows the stored copy as not sent (a media message, until plan-02 stage 2b).
     pub fn write_failed(&mut self, id: &str, attempt: u32) -> Option<String> {
         let entry = self.map.get_mut(id)?;
         if entry.attempt != attempt || entry.state != SendState::Writing {
             return None;
         }
-        entry.state = SendState::Failed;
+        entry.state = SendState::WriteFailed;
         Some(entry.chat_key.clone())
     }
 
@@ -225,28 +237,21 @@ impl PendingSends {
     }
 
     /// Decides what the ack timer of `attempt` does. `socket_gen` and `connected` describe the
-    /// connection now. `rearmed` is true when this timer already waited one more timeout because
-    /// the socket had changed (`TimeoutAction::Rearm`).
-    pub fn on_ack_timeout(
-        &mut self,
-        id: &str,
-        attempt: u32,
-        socket_gen: u64,
-        connected: bool,
-        rearmed: bool,
-    ) -> TimeoutAction {
-        let Some(entry) = self.map.get_mut(id) else {
-            return TimeoutAction::Nothing;
-        };
-        if entry.attempt != attempt || entry.state != SendState::AwaitingAck || !connected {
-            return TimeoutAction::Nothing;
+    /// connection now. Changes nothing: a send that is still waiting stays in flight on its
+    /// socket, so the outbox asking again on that socket doesn't write it twice, and is written
+    /// again after a reconnect.
+    pub fn on_ack_timeout(&self, id: &str, attempt: u32, socket_gen: u64, connected: bool) -> TimeoutAction {
+        match self.map.get(id) {
+            Some(entry)
+                if entry.attempt == attempt
+                    && entry.state == SendState::AwaitingAck
+                    && connected
+                    && entry.socket_gen == socket_gen =>
+            {
+                TimeoutAction::StillWaiting
+            }
+            _ => TimeoutAction::Nothing,
         }
-        // The entry keeps the old generation, so the outbox's next request still writes it.
-        if entry.socket_gen != socket_gen && !rearmed {
-            return TimeoutAction::Rearm;
-        }
-        entry.state = SendState::Failed;
-        TimeoutAction::Fail { chat_key: entry.chat_key.clone(), is_self: entry.is_self }
     }
 
     /// Stops tracking a message the user deleted, so a late ack doesn't bring it back.
@@ -259,9 +264,17 @@ impl PendingSends {
     }
 
     /// Whether a written message still has no ack (or a write is under way). While the
-    /// connection is down this keeps the reconnect wait short (reconnect.rs).
+    /// connection is down this keeps the reconnect wait short (reconnect.rs). A send whose write
+    /// failed doesn't count: the app has it queued and asks for the reconnect itself. Neither
+    /// does one last written more than `GIVE_UP_AFTER` ago, which the app has given up on.
     pub fn has_unconfirmed(&self) -> bool {
-        self.map.values().any(|e| e.state != SendState::Failed)
+        self.has_unconfirmed_at(Instant::now())
+    }
+
+    fn has_unconfirmed_at(&self, now: Instant) -> bool {
+        self.map.values().any(|e| {
+            e.state != SendState::WriteFailed && now.saturating_duration_since(e.last_claimed) <= GIVE_UP_AFTER
+        })
     }
 
     #[cfg(test)]
@@ -274,12 +287,12 @@ impl PendingSends {
         self.map.get(id).map(|e| e.state)
     }
 
-    /// Drops the oldest entry, a failed one if there is any.
+    /// Drops the oldest entry, one whose write failed if there is any.
     fn drop_oldest(&mut self) {
         let oldest = self
             .map
             .iter()
-            .min_by_key(|(_, e)| (e.state != SendState::Failed, e.order))
+            .min_by_key(|(_, e)| (e.state != SendState::WriteFailed, e.order))
             .map(|(id, _)| id.clone());
         if let Some(id) = oldest {
             self.map.remove(&id);
@@ -338,8 +351,7 @@ mod tests {
         assert_eq!(claim(&mut sends, "3EB0AAAA", 2), Claim::Write { attempt: 2 });
         // The first attempt's timer and write result no longer count.
         assert!(!sends.mark_written("3EB0AAAA", 1));
-        assert_eq!(sends.on_ack_timeout("3EB0AAAA", 1, 2, true, false), TimeoutAction::Nothing);
-        assert_eq!(sends.on_ack_timeout("3EB0AAAA", 1, 2, true, true), TimeoutAction::Nothing);
+        assert_eq!(sends.on_ack_timeout("3EB0AAAA", 1, 2, true), TimeoutAction::Nothing);
     }
 
     #[test]
@@ -355,19 +367,17 @@ mod tests {
     }
 
     #[test]
-    fn no_ack_while_connected_fails_the_send() {
+    fn no_ack_while_connected_keeps_it_sending() {
         let mut sends = PendingSends::default();
         claim(&mut sends, "3EB0AAAA", 1);
         sends.mark_written("3EB0AAAA", 1);
-        match sends.on_ack_timeout("3EB0AAAA", 1, 1, true, false) {
-            TimeoutAction::Fail { chat_key, is_self } => {
-                assert_eq!(chat_key, "15550001111@s.whatsapp.net");
-                assert!(!is_self);
-            }
-            other => panic!("expected Fail, got {other:?}"),
-        }
-        assert_eq!(sends.state_of("3EB0AAAA"), Some(SendState::Failed));
-        // A late ack still finds it.
+        // Ashish, 2026-12-11: no "Not sent" for want of an ack; the timer only logs.
+        assert_eq!(sends.on_ack_timeout("3EB0AAAA", 1, 1, true), TimeoutAction::StillWaiting);
+        assert_eq!(sends.state_of("3EB0AAAA"), Some(SendState::AwaitingAck));
+        // Still in flight on its socket, so the outbox asking again doesn't write it twice...
+        assert_eq!(claim(&mut sends, "3EB0AAAA", 1), Claim::InFlight);
+        // ...it is written again after a reconnect, and a late ack still finds it.
+        assert_eq!(claim(&mut sends, "3EB0AAAA", 2), Claim::Write { attempt: 2 });
         assert!(sends.take("3EB0AAAA").is_some());
     }
 
@@ -376,9 +386,20 @@ mod tests {
         let mut sends = PendingSends::default();
         claim(&mut sends, "3EB0AAAA", 1);
         sends.mark_written("3EB0AAAA", 1);
-        assert_eq!(sends.on_ack_timeout("3EB0AAAA", 1, 1, false, false), TimeoutAction::Nothing);
+        assert_eq!(sends.on_ack_timeout("3EB0AAAA", 1, 1, false), TimeoutAction::Nothing);
         assert_eq!(sends.state_of("3EB0AAAA"), Some(SendState::AwaitingAck));
         // After the reconnect the outbox's request writes it again.
+        assert_eq!(claim(&mut sends, "3EB0AAAA", 2), Claim::Write { attempt: 2 });
+    }
+
+    #[test]
+    fn a_timeout_after_a_reconnect_changes_nothing() {
+        let mut sends = PendingSends::default();
+        claim(&mut sends, "3EB0AAAA", 1);
+        sends.mark_written("3EB0AAAA", 1);
+        // Written on socket 1, which dropped: its ack went with it, nothing to log.
+        assert_eq!(sends.on_ack_timeout("3EB0AAAA", 1, 2, true), TimeoutAction::Nothing);
+        assert_eq!(sends.state_of("3EB0AAAA"), Some(SendState::AwaitingAck));
         assert_eq!(claim(&mut sends, "3EB0AAAA", 2), Claim::Write { attempt: 2 });
     }
 
@@ -389,30 +410,22 @@ mod tests {
         claim(&mut sends, "3EB0AAAA", 1);
         assert!(sends.has_unconfirmed(), "being written");
         sends.mark_written("3EB0AAAA", 1);
-        assert!(sends.has_unconfirmed(), "waiting for its ack");
-        sends.on_ack_timeout("3EB0AAAA", 1, 1, true, false);
-        assert!(!sends.has_unconfirmed(), "failed: only the user's Retry sends it again");
+        sends.on_ack_timeout("3EB0AAAA", 1, 1, true);
+        assert!(sends.has_unconfirmed(), "still waiting for its ack after the timer");
+        claim(&mut sends, "3EB0BBBB", 1);
+        sends.write_failed("3EB0BBBB", 1);
+        sends.take("3EB0AAAA");
+        assert!(!sends.has_unconfirmed(), "a failed write: the app has it queued and asks itself");
     }
 
     #[test]
-    fn a_timeout_after_a_reconnect_waits_once_more_for_the_outbox() {
+    fn a_send_the_app_has_given_up_on_no_longer_keeps_reconnects_short() {
         let mut sends = PendingSends::default();
         claim(&mut sends, "3EB0AAAA", 1);
         sends.mark_written("3EB0AAAA", 1);
-        assert_eq!(sends.on_ack_timeout("3EB0AAAA", 1, 2, true, false), TimeoutAction::Rearm);
-        // Waiting changed nothing: the outbox's request in the meantime still writes it.
-        assert_eq!(sends.state_of("3EB0AAAA"), Some(SendState::AwaitingAck));
-        assert_eq!(claim(&mut sends, "3EB0AAAA", 2), Claim::Write { attempt: 2 });
-    }
-
-    #[test]
-    fn a_send_the_outbox_never_writes_again_fails_after_the_second_timeout() {
-        let mut sends = PendingSends::default();
-        claim(&mut sends, "3EB0AAAA", 1);
-        sends.mark_written("3EB0AAAA", 1);
-        assert_eq!(sends.on_ack_timeout("3EB0AAAA", 1, 2, true, false), TimeoutAction::Rearm);
-        assert!(matches!(sends.on_ack_timeout("3EB0AAAA", 1, 2, true, true), TimeoutAction::Fail { .. }));
-        assert_eq!(sends.state_of("3EB0AAAA"), Some(SendState::Failed));
+        let now = Instant::now();
+        assert!(sends.has_unconfirmed_at(now + GIVE_UP_AFTER - Duration::from_secs(60)));
+        assert!(!sends.has_unconfirmed_at(now + GIVE_UP_AFTER + Duration::from_secs(60)));
     }
 
     #[test]
@@ -420,8 +433,8 @@ mod tests {
         let mut sends = PendingSends::default();
         claim(&mut sends, "3EB0AAAA", 1);
         assert_eq!(sends.write_failed("3EB0AAAA", 1).as_deref(), Some("15550001111@s.whatsapp.net"));
-        assert_eq!(sends.state_of("3EB0AAAA"), Some(SendState::Failed));
-        // Retry, on the same socket.
+        assert_eq!(sends.state_of("3EB0AAAA"), Some(SendState::WriteFailed));
+        // The outbox, or Retry, on the same socket.
         assert_eq!(claim(&mut sends, "3EB0AAAA", 1), Claim::Write { attempt: 2 });
         // A stale failure report from attempt 1 changes nothing.
         assert_eq!(sends.write_failed("3EB0AAAA", 1), None);
@@ -453,17 +466,17 @@ mod tests {
     }
 
     #[test]
-    fn the_table_is_bounded_and_drops_failed_sends_first() {
+    fn the_table_is_bounded_and_drops_failed_writes_first() {
         let mut sends = PendingSends::default();
         for i in 0..MAX_PENDING_SENDS {
             claim(&mut sends, &format!("3EB0{i:08}"), 1);
         }
-        // One failed send in the middle.
+        // One failed write in the middle.
         let failed = format!("3EB0{:08}", 100);
         sends.write_failed(&failed, 1);
         claim(&mut sends, "3EB0NEWONE", 1);
         assert_eq!(sends.len(), MAX_PENDING_SENDS);
-        assert_eq!(sends.state_of(&failed), None, "the failed send goes first");
+        assert_eq!(sends.state_of(&failed), None, "the failed write goes first");
         assert!(sends.state_of("3EB000000000").is_some(), "then the oldest");
         claim(&mut sends, "3EB0NEWTWO", 1);
         assert_eq!(sends.state_of("3EB000000000"), None);
