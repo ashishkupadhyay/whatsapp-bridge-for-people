@@ -21,6 +21,9 @@ use base64::Engine;
 mod events;
 use events::BridgeEvent;
 
+mod pending_sends;
+use pending_sends::{Claim, PENDING_SENDS, SOCKET_GENERATION, StoredClaim, TimeoutAction};
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct StoredDownloadParams {
     pub direct_path: String,
@@ -120,8 +123,10 @@ struct BridgeCache {
 // Lock order for the global maps below. A thread that holds one of them may only take one that
 // comes later in this list, and never two of the name maps at once:
 //   CHATS, MESSAGES, LID_MAPPINGS, PN_TO_LIDS, then at most one of PUSHNAMES, GROUP_NAMES or
-//   CONTACT_NAMES, then the small maps (MEDIA_PARAMS, CHATS_SENT, FAILED_PICTURES and so on),
-//   and LOG_CALLBACK last.
+//   CONTACT_NAMES, then the small maps (MEDIA_PARAMS, CHATS_SENT, FAILED_PICTURES,
+//   pending_sends::PENDING_SENDS and so on), and LOG_CALLBACK last. The event queue in events.rs
+//   takes no other lock, so an event may be pushed while holding any of these (status updates of
+//   sent messages are pushed under MESSAGES, to keep them in order).
 // Prefer copying what you need under one lock and releasing it before taking the next. Taking
 // them in another order deadlocks the bridge: the cache save and the message reader did this in
 // the 2026-12-10 sign-in retest and froze every bridge thread (plan-02 stage 2a report).
@@ -135,7 +140,8 @@ static CONTACT_NAMES: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 static MEDIA_PARAMS: Mutex<Option<HashMap<String, StoredDownloadParams>>> = Mutex::new(None);
 static CACHE_PATH: Mutex<Option<String>> = Mutex::new(None);
 
-static ACK_WAITERS: Mutex<Option<HashMap<String, tokio::sync::oneshot::Sender<bool>>>> = Mutex::new(None);
+// Sends waiting for their server ack live in pending_sends::PENDING_SENDS (plan-02 stage 2c),
+// another of the small maps.
 static PENDING_RECEIPTS: Mutex<Option<HashMap<String, i32>>> = Mutex::new(None);
 /// Hash of each chat as last sent in a `chatsChanged` event, so the next event carries only
 /// the chats that changed (plan-02 stage 2a). `None` until the first event after a reset,
@@ -154,6 +160,22 @@ static ACTIVE_HISTORY_HANDLERS: std::sync::atomic::AtomicUsize = std::sync::atom
 static ACTIVE_MESSAGE_HANDLERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static LAST_HISTORY_PROGRESS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static HAS_HISTORY_WORK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Set when a QR code is shown or a pairing succeeds, cleared by the first history chunk. While it
+/// is set, the sync monitor doesn't call the sync done just because nothing is happening: right
+/// after a pairing the offline queue is empty for a few seconds before the history starts, and
+/// calling it done then hid all progress for the whole history sync (2026-12-10 sixth retest).
+static AWAITING_FIRST_HISTORY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How long the monitor waits for a new pairing's history to start before giving up (250 ms ticks).
+const FIRST_HISTORY_WAIT_TICKS: u32 = 240;
+/// Set with `AWAITING_FIRST_HISTORY` on a new pairing, cleared when the phone's RECENT history
+/// reaches 100 % (or a FULL chunk shows it is done). While it is set, the initial sync isn't done:
+/// the phone sends a chunk of about 5,000 messages every 15 to 20 s, and finishing in a gap opened
+/// the chat list with only a fifth of the recent messages in (2026-12-10 seventh retest; plan-02,
+/// sync screen option 1).
+static AWAITING_RECENT_HISTORY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// If no history chunk arrives for this long while the recent history is awaited, the initial sync
+/// finishes anyway and the rest arrives in the background, as before.
+const RECENT_HISTORY_QUIET_LIMIT_MS: u64 = 60_000;
 static HAD_OFFLINE_BACKLOG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static OFFLINE_IB_COMPLETED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SYNC_PAUSED_UI: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -374,7 +396,7 @@ pub extern "C" fn wa_register_log_callback(callback: extern "C" fn(c_int, *const
 /// Version of the C ABI. C# refuses to start with a bridge that reports a
 /// different value (ARCH-FFI-13). Bump it whenever an export's signature, a
 /// status code or a payload format changes.
-pub const WA_ABI_VERSION: u32 = 4;
+pub const WA_ABI_VERSION: u32 = 5;
 
 /// Status codes shared by command exports and completions. They mirror
 /// `People.Interop.BridgeStatus`; keep the two lists in step.
@@ -1288,6 +1310,11 @@ fn emit_sync_progress_monotonic(pct: i32, allow_complete: bool) {
     }
 }
 
+/// The sync bar for a history-only sync, from `LAST_HISTORY_PROGRESS` (0 to 99): 12 to 83 %.
+fn recent_wait_progress(hist_raw: i32) -> i32 {
+    (12.0 + (hist_raw.clamp(0, 99) as f64) * 0.72).round() as i32
+}
+
 fn spawn_sync_progress_monitor(client: Arc<Client>, conn_epoch: u64) {
     if INITIAL_SYNC_DONE.load(std::sync::atomic::Ordering::SeqCst) {
         return;
@@ -1375,6 +1402,18 @@ fn spawn_sync_progress_monitor(client: Arc<Client>, conn_epoch: u64) {
                 if !groups_active {
                     no_work_ticks += 1;
                 }
+                let awaiting_history = AWAITING_FIRST_HISTORY.load(std::sync::atomic::Ordering::SeqCst);
+                if awaiting_history {
+                    if no_work_ticks >= FIRST_HISTORY_WAIT_TICKS {
+                        AWAITING_FIRST_HISTORY.store(false, std::sync::atomic::Ordering::SeqCst);
+                        bridge_log(BRIDGE_LOG_WARNING, "No history arrived within 60 s of pairing; finishing the initial sync without it.");
+                    } else {
+                        // Creep from 15 to 25 while waiting, so the bar shows the app is alive.
+                        let waiting_pct = 15 + ((no_work_ticks as i32) * 10) / (FIRST_HISTORY_WAIT_TICKS as i32);
+                        emit_sync_progress_monotonic(waiting_pct, false);
+                        continue;
+                    }
+                }
                 let required_idle = if ib_completed { 3 } else { 14 };
                 if no_work_ticks >= required_idle {
                     run_global_name_backfill(None);
@@ -1396,6 +1435,24 @@ fn spawn_sync_progress_monitor(client: Arc<Client>, conn_epoch: u64) {
                 idle_ticks += 1;
                 let last_hist_ms = LAST_HISTORY_EVENT_MS.load(std::sync::atomic::Ordering::SeqCst);
                 let quiet_ms = now_unix_millis().saturating_sub(last_hist_ms);
+                // A new pairing: wait for the phone's recent history between its chunks.
+                if !recent_seen && AWAITING_RECENT_HISTORY.load(std::sync::atomic::Ordering::SeqCst) {
+                    if last_hist_ms != 0 && quiet_ms >= RECENT_HISTORY_QUIET_LIMIT_MS {
+                        AWAITING_RECENT_HISTORY.store(false, std::sync::atomic::Ordering::SeqCst);
+                        bridge_log(
+                            BRIDGE_LOG_WARNING,
+                            "No history chunk for 60 s while waiting for the recent history; finishing the initial sync without the rest of it.",
+                        );
+                    } else {
+                        // Hold the bar at the history's progress, creeping by 1 % every 5 s
+                        // (at most 6 %) so a long gap between chunks doesn't look stuck.
+                        let hist_raw = LAST_HISTORY_PROGRESS.load(std::sync::atomic::Ordering::SeqCst).clamp(0, 99);
+                        let creep = if last_hist_ms == 0 { 0 } else { ((quiet_ms / 5_000) as i32).min(6) };
+                        let pct = recent_wait_progress(hist_raw) + creep;
+                        emit_sync_progress_monotonic(pct.clamp(15, 85), false);
+                        continue;
+                    }
+                }
                 // Wait until trailing PUSH_NAME / RECENT chunks settle before completing sync
                 let (required_ticks, required_quiet_ms) = if recent_seen {
                     (12u32, 2500u64)
@@ -1451,8 +1508,7 @@ fn spawn_sync_progress_monitor(client: Arc<Client>, conn_epoch: u64) {
                 let hist_part = hist_raw * 0.42;
                 (off_part + hist_part).round() as i32
             } else if has_history {
-                let hist_raw = LAST_HISTORY_PROGRESS.load(std::sync::atomic::Ordering::SeqCst).clamp(0, 99) as f64;
-                (12.0 + hist_raw * 0.72).round() as i32
+                recent_wait_progress(LAST_HISTORY_PROGRESS.load(std::sync::atomic::Ordering::SeqCst).clamp(0, 99))
             } else if groups_active {
                 12
             } else {
@@ -1735,6 +1791,25 @@ static LAST_DISK_SAVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 
 fn save_global_cache_to_disk() {
     save_global_cache_to_disk_throttled(true);
+}
+
+/// Saves the cache soon after a sent message changes (stored before its write, then Sent,
+/// Failed or WhatsApp's time from its ack), coalescing a burst into one save. The 3 s throttle
+/// drops a save instead of delaying it, and an ack usually lands within 3 s of the save made
+/// when the message was stored, so it would leave the message on disk as still sending; C#
+/// reads that copy back through `wa_get_messages` and the chat list (plan-02 stage 2c).
+#[cfg_attr(test, allow(dead_code))]
+static SEND_STATE_SAVE: CoalescedJob = CoalescedJob::new(
+    "wa-send-state-save",
+    std::time::Duration::from_millis(500),
+    std::time::Duration::from_secs(3),
+    save_global_cache_to_disk,
+);
+
+fn request_send_state_save() {
+    // Tests never save: a late save could write into a cache file another test is checking.
+    #[cfg(not(test))]
+    SEND_STATE_SAVE.request();
 }
 
 fn save_global_cache_to_disk_throttled(force: bool) {
@@ -3628,10 +3703,12 @@ pub extern "C" fn wa_clear_session(db_path: *const c_char) -> c_int {
     if let Ok(mut g) = MEDIA_PARAMS.lock() { *g = Some(HashMap::new()); }
     if let Ok(mut g) = PENDING_RECEIPTS.lock() { *g = Some(HashMap::new()); }
     if let Ok(mut g) = FAILED_PICTURES.lock() { *g = Some(HashMap::new()); }
-    if let Ok(mut g) = ACK_WAITERS.lock() { *g = Some(HashMap::new()); }
+    PENDING_SENDS.lock_or_recover().clear();
     reset_chat_delta();
 
     PIC_RATE_LIMIT_UNTIL.store(0, std::sync::atomic::Ordering::Relaxed);
+    AWAITING_FIRST_HISTORY.store(false, std::sync::atomic::Ordering::SeqCst);
+    AWAITING_RECENT_HISTORY.store(false, std::sync::atomic::Ordering::SeqCst);
     INITIAL_SYNC_DONE.store(false, std::sync::atomic::Ordering::SeqCst);
     INITIAL_RECENT_SEEN.store(false, std::sync::atomic::Ordering::SeqCst);
     LAST_HISTORY_EVENT_MS.store(0, std::sync::atomic::Ordering::SeqCst);
@@ -3807,6 +3884,9 @@ pub extern "C" fn wa_authenticate_qr(
                 whatsapp_rust::wacore::iq::abprops::web::DEFAULT_AUDIO_LIMIT_MB,
             ])
             .on_qr_code(move |code, _timeout| async move {
+                // A QR code means a new pairing, which is always followed by a full history sync.
+                AWAITING_FIRST_HISTORY.store(true, std::sync::atomic::Ordering::SeqCst);
+                AWAITING_RECENT_HISTORY.store(true, std::sync::atomic::Ordering::SeqCst);
                 events::push(BridgeEvent::Qr { code: &code });
             })
             .on_connected({
@@ -3818,6 +3898,11 @@ pub extern "C" fn wa_authenticate_qr(
                     let store = store.clone();
                     let client_ref = client_ref.clone();
                     async move {
+                        // A new socket: sends written on the old one lost their acks with it, so the
+                        // app's outbox (run again on the Authenticated event below) may write them
+                        // again (plan-02 stage 2c). Bumped before that event, so the outbox's writes
+                        // see the new generation.
+                        SOCKET_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         if let Ok(mut g) = client_ref.lock() {
                             *g = Some(client.clone());
                         }
@@ -4143,7 +4228,16 @@ pub extern "C" fn wa_authenticate_qr(
                                 let st = lazy.sync_type();
                                 let raw_progress = lazy.progress().unwrap_or(0);
                                 let is_pdo = st == 6 || lazy.peer_data_request_session_id().is_some();
+                                if !is_pdo && AWAITING_FIRST_HISTORY.swap(false, std::sync::atomic::Ordering::SeqCst)
+                                    && INITIAL_SYNC_DONE.load(std::sync::atomic::Ordering::SeqCst)
+                                {
+                                    // Sync was called done before the pairing's history arrived; track it after all.
+                                    bridge_log(BRIDGE_LOG_WARNING, "History arrived after the initial sync was marked done; tracking it again.");
+                                    INITIAL_SYNC_DONE.store(false, std::sync::atomic::Ordering::SeqCst);
+                                    SYNC_LAST_EMITTED.store(-1, std::sync::atomic::Ordering::SeqCst);
+                                }
                                 let track_initial_progress = !is_pdo && !INITIAL_SYNC_DONE.load(std::sync::atomic::Ordering::SeqCst);
+                                let chunk_started = std::time::Instant::now();
                                 let _hist_guard = if track_initial_progress {
                                     Some(HandlerActiveGuard::new(&ACTIVE_HISTORY_HANDLERS))
                                 } else {
@@ -4155,6 +4249,10 @@ pub extern "C" fn wa_authenticate_qr(
                                     LAST_HISTORY_EVENT_MS.store(now_unix_millis(), std::sync::atomic::Ordering::SeqCst);
                                     if (st == 3 || st == 2) && raw_progress >= 100 {
                                         INITIAL_RECENT_SEEN.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    }
+                                    // The recent history is in once RECENT reaches 100 % or FULL starts (option 1).
+                                    if (st == 3 && raw_progress >= 100) || st == 2 {
+                                        AWAITING_RECENT_HISTORY.store(false, std::sync::atomic::Ordering::SeqCst);
                                     }
                                     let mapped = match st {
                                         0 => 15,
@@ -4256,6 +4354,8 @@ pub extern "C" fn wa_authenticate_qr(
                                 let group_names = GROUP_NAMES.lock_or_recover().clone().unwrap_or_default();
 
                                 let mut updated_chats: Vec<String> = Vec::new();
+                                let chunk_messages: usize = convs_slice.iter().map(|c| c.messages.len()).sum();
+                                let locks_taken = std::time::Instant::now();
                                 {
                                     let mut chats_guard = CHATS.lock_or_recover();
                                     let chats_map = chats_guard.get_or_insert_with(HashMap::new);
@@ -4280,6 +4380,19 @@ pub extern "C" fn wa_authenticate_qr(
                                         }
                                     }
                                 }
+                                // Counts and times only (SEC-LOG-01). Tells a slow server from slow processing.
+                                bridge_log(
+                                    BRIDGE_LOG_INFO,
+                                    &format!(
+                                        "History chunk: type {}, progress {}, {} conversations, {} messages; processed in {} ms, chat and message locks held {} ms.",
+                                        st,
+                                        raw_progress,
+                                        convs_slice.len(),
+                                        chunk_messages,
+                                        chunk_started.elapsed().as_millis(),
+                                        locks_taken.elapsed().as_millis()
+                                    ),
+                                );
 
                                 // Run full backfill for history syncs or when new identity/pushname mappings arrived; skip full scan on routine PDO scroll chunks
                                 if (!is_pdo && !convs_slice.is_empty()) || !pn_slice.is_empty() || !lid_slice.is_empty() || !ic_slice.is_empty() {
@@ -4401,6 +4514,19 @@ pub extern "C" fn wa_authenticate_qr(
                                         request_name_backfill();
                                     }
                                 }
+                            }
+                            Event::PairSuccess(_) => {
+                                // A new pairing: its full history sync follows. Start the sync
+                                // progress afresh in case anything called it done before.
+                                AWAITING_FIRST_HISTORY.store(true, std::sync::atomic::Ordering::SeqCst);
+                                AWAITING_RECENT_HISTORY.store(true, std::sync::atomic::Ordering::SeqCst);
+                                INITIAL_SYNC_DONE.store(false, std::sync::atomic::Ordering::SeqCst);
+                                INITIAL_RECENT_SEEN.store(false, std::sync::atomic::Ordering::SeqCst);
+                                SYNC_LAST_EMITTED.store(-1, std::sync::atomic::Ordering::SeqCst);
+                                LAST_HISTORY_PROGRESS.store(0, std::sync::atomic::Ordering::SeqCst);
+                                LAST_HISTORY_EVENT_MS.store(0, std::sync::atomic::Ordering::SeqCst);
+                                bridge_log(BRIDGE_LOG_INFO, "Paired; waiting for the history sync.");
+                                spawn_sync_progress_monitor(client.clone(), conn_epoch);
                             }
                             Event::OfflineSyncPreview(p) => {
                                 if !INITIAL_SYNC_DONE.load(std::sync::atomic::Ordering::SeqCst) {
@@ -4701,6 +4827,13 @@ pub extern "C" fn wa_authenticate_qr(
                                                     }
                                                 }
                                             }
+                                            // Sent while MESSAGES is still held, like the server ack's
+                                            // update: a receipt can beat the ack, and C# must get the two
+                                            // in the order they were made, or the ack's server time could
+                                            // be overwritten by this copy's PC time (plan-02 stage 2c).
+                                            for um in updated_messages.drain(..) {
+                                                emit_message(&um);
+                                            }
                                         }
                                     }
 
@@ -4733,12 +4866,8 @@ pub extern "C" fn wa_authenticate_qr(
                                     }
                                 }
 
-                                // 1. Notify message status update immediately to UI
-                                for um in &updated_messages {
-                                    emit_message(um);
-                                }
-
-                                // 2. Persist updated status to cache (throttled) and notify UI
+                                // The changed messages went to C# above, under the MESSAGES lock.
+                                // Persist the new status (throttled) and refresh the chat list.
                                 if changed {
                                     save_global_cache_to_disk_throttled(false);
                                     schedule_chats_updated();
@@ -4794,54 +4923,14 @@ pub extern "C" fn wa_authenticate_qr(
                                 }
                             }
                             Event::ServerAck(ack) => {
-                                let success = ack.error.is_none();
-                                if let Ok(mut g) = ACK_WAITERS.lock() {
-                                    if let Some(map) = g.as_mut() {
-                                        if let Some(tx) = map.remove(&ack.id) {
-                                            let _ = tx.send(success);
-                                        }
-                                    }
-                                }
-
-                                if success {
-                                    let mut acked_msg = None;
-                                    let mut chat_changed = false;
-                                    if let Ok(mut msgs_guard) = MESSAGES.lock() {
-                                        if let Some(ref mut msgs_map) = *msgs_guard {
-                                            for (_k, list) in msgs_map.iter_mut() {
-                                                for m in list.iter_mut() {
-                                                    if m.isOutgoing && m.id == ack.id {
-                                                        if status_can_transition(m.status, 1) {
-                                                            m.status = 1;
-                                                            acked_msg = Some(m.clone());
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if let Ok(mut chats_guard) = CHATS.lock() {
-                                        if let Some(ref mut chats_map) = *chats_guard {
-                                            for (_ck, chat) in chats_map.iter_mut() {
-                                                if let Some(ref mut lm) = chat.lastMessage {
-                                                    if lm.isOutgoing && lm.id == ack.id && status_can_transition(lm.status, 1) {
-                                                        lm.status = 1;
-                                                        chat_changed = true;
-                                                        if acked_msg.is_none() {
-                                                            acked_msg = Some(lm.clone());
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if acked_msg.is_some() || chat_changed {
-                                        save_global_cache_to_disk_throttled(false);
-                                        if let Some(ref m) = acked_msg {
-                                            emit_message(m);
-                                        }
-                                        schedule_chats_updated();
-                                    }
+                                // Acks also cover receipts, notifications and calls, whose IDs
+                                // can look like a message's (REL-SEND-02).
+                                if ack.class.as_deref() == Some("message") {
+                                    handle_message_ack(
+                                        &ack.id,
+                                        ack.timestamp.map(|t| t.timestamp()),
+                                        ack.error.as_deref(),
+                                    );
                                 }
                             }
                             _ => {}
@@ -6293,9 +6382,47 @@ pub extern "C" fn wa_is_self_chat(client_ptr: *mut c_void, chat_id: *const c_cha
     })
 }
 
-/// Sends a text message, optionally quoting another one. Async command (see
-/// the FFI v2 notes above): on success the completion payload is the
-/// server-assigned message ID.
+/// A new WhatsApp message ID (`3EB0` and 18 hex digits, the format WhatsApp
+/// Web uses) for a message the app is about to commit and send (REL-SEND-01).
+/// Synchronous; free the result with `wa_free_string`. Needs no client, so a
+/// message written while offline gets its ID straight away. Null only if the
+/// bridge failed.
+#[unsafe(no_mangle)]
+pub extern "C" fn wa_new_message_id() -> *mut c_char {
+    ffi_guard("wa_new_message_id", std::ptr::null_mut(), || {
+        let id = whatsapp_rust::wacore::request::RequestUtils::message_id_at(
+            None,
+            whatsapp_rust::wacore::time::now_secs_u64(),
+        );
+        CString::new(id).map(CString::into_raw).unwrap_or(std::ptr::null_mut())
+    })
+}
+
+/// Reads the optional `message_id` argument of the send exports: null means
+/// "make one" (an outbox row from before stage 2c); anything else must be an
+/// ID the app committed the message under. `Err` is the status to return.
+///
+/// SAFETY: as for `owned_str`.
+unsafe fn optional_message_id(ptr: *const c_char) -> Result<Option<String>, c_int> {
+    if ptr.is_null() {
+        return Ok(None);
+    }
+    match unsafe { owned_str(ptr) } {
+        Some(id) if pending_sends::is_valid_outgoing_message_id(&id) => Ok(Some(id)),
+        _ => Err(WA_ERR_INVALID_ARGUMENT),
+    }
+}
+
+/// Sends a text message, optionally quoting another one, under `message_id`
+/// (the ID the app committed it with; null makes a new one). Async command
+/// (see the FFI v2 notes above): on success the completion payload is the
+/// message ID, and success means the message was written to WhatsApp, not that
+/// WhatsApp accepted it. The stored copy stays Sending (0) until the server's
+/// ack, which arrives as a `message` event with status Sent (1) and WhatsApp's
+/// time, or Failed (4) after a rejection or no ack in 30 s while connected
+/// (plan-02 stage 2c). Asking again for an ID that is still in flight writes
+/// nothing; asking again for one the server already confirmed sends its
+/// `message` event again instead.
 #[unsafe(no_mangle)]
 pub extern "C" fn wa_send_message(
     client_ptr: *mut c_void,
@@ -6305,6 +6432,7 @@ pub extern "C" fn wa_send_message(
     quoted_id: *const c_char,
     quoted_text: *const c_char,
     quoted_sender: *const c_char,
+    message_id: *const c_char,
 ) -> c_int {
     ffi_guard("wa_send_message", WA_ERR_PANIC, || {
         let Some(state) = (unsafe { bridge_state(client_ptr) }) else { return WA_ERR_INVALID_ARGUMENT };
@@ -6313,6 +6441,10 @@ pub extern "C" fn wa_send_message(
         let quoted_id = unsafe { owned_str(quoted_id) };
         let quoted_text = unsafe { owned_str(quoted_text) };
         let quoted_sender = unsafe { owned_str(quoted_sender) };
+        let message_id = match unsafe { optional_message_id(message_id) } {
+            Ok(id) => id,
+            Err(status) => return status,
+        };
         let client_arc = match bridge_client(state) {
             Ok(c) => c,
             Err(status) => return status,
@@ -6324,7 +6456,7 @@ pub extern "C" fn wa_send_message(
         spawn_request(
             &state.runtime,
             completion,
-            send_text_task(client_arc, chat_id, text, quoted_id, quoted_text, quoted_sender),
+            send_text_task(client_arc, chat_id, text, quoted_id, quoted_text, quoted_sender, message_id),
         );
         WA_OK
     })
@@ -6337,6 +6469,7 @@ async fn send_text_task(
     quoted_id: Option<String>,
     quoted_text: Option<String>,
     quoted_sender: Option<String>,
+    message_id: Option<String>,
 ) -> TaskResult {
     if !client_arc.is_connected() {
         return Err(WA_ERR_NOT_CONNECTED);
@@ -6346,6 +6479,11 @@ async fn send_text_task(
     let chat_id_str = canonicalize_chat_id(&raw_chat_id, &lid_mappings);
 
     let jid: Jid = chat_id_str.parse().map_err(|_| WA_ERR_INVALID_ARGUMENT)?;
+
+    let id = message_id.unwrap_or_else(|| client_arc.generate_message_id());
+    if resend_confirmation_if_acked(&chat_id_str, &id) {
+        return Ok(id);
+    }
 
     let now_ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -6469,36 +6607,26 @@ async fn send_text_task(
         wa::Message::text(text_owned.clone())
     };
 
-    let send_res = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        client_arc.send_message(jid.clone(), msg),
-    )
-    .await;
-    let real_id = map_timed("wa_send_message", send_res)?.message_id;
-
-    // Mark as sent immediately. Once client_arc.send_message returns res.message_id,
-    // the frame has been encrypted and flushed to WhatsApp servers over the WebSocket.
-    // Do NOT block synchronously on a 1.5s server ACK timeout, which causes C# outbox
-    // to think sending failed and enter an infinite duplicate retry storm.
-    let is_self = {
-        let pn = client_arc.pn();
-        let lid = client_arc.lid();
-        pn.as_ref().is_some_and(|p| p.is_same_chat_as(&jid))
-            || lid.as_ref().is_some_and(|l| l.is_same_chat_as(&jid))
+    let is_self = is_own_chat(&client_arc, &jid);
+    let message = Arc::new(msg);
+    let claim = PENDING_SENDS.lock_or_recover().claim(
+        &id,
+        &chat_id_str,
+        &jid,
+        Arc::clone(&message),
+        is_self,
+        current_socket_generation(),
+    );
+    let attempt = match claim {
+        // Written already and waiting for its ack (the outbox asked again after a reconnect
+        // that hadn't happened yet, or twice in a row): the ack settles it.
+        Claim::InFlight => return Ok(id),
+        Claim::Write { attempt } => attempt,
     };
 
-    let pending_status = PENDING_RECEIPTS
-        .lock()
-        .ok()
-        .and_then(|mut g| g.as_mut().and_then(|m| m.remove(&real_id)));
-    let msg_status = if is_self {
-        3
-    } else {
-        1.max(pending_status.unwrap_or(0))
-    };
-
+    // REL-TIME-01: the PC's time until the ack replaces it with WhatsApp's.
     let native_msg = NativeMessage {
-        id: real_id.clone(),
+        id: id.clone(),
         chatId: chat_id_str.clone(),
         senderId: "me".to_string(),
         senderName: "You".to_string(),
@@ -6511,7 +6639,7 @@ async fn send_text_task(
         reactions: Vec::new(),
         reactionDetails: None,
         timestamp: now_ts,
-        status: msg_status,
+        status: 0,
         mediaUrl: None,
         fileName: None,
         fileSize: None,
@@ -6522,31 +6650,308 @@ async fn send_text_task(
         isEdited: false,
         isRevoked: false,
     };
+    store_pending_outgoing(&chat_id_str, native_msg, &lid_mappings);
 
-    // Add to in-memory messages & update chat
+    write_claimed_send(
+        &client_arc,
+        &id,
+        jid,
+        (*message).clone(),
+        attempt,
+        std::time::Duration::from_secs(10),
+        "wa_send_message",
+    )
+    .await?;
+    Ok(id)
+}
+
+// ---------------------------------------------------------------------------
+// Sent only after the server's ack (plan-02 stage 2c; REL-SEND-01, REL-SEND-02,
+// REL-TIME-01). The send exports store the message as Sending, claim its ID in
+// pending_sends::PENDING_SENDS and write it under that ID; the ack (or nack, or
+// the timer) then settles the stored copy and tells C# with a `message` event.
+// ---------------------------------------------------------------------------
+
+/// How a tracked send ended.
+enum SendOutcome {
+    /// The server accepted it. `server_ts` is the ack's `t` attribute (Unix
+    /// seconds), WhatsApp's time for the message.
+    Acked { server_ts: Option<i64> },
+    /// The server rejected it, or no ack came while connected.
+    Failed,
+}
+
+fn current_socket_generation() -> u64 {
+    SOCKET_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// True when `jid` is the user's own chat ("Message yourself").
+fn is_own_chat(client: &Client, jid: &Jid) -> bool {
+    client.pn().as_ref().is_some_and(|p| p.is_same_chat_as(jid))
+        || client.lid().as_ref().is_some_and(|l| l.is_same_chat_as(jid))
+}
+
+/// Position of the user's own message `id` in `list`, newest first (a send is
+/// near the end of its chat's list).
+fn position_of_outgoing(list: &[NativeMessage], id: &str) -> Option<usize> {
+    list.iter().rposition(|m| m.isOutgoing && m.id == id)
+}
+
+/// The MESSAGES key that holds the user's own message `id`. Looks in
+/// `chat_key` first; only if it isn't there does it search every chat, which
+/// happens when a chat moved between its LID and phone number keys while the
+/// send waited for its ack.
+fn find_outgoing_key(map: &HashMap<String, Vec<NativeMessage>>, chat_key: &str, id: &str) -> Option<String> {
+    if map.get(chat_key).is_some_and(|list| position_of_outgoing(list, id).is_some()) {
+        return Some(chat_key.to_string());
+    }
+    map.iter()
+        .find(|(_, list)| position_of_outgoing(list, id).is_some())
+        .map(|(key, _)| key.clone())
+}
+
+/// Updates the chat preview whose last message is `id`: `status` if it may
+/// move there, and the server's time on both the preview and the chat. Looks at
+/// `chat_key` first, then at every chat's preview (a cheap ID comparison, no
+/// chat ID matching). Returns true when something changed.
+fn update_preview_of(chat_key: &str, id: &str, status: Option<i32>, server_ts: Option<i64>) -> bool {
+    let mut guard = CHATS.lock_or_recover();
+    let Some(chats) = guard.as_mut() else { return false };
+    let is_preview = |chat: &NativeChat| chat.lastMessage.as_ref().is_some_and(|lm| lm.isOutgoing && lm.id == id);
+    let chat = if chats.get(chat_key).is_some_and(|c| is_preview(c)) {
+        chats.get_mut(chat_key)
+    } else {
+        chats.values_mut().find(|c| is_preview(c))
+    };
+    let Some(chat) = chat else { return false };
+    let mut changed = false;
+    if let Some(lm) = chat.lastMessage.as_mut() {
+        if let Some(to) = status
+            && status_can_transition(lm.status, to)
+        {
+            lm.status = to;
+            changed = true;
+        }
+        if let Some(ts) = server_ts
+            && lm.timestamp != ts
+        {
+            lm.timestamp = ts;
+            changed = true;
+        }
+    }
+    if let Some(ts) = server_ts
+        && chat.lastMessageTimestamp != ts
     {
-        let mut msgs_guard = MESSAGES.lock_or_recover();
-        let msgs_map = msgs_guard.get_or_insert_with(HashMap::new);
-        msgs_map.entry(chat_id_str.clone()).or_default().push(native_msg.clone());
+        chat.lastMessageTimestamp = ts;
+        changed = true;
+    }
+    changed
+}
+
+/// Stores a message that is about to be written, as Sending with the PC's time
+/// (REL-SEND-01; the ack replaces the time, REL-TIME-01), before the write, so
+/// an ack that arrives before the write returns always finds it. A message
+/// written again (the outbox after a reconnect, or Retry) keeps its stored copy,
+/// which goes back to Sending if it had failed.
+fn store_pending_outgoing(chat_key: &str, mut native_msg: NativeMessage, lid_mappings: &HashMap<String, String>) {
+    let id = native_msg.id.clone();
+    // A receipt that came before this bridge knew the message (REL-TIME-04).
+    let parked_status = PENDING_RECEIPTS
+        .lock()
+        .ok()
+        .and_then(|mut g| g.as_mut().and_then(|m| m.remove(&id)));
+
+    let mut stored_before = false;
+    let mut retried = false;
+    {
+        let mut guard = MESSAGES.lock_or_recover();
+        let map = guard.get_or_insert_with(HashMap::new);
+        let list = map.entry(chat_key.to_string()).or_default();
+        if let Some(pos) = position_of_outgoing(list, &id) {
+            stored_before = true;
+            let stored = &mut list[pos];
+            if status_can_transition(stored.status, 0) {
+                stored.status = 0;
+                retried = true;
+            }
+        } else {
+            if let Some(status) = parked_status
+                && status_can_transition(native_msg.status, status)
+            {
+                native_msg.status = status;
+            }
+            list.push(native_msg.clone());
+        }
     }
 
-    let callback_json = if msg_status > 1 {
-        serde_json::to_string(&native_msg).ok()
-    } else {
-        None
+    if !stored_before {
+        let ts = native_msg.timestamp;
+        upsert_outgoing_message_chat(chat_key, native_msg, ts, lid_mappings);
+        schedule_chats_updated();
+    } else if retried && update_preview_of(chat_key, &id, Some(0), None) {
+        schedule_chats_updated();
+    }
+    request_send_state_save();
+}
+
+/// True when the stored copy of the user's message `id` is already confirmed
+/// (Sent, Delivered or Read). The app asked to send it again because it missed
+/// that update, so the update is sent again instead of writing the message.
+fn resend_confirmation_if_acked(chat_key: &str, id: &str) -> bool {
+    let guard = MESSAGES.lock_or_recover();
+    let Some(stored) = guard
+        .as_ref()
+        .and_then(|map| map.get(chat_key))
+        .and_then(|list| position_of_outgoing(list, id).map(|pos| &list[pos]))
+    else {
+        return false;
+    };
+    if !(1..=3).contains(&stored.status) {
+        return false;
+    }
+    // Under the lock, like every status update of a sent message (see apply_send_outcome).
+    emit_message(stored);
+    true
+}
+
+/// Applies how a tracked send ended to its stored copy and its chat preview,
+/// and tells C# (REL-SEND-02). An ack also replaces the PC's time with
+/// WhatsApp's (REL-TIME-01), even when a receipt already moved the status past
+/// Sent. `notify` is false only for a failed write, which C# learns about from
+/// the command's result.
+fn apply_send_outcome(chat_key: &str, id: &str, is_self: bool, outcome: &SendOutcome, notify: bool) {
+    let (target, server_ts) = match outcome {
+        // A message to the user's own chat shows as read once acked, as before stage 2c.
+        SendOutcome::Acked { server_ts } => (if is_self { 3 } else { 1 }, server_ts.filter(|ts| *ts > 0)),
+        SendOutcome::Failed => (4, None),
     };
 
-    upsert_outgoing_message_chat(&chat_id_str, native_msg, now_ts, &lid_mappings);
-
-    if let Some(json_str) = callback_json {
-        emit_message_json(json_str);
+    let mut stored_key = None;
+    let mut changed = false;
+    {
+        let mut guard = MESSAGES.lock_or_recover();
+        if let Some(map) = guard.as_mut()
+            && let Some(key) = find_outgoing_key(map, chat_key, id)
+            && let Some(list) = map.get_mut(&key)
+            && let Some(pos) = position_of_outgoing(list, id)
+        {
+            let stored = &mut list[pos];
+            if status_can_transition(stored.status, target) {
+                stored.status = target;
+                changed = true;
+            }
+            if let Some(ts) = server_ts
+                && stored.timestamp != ts
+            {
+                stored.timestamp = ts;
+                changed = true;
+            }
+            // An ack is always reported, even when nothing changed here, so an app that
+            // missed an earlier update catches up. Pushed while MESSAGES is held: every
+            // status update of a sent message is, so C# gets them in the order they were made.
+            if notify && (changed || matches!(outcome, SendOutcome::Acked { .. })) {
+                emit_message(&*stored);
+            }
+            stored_key = Some(key);
+        }
     }
 
-    save_global_cache_to_disk();
+    let preview_key = stored_key.as_deref().unwrap_or(chat_key);
+    if update_preview_of(preview_key, id, Some(target), server_ts) {
+        changed = true;
+        schedule_chats_updated();
+    }
+    if changed {
+        request_send_state_save();
+    }
+}
 
-    schedule_chats_updated();
+/// A server ack or nack for a message stanza. Only sends this bridge is
+/// tracking change anything: acks for reactions, edits and revokes, and for
+/// sends from before a restart, are ignored (the app's outbox writes a message
+/// that is still sending again, under the same ID, and that write is tracked).
+fn handle_message_ack(id: &str, server_ts: Option<i64>, error: Option<&str>) {
+    let Some(send) = PENDING_SENDS.lock_or_recover().take(id) else { return };
+    let outcome = match error {
+        None => SendOutcome::Acked { server_ts },
+        Some(code) => {
+            // Only the code, which is a number such as 479 (SEC-LOG-01).
+            let code: String = code.chars().filter(char::is_ascii_alphanumeric).take(8).collect();
+            bridge_log(
+                BRIDGE_LOG_WARNING,
+                &format!("WhatsApp rejected a sent message (code {code}); it shows as not sent"),
+            );
+            SendOutcome::Failed
+        }
+    };
+    apply_send_outcome(&send.chat_key, id, send.is_self, &outcome, true);
+}
 
-    Ok(real_id)
+/// Writes a claimed send under its ID and, once written, starts its ack timer.
+/// On a write error the stored copy becomes Failed, so the bridge cache never
+/// shows as sending a message the app has given up on; C# gets the error from
+/// the command and decides whether to write it again (its outbox retries a
+/// text, the user retries a media message).
+async fn write_claimed_send(
+    client: &Arc<Client>,
+    id: &str,
+    to: Jid,
+    message: wa::Message,
+    attempt: u32,
+    write_timeout: std::time::Duration,
+    op: &'static str,
+) -> Result<(), c_int> {
+    let options = SendOptions::default().with_message_id(id.to_string());
+    let sent = tokio::time::timeout(write_timeout, client.send_message_with_options(to, message, options)).await;
+    match map_timed(op, sent) {
+        Ok(_) => {
+            if PENDING_SENDS.lock_or_recover().mark_written(id, attempt) {
+                spawn_ack_timer(client, id.to_string(), attempt);
+            }
+            Ok(())
+        }
+        Err(status) => {
+            let failed = PENDING_SENDS.lock_or_recover().write_failed(id, attempt);
+            if let Some(chat_key) = failed {
+                apply_send_outcome(&chat_key, id, false, &SendOutcome::Failed, false);
+            }
+            Err(status)
+        }
+    }
+}
+
+/// Fails a written send that gets no ack within `ACK_TIMEOUT` while connected
+/// (REL-SEND-02). While offline it keeps showing as sending: the app's outbox
+/// writes it again after the reconnect, which supersedes this attempt. Holds
+/// the client weakly, so a timer never keeps a torn-down client alive.
+fn spawn_ack_timer(client: &Arc<Client>, id: String, attempt: u32) {
+    let client = Arc::downgrade(client);
+    tokio::spawn(async move {
+        let mut rearmed = false;
+        loop {
+            tokio::time::sleep(pending_sends::ACK_TIMEOUT).await;
+            let Some(connected) = client.upgrade().map(|c| c.is_connected()) else { return };
+            let action = PENDING_SENDS.lock_or_recover().on_ack_timeout(
+                &id,
+                attempt,
+                current_socket_generation(),
+                connected,
+                rearmed,
+            );
+            match action {
+                TimeoutAction::Nothing => return,
+                TimeoutAction::Rearm => rearmed = true,
+                TimeoutAction::Fail { chat_key, is_self } => {
+                    bridge_log(
+                        BRIDGE_LOG_WARNING,
+                        "a sent message had no reply from WhatsApp after 30 s; it shows as not sent",
+                    );
+                    apply_send_outcome(&chat_key, &id, is_self, &SendOutcome::Failed, true);
+                    return;
+                }
+            }
+        }
+    });
 }
 
 /// Sends an already serialized message as a `message` event.
@@ -6703,9 +7108,12 @@ async fn send_reaction_task(
 }
 
 /// Uploads a file and sends it as an image (0), video (1), audio (2) or
-/// document (any other value). Async command; the completion payload is the
-/// server-assigned message ID. The file is read on the runtime, not on the
-/// calling thread.
+/// document (any other value), under `message_id` (null makes a new one).
+/// Async command; the completion payload is the message ID, and the server's
+/// ack settles the status as for `wa_send_message`. Asking again for an ID that
+/// was written before (the socket dropped before its ack, or it failed) writes
+/// the same message again without uploading the file again. The file is read on
+/// the runtime, not on the calling thread.
 #[unsafe(no_mangle)]
 pub extern "C" fn wa_send_media(
     client_ptr: *mut c_void,
@@ -6715,6 +7123,7 @@ pub extern "C" fn wa_send_media(
     media_type: c_int,
     caption: *const c_char,
     file_name: *const c_char,
+    message_id: *const c_char,
 ) -> c_int {
     ffi_guard("wa_send_media", WA_ERR_PANIC, || {
         let Some(state) = (unsafe { bridge_state(client_ptr) }) else { return WA_ERR_INVALID_ARGUMENT };
@@ -6722,6 +7131,10 @@ pub extern "C" fn wa_send_media(
         let Some(file_path) = (unsafe { owned_str(file_path) }) else { return WA_ERR_INVALID_ARGUMENT };
         let caption = unsafe { owned_str(caption) };
         let file_name = unsafe { owned_str(file_name) };
+        let message_id = match unsafe { optional_message_id(message_id) } {
+            Ok(id) => id,
+            Err(status) => return status,
+        };
         let client_arc = match bridge_client(state) {
             Ok(c) => c,
             Err(status) => return status,
@@ -6733,7 +7146,7 @@ pub extern "C" fn wa_send_media(
         spawn_request(
             &state.runtime,
             completion,
-            send_media_task(client_arc, chat_id, file_path, media_type, caption, file_name),
+            send_media_task(client_arc, chat_id, file_path, media_type, caption, file_name, message_id),
         );
         WA_OK
     })
@@ -6746,6 +7159,7 @@ async fn send_media_task(
     media_type: c_int,
     caption_str: Option<String>,
     file_name_str: Option<String>,
+    message_id: Option<String>,
 ) -> TaskResult {
     if !client_arc.is_connected() {
         return Err(WA_ERR_NOT_CONNECTED);
@@ -6786,6 +7200,11 @@ async fn send_media_task(
 
     let jid: Jid = chat_id_str.parse().map_err(|_| WA_ERR_INVALID_ARGUMENT)?;
 
+    let id = message_id.unwrap_or_else(|| client_arc.generate_message_id());
+    if resend_confirmation_if_acked(&chat_id_str, &id) {
+        return Ok(id);
+    }
+
     let now_ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -6799,7 +7218,64 @@ async fn send_media_task(
             .map(|s| s.to_string())
     });
 
-    let send_res: Result<_, c_int> = async {
+    let is_self = is_own_chat(&client_arc, &jid);
+    let (m_type_str, display_text) = match media_type {
+        0 => ("image", caption_str.as_deref().map(|c| format!("📷 Photo: {}", c)).unwrap_or_else(|| "📷 Photo".to_string())),
+        1 => ("video", caption_str.as_deref().map(|c| format!("🎥 Video: {}", c)).unwrap_or_else(|| "🎥 Video".to_string())),
+        2 => ("audio", "🎵 Audio".to_string()),
+        _ => ("document", format!("📄 {}", actual_filename.as_deref().unwrap_or("Document"))),
+    };
+    // REL-TIME-01: the PC's time until the ack replaces it with WhatsApp's.
+    let mut native_msg = NativeMessage {
+        id: id.clone(),
+        chatId: chat_id_str.clone(),
+        senderId: "me".to_string(),
+        senderName: "You".to_string(),
+        isOutgoing: true,
+        text: display_text,
+        mediaType: m_type_str.to_string(),
+        quotedText: None,
+        quotedSender: None,
+        quotedParticipant: None,
+        reactions: Vec::new(),
+        reactionDetails: None,
+        timestamp: now_ts,
+        status: 0,
+        mediaUrl: Some(path_str.to_string()),
+        fileName: actual_filename.clone(),
+        fileSize: Some(file_len),
+        mimeType: None,
+        thumbnailBase64: None,
+        caption: caption_str.clone(),
+        durationSeconds: None,
+        isEdited: false,
+        isRevoked: false,
+    };
+
+    // Written before, and the upload is still on WhatsApp's servers: write the same message
+    // again instead of uploading the file again (the outbox after a reconnect, or Retry).
+    let stored = PENDING_SENDS.lock_or_recover().claim_stored(&id, current_socket_generation());
+    match stored {
+        StoredClaim::InFlight => return Ok(id),
+        StoredClaim::Write(write) => {
+            native_msg.chatId = write.chat_key.clone();
+            store_pending_outgoing(&write.chat_key, native_msg, &lid_mappings);
+            write_claimed_send(
+                &client_arc,
+                &id,
+                write.to,
+                (*write.message).clone(),
+                write.attempt,
+                std::time::Duration::from_secs(15),
+                "wa_send_media send",
+            )
+            .await?;
+            return Ok(id);
+        }
+        StoredClaim::None => {}
+    }
+
+    let built: Result<wa::Message, c_int> = async {
         // Large files upload one at a time; small ones (photos, voice notes) never wait behind them.
         let _large_upload_permit = if file_len > LARGE_UPLOAD_BYTES {
             Some(LARGE_UPLOAD_GATE.acquire().await.map_err(|_| WA_ERR_CANCELLED)?)
@@ -6882,92 +7358,37 @@ async fn send_media_task(
                 )
             }
         };
-
-        let sent = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            client_arc.send_message(jid.clone(), msg),
-        )
-        .await;
-        map_timed("wa_send_media send", sent)
+        Ok(msg)
     }
     .await;
 
-    let real_id = send_res?.message_id;
-
-    let is_self = {
-        let pn = client_arc.pn();
-        let lid = client_arc.lid();
-        pn.as_ref().is_some_and(|p| p.is_same_chat_as(&jid))
-            || lid.as_ref().is_some_and(|l| l.is_same_chat_as(&jid))
+    let message = Arc::new(built?);
+    let claim = PENDING_SENDS.lock_or_recover().claim(
+        &id,
+        &chat_id_str,
+        &jid,
+        Arc::clone(&message),
+        is_self,
+        current_socket_generation(),
+    );
+    let attempt = match claim {
+        // Another request for the same ID wrote it while this one uploaded.
+        Claim::InFlight => return Ok(id),
+        Claim::Write { attempt } => attempt,
     };
+    store_pending_outgoing(&chat_id_str, native_msg, &lid_mappings);
 
-    let (m_type_str, display_text) = match media_type {
-        0 => ("image", caption_str.as_deref().map(|c| format!("📷 Photo: {}", c)).unwrap_or_else(|| "📷 Photo".to_string())),
-        1 => ("video", caption_str.as_deref().map(|c| format!("🎥 Video: {}", c)).unwrap_or_else(|| "🎥 Video".to_string())),
-        2 => ("audio", "🎵 Audio".to_string()),
-        _ => ("document", format!("📄 {}", actual_filename.as_deref().unwrap_or("Document"))),
-    };
-
-    let pending_status = PENDING_RECEIPTS
-        .lock()
-        .ok()
-        .and_then(|mut g| g.as_mut().and_then(|m| m.remove(&real_id)));
-    let msg_status = if is_self {
-        3
-    } else {
-        1.max(pending_status.unwrap_or(0))
-    };
-
-    let native_msg = NativeMessage {
-        id: real_id.clone(),
-        chatId: chat_id_str.clone(),
-        senderId: "me".to_string(),
-        senderName: "You".to_string(),
-        isOutgoing: true,
-        text: display_text,
-        mediaType: m_type_str.to_string(),
-        quotedText: None,
-        quotedSender: None,
-        quotedParticipant: None,
-        reactions: Vec::new(),
-        reactionDetails: None,
-        timestamp: now_ts,
-        status: msg_status,
-        mediaUrl: Some(path_str.to_string()),
-        fileName: actual_filename,
-        fileSize: Some(file_len),
-        mimeType: None,
-        thumbnailBase64: None,
-        caption: caption_str,
-        durationSeconds: None,
-        isEdited: false,
-        isRevoked: false,
-    };
-
-    // Add to in-memory messages & update chat
-    {
-        let mut msgs_guard = MESSAGES.lock_or_recover();
-        let msgs_map = msgs_guard.get_or_insert_with(HashMap::new);
-        msgs_map.entry(chat_id_str.clone()).or_default().push(native_msg.clone());
-    }
-
-    let callback_json = if msg_status > 1 {
-        serde_json::to_string(&native_msg).ok()
-    } else {
-        None
-    };
-
-    upsert_outgoing_message_chat(&chat_id_str, native_msg, now_ts, &lid_mappings);
-
-    if let Some(json_str) = callback_json {
-        emit_message_json(json_str);
-    }
-
-    save_global_cache_to_disk();
-
-    schedule_chats_updated();
-
-    Ok(real_id)
+    write_claimed_send(
+        &client_arc,
+        &id,
+        jid,
+        (*message).clone(),
+        attempt,
+        std::time::Duration::from_secs(15),
+        "wa_send_media send",
+    )
+    .await?;
+    Ok(id)
 }
 
 struct ProgressFile {
@@ -7328,13 +7749,8 @@ async fn delete_message_for_me_task(
 
     let ts_opt = if timestamp_ms > 0 { Some(timestamp_ms) } else { None };
 
-    let res = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        client_arc.chat_actions().delete_message_for_me(&jid, None, &msg_id_str, from_me, true, ts_opt),
-    )
-    .await;
-
-    // Remove from local in-memory message list regardless of server response
+    // The local copy goes first, whatever the server says, so an ack that lands during the
+    // network call below can't bring back a message deleted while it was still sending.
     if let Ok(mut msgs_guard) = MESSAGES.lock() {
         if let Some(ref mut map) = *msgs_guard {
             if let Some(list) = map.get_mut(&chat_id_str) {
@@ -7342,7 +7758,14 @@ async fn delete_message_for_me_task(
             }
         }
     }
+    PENDING_SENDS.lock_or_recover().forget(&msg_id_str);
     save_global_cache_to_disk();
+
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client_arc.chat_actions().delete_message_for_me(&jid, None, &msg_id_str, from_me, true, ts_opt),
+    )
+    .await;
 
     // Still a local success when the app-state sync fails (map_timed logs it).
     let _ = map_timed("wa_delete_message_for_me", res);
@@ -8364,6 +8787,307 @@ mod tests {
         events::register(None, std::ptr::null_mut());
     }
 
+    // Plan-02 stage 2c: a sent message is Sent only once the server acks it, with WhatsApp's time.
+
+    const SEND_TEST_CHAT: &str = "15550002222@s.whatsapp.net";
+    const SEND_TEST_ID: &str = "3EB0A1B2C3D4E5F6A7B8C9";
+
+    fn test_outgoing(id: &str, status: i32, ts: i64) -> NativeMessage {
+        NativeMessage {
+            id: id.to_string(),
+            chatId: SEND_TEST_CHAT.to_string(),
+            senderId: "me".to_string(),
+            senderName: "You".to_string(),
+            isOutgoing: true,
+            text: "test".to_string(),
+            mediaType: "text".to_string(),
+            quotedText: None,
+            quotedSender: None,
+            quotedParticipant: None,
+            reactions: Vec::new(),
+            reactionDetails: None,
+            timestamp: ts,
+            status,
+            mediaUrl: None,
+            fileName: None,
+            fileSize: None,
+            mimeType: None,
+            thumbnailBase64: None,
+            caption: None,
+            durationSeconds: None,
+            isEdited: false,
+            isRevoked: false,
+        }
+    }
+
+    /// The bridge state a send test runs against: only `stored` (if any), in SEND_TEST_CHAT,
+    /// whose chat preview it is. Holds the event test lock, since the event stream and these
+    /// maps are process-wide, and puts the previous state back when dropped.
+    struct SendTestState {
+        _events: std::sync::MutexGuard<'static, ()>,
+        chats: Option<HashMap<String, NativeChat>>,
+        messages: Option<HashMap<String, Vec<NativeMessage>>>,
+        receipts: Option<HashMap<String, i32>>,
+    }
+
+    impl SendTestState {
+        fn new(stored: Option<NativeMessage>) -> Self {
+            let events = events::tests::start_collecting();
+            let chats = CHATS.lock_or_recover().take();
+            let messages = MESSAGES.lock_or_recover().take();
+            let receipts = PENDING_RECEIPTS.lock_or_recover().take();
+            PENDING_SENDS.lock_or_recover().clear();
+            if let Some(message) = stored {
+                let mut chat = test_chat(SEND_TEST_CHAT, "Ana", message.timestamp);
+                chat.lastMessage = Some(message.clone());
+                CHATS.lock_or_recover().get_or_insert_with(HashMap::new).insert(SEND_TEST_CHAT.into(), chat);
+                MESSAGES.lock_or_recover().get_or_insert_with(HashMap::new).insert(SEND_TEST_CHAT.into(), vec![message]);
+            }
+            reset_chat_delta();
+            Self { _events: events, chats, messages, receipts }
+        }
+
+        fn stored(&self) -> Vec<NativeMessage> {
+            MESSAGES.lock_or_recover().as_ref().and_then(|m| m.get(SEND_TEST_CHAT)).cloned().unwrap_or_default()
+        }
+
+        /// (status, time) of the stored copy.
+        fn stored_state(&self) -> (i32, i64) {
+            let stored = self.stored();
+            assert_eq!(stored.len(), 1, "one stored copy");
+            (stored[0].status, stored[0].timestamp)
+        }
+
+        fn set_stored_status(&self, status: i32) {
+            let mut guard = MESSAGES.lock_or_recover();
+            let list = guard.as_mut().and_then(|m| m.get_mut(SEND_TEST_CHAT)).expect("stored");
+            list[0].status = status;
+        }
+
+        /// (preview status, preview time, chat time) of the test chat.
+        fn preview(&self) -> (i32, i64, i64) {
+            let guard = CHATS.lock_or_recover();
+            let chat = guard.as_ref().and_then(|c| c.get(SEND_TEST_CHAT)).expect("chat");
+            let preview = chat.lastMessage.as_ref().expect("preview");
+            (preview.status, preview.timestamp, chat.lastMessageTimestamp)
+        }
+    }
+
+    impl Drop for SendTestState {
+        fn drop(&mut self) {
+            *CHATS.lock_or_recover() = self.chats.take();
+            *MESSAGES.lock_or_recover() = self.messages.take();
+            *PENDING_RECEIPTS.lock_or_recover() = self.receipts.take();
+            PENDING_SENDS.lock_or_recover().clear();
+            reset_chat_delta();
+            events::register(None, std::ptr::null_mut());
+        }
+    }
+
+    /// Tracks SEND_TEST_ID as written on the current socket; returns its attempt.
+    fn track_written_send() -> u32 {
+        let attempt = track_send();
+        assert!(PENDING_SENDS.lock_or_recover().mark_written(SEND_TEST_ID, attempt));
+        attempt
+    }
+
+    /// Tracks SEND_TEST_ID as being written; returns its attempt.
+    fn track_send() -> u32 {
+        let to: Jid = SEND_TEST_CHAT.parse().expect("test jid");
+        let claim = PENDING_SENDS.lock_or_recover().claim(
+            SEND_TEST_ID,
+            SEND_TEST_CHAT,
+            &to,
+            Arc::new(wa::Message::default()),
+            false,
+            current_socket_generation(),
+        );
+        match claim {
+            Claim::Write { attempt } => attempt,
+            Claim::InFlight => panic!("already in flight"),
+        }
+    }
+
+    /// The `message` events pushed so far, as (status, time) pairs. Waits for a marker event
+    /// pushed now, so every earlier event has arrived (events keep their order).
+    fn message_events_so_far() -> Vec<(i64, i64)> {
+        events::push(BridgeEvent::ChatRead { chat_id: "end-of-test-events" });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let got = events::tests::collected_events(0);
+            if got.iter().any(|e| e["chatId"] == "end-of-test-events") {
+                return got
+                    .iter()
+                    .filter(|e| e["type"] == "message")
+                    .map(|e| {
+                        assert_eq!(e["message"]["id"], SEND_TEST_ID);
+                        (e["message"]["status"].as_i64().expect("status"), e["message"]["timestamp"].as_i64().expect("time"))
+                    })
+                    .collect();
+            }
+            assert!(std::time::Instant::now() < deadline, "the events did not arrive");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn an_ack_makes_a_send_sent_with_whatsapps_time() {
+        let state = SendTestState::new(Some(test_outgoing(SEND_TEST_ID, 0, 1_000)));
+        track_written_send();
+
+        handle_message_ack(SEND_TEST_ID, Some(1_234), None);
+
+        assert_eq!(state.stored_state(), (1, 1_234));
+        assert_eq!(state.preview(), (1, 1_234, 1_234));
+        assert_eq!(message_events_so_far(), vec![(1, 1_234)]);
+        assert!(PENDING_SENDS.lock_or_recover().take(SEND_TEST_ID).is_none(), "the ack ends the tracking");
+    }
+
+    #[test]
+    fn an_ack_that_beats_the_end_of_the_write_still_confirms_it() {
+        let state = SendTestState::new(Some(test_outgoing(SEND_TEST_ID, 0, 1_000)));
+        let attempt = track_send();
+
+        handle_message_ack(SEND_TEST_ID, Some(1_234), None);
+
+        assert!(!PENDING_SENDS.lock_or_recover().mark_written(SEND_TEST_ID, attempt), "no ack timer once acked");
+        assert_eq!(state.stored_state(), (1, 1_234));
+    }
+
+    #[test]
+    fn an_ack_after_a_delivery_receipt_keeps_delivered_and_takes_whatsapps_time() {
+        let state = SendTestState::new(Some(test_outgoing(SEND_TEST_ID, 2, 1_000)));
+        track_written_send();
+
+        handle_message_ack(SEND_TEST_ID, Some(1_234), None);
+
+        assert_eq!(state.stored_state(), (2, 1_234));
+        assert_eq!(state.preview(), (2, 1_234, 1_234));
+        assert_eq!(message_events_so_far(), vec![(2, 1_234)]);
+    }
+
+    #[test]
+    fn a_rejected_send_fails_and_keeps_the_pc_time() {
+        let state = SendTestState::new(Some(test_outgoing(SEND_TEST_ID, 0, 1_000)));
+        track_written_send();
+
+        handle_message_ack(SEND_TEST_ID, Some(1_234), Some("479"));
+        assert_eq!(state.stored_state(), (4, 1_000));
+        assert_eq!(state.preview().0, 4);
+
+        // A rejection is final: nothing tracks the ID any more, so a later ack changes nothing.
+        handle_message_ack(SEND_TEST_ID, Some(1_300), None);
+        assert_eq!(state.stored_state(), (4, 1_000));
+        assert_eq!(message_events_so_far(), vec![(4, 1_000)]);
+    }
+
+    #[test]
+    fn a_send_failed_for_want_of_an_ack_recovers_when_the_ack_comes_late() {
+        let state = SendTestState::new(Some(test_outgoing(SEND_TEST_ID, 0, 1_000)));
+        let attempt = track_written_send();
+
+        let action = PENDING_SENDS.lock_or_recover().on_ack_timeout(
+            SEND_TEST_ID,
+            attempt,
+            current_socket_generation(),
+            true,
+            false,
+        );
+        let TimeoutAction::Fail { chat_key, is_self } = action else { panic!("expected a failure, got {action:?}") };
+        apply_send_outcome(&chat_key, SEND_TEST_ID, is_self, &SendOutcome::Failed, true);
+        assert_eq!(state.stored_state(), (4, 1_000));
+
+        handle_message_ack(SEND_TEST_ID, Some(1_234), None);
+        assert_eq!(state.stored_state(), (1, 1_234));
+        assert_eq!(state.preview(), (1, 1_234, 1_234));
+        assert_eq!(message_events_so_far(), vec![(4, 1_000), (1, 1_234)]);
+    }
+
+    #[test]
+    fn acks_for_sends_the_bridge_is_not_tracking_change_nothing() {
+        let state = SendTestState::new(Some(test_outgoing(SEND_TEST_ID, 0, 1_000)));
+
+        handle_message_ack(SEND_TEST_ID, Some(1_234), None);
+
+        assert_eq!(state.stored_state(), (0, 1_000));
+        assert_eq!(message_events_so_far(), Vec::<(i64, i64)>::new());
+    }
+
+    #[test]
+    fn a_failed_write_marks_the_stored_copy_failed_without_an_event() {
+        let state = SendTestState::new(Some(test_outgoing(SEND_TEST_ID, 0, 1_000)));
+        let attempt = track_send();
+
+        let chat_key = PENDING_SENDS.lock_or_recover().write_failed(SEND_TEST_ID, attempt).expect("the current attempt");
+        apply_send_outcome(&chat_key, SEND_TEST_ID, false, &SendOutcome::Failed, false);
+
+        assert_eq!(state.stored_state(), (4, 1_000));
+        assert_eq!(state.preview().0, 4);
+        assert_eq!(message_events_so_far(), Vec::<(i64, i64)>::new(), "C# learns it from the command's result");
+    }
+
+    #[test]
+    fn storing_a_send_takes_an_early_receipt_and_a_retry_resets_a_failed_copy() {
+        let state = SendTestState::new(None);
+        PENDING_RECEIPTS.lock_or_recover().get_or_insert_with(HashMap::new).insert(SEND_TEST_ID.into(), 2);
+
+        store_pending_outgoing(SEND_TEST_CHAT, test_outgoing(SEND_TEST_ID, 0, 1_000), &HashMap::new());
+        assert_eq!(state.stored_state(), (2, 1_000), "a receipt that came first is applied");
+        assert_eq!(state.preview(), (2, 1_000, 1_000));
+
+        // Retry after a failure: back to Sending, still one stored copy, the PC time kept.
+        state.set_stored_status(4);
+        store_pending_outgoing(SEND_TEST_CHAT, test_outgoing(SEND_TEST_ID, 0, 1_100), &HashMap::new());
+        assert_eq!(state.stored_state(), (0, 1_000));
+        // Nothing is sent to C# while the message is only being stored.
+        assert_eq!(message_events_so_far(), Vec::<(i64, i64)>::new());
+    }
+
+    #[test]
+    fn a_send_request_for_a_confirmed_message_repeats_its_update_instead_of_writing_it() {
+        let state = SendTestState::new(Some(test_outgoing(SEND_TEST_ID, 1, 1_234)));
+        assert!(resend_confirmation_if_acked(SEND_TEST_CHAT, SEND_TEST_ID));
+        assert_eq!(message_events_so_far(), vec![(1, 1_234)]);
+
+        for unconfirmed in [0, 4] {
+            state.set_stored_status(unconfirmed);
+            assert!(!resend_confirmation_if_acked(SEND_TEST_CHAT, SEND_TEST_ID), "status {unconfirmed} is written");
+        }
+    }
+
+    #[test]
+    fn send_exports_accept_only_a_well_formed_message_id() {
+        // SAFETY: every pointer below is null or a NUL-terminated buffer that outlives the call.
+        unsafe {
+            assert_eq!(optional_message_id(std::ptr::null()), Ok(None));
+            let good = CString::new(SEND_TEST_ID).unwrap();
+            assert_eq!(optional_message_id(good.as_ptr()), Ok(Some(SEND_TEST_ID.to_string())));
+            for bad in ["", "pending_1234567890abcdef", "3EB0 A1B2", "3EB0\u{00e9}A1B2C3D4"] {
+                let bad = CString::new(bad).unwrap();
+                assert_eq!(optional_message_id(bad.as_ptr()), Err(WA_ERR_INVALID_ARGUMENT));
+            }
+        }
+    }
+
+    #[test]
+    fn new_message_ids_look_like_whatsapp_web_ids() {
+        let first = wa_new_message_id();
+        let second = wa_new_message_id();
+        assert!(!first.is_null() && !second.is_null());
+        // SAFETY: both came from wa_new_message_id and are freed once, below.
+        let (a, b) = unsafe {
+            (
+                std::ffi::CStr::from_ptr(first).to_str().unwrap().to_owned(),
+                std::ffi::CStr::from_ptr(second).to_str().unwrap().to_owned(),
+            )
+        };
+        wa_free_string(first);
+        wa_free_string(second);
+        assert!(a.starts_with("3EB0") && a.len() == 22, "unexpected ID format");
+        assert!(pending_sends::is_valid_outgoing_message_id(&a));
+        assert_ne!(a, b);
+    }
+
     #[test]
     fn staged_upload_encrypts_to_disk_and_cleans_up() {
         use std::io::Read;
@@ -8483,6 +9207,16 @@ mod tests {
         assert_eq!(document_mimetype("archive.tar.gz"), "application/gzip");
         assert_eq!(document_mimetype("README"), "application/octet-stream");
         assert_eq!(document_mimetype("odd.xyz"), "application/octet-stream");
+    }
+
+    #[test]
+    fn the_recent_history_wait_keeps_the_bar_below_the_finish() {
+        // The bar rises with the history and stays short of the sync screen's last steps.
+        assert_eq!(recent_wait_progress(0), 12);
+        assert!(recent_wait_progress(55) > recent_wait_progress(30));
+        assert_eq!(recent_wait_progress(99), 83);
+        assert_eq!(recent_wait_progress(500), 83);
+        assert_eq!(recent_wait_progress(-4), 12);
     }
 
     #[test]
@@ -8903,6 +9637,7 @@ mod tests {
             id,
             chat.as_ptr(),
             text.as_ptr(),
+            std::ptr::null(),
             std::ptr::null(),
             std::ptr::null(),
             std::ptr::null(),
