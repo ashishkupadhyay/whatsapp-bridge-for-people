@@ -258,6 +258,12 @@ impl PendingSends {
         self.map.clear();
     }
 
+    /// Whether a written message still has no ack (or a write is under way). While the
+    /// connection is down this keeps the reconnect wait short (reconnect.rs).
+    pub fn has_unconfirmed(&self) -> bool {
+        self.map.values().any(|e| e.state != SendState::Failed)
+    }
+
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.map.len()
@@ -374,6 +380,18 @@ mod tests {
         assert_eq!(sends.state_of("3EB0AAAA"), Some(SendState::AwaitingAck));
         // After the reconnect the outbox's request writes it again.
         assert_eq!(claim(&mut sends, "3EB0AAAA", 2), Claim::Write { attempt: 2 });
+    }
+
+    #[test]
+    fn only_sends_still_in_play_count_as_unconfirmed() {
+        let mut sends = PendingSends::default();
+        assert!(!sends.has_unconfirmed());
+        claim(&mut sends, "3EB0AAAA", 1);
+        assert!(sends.has_unconfirmed(), "being written");
+        sends.mark_written("3EB0AAAA", 1);
+        assert!(sends.has_unconfirmed(), "waiting for its ack");
+        sends.on_ack_timeout("3EB0AAAA", 1, 1, true, false);
+        assert!(!sends.has_unconfirmed(), "failed: only the user's Retry sends it again");
     }
 
     #[test]

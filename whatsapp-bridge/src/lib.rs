@@ -24,6 +24,8 @@ use events::BridgeEvent;
 mod pending_sends;
 use pending_sends::{Claim, PENDING_SENDS, SOCKET_GENERATION, StoredClaim, TimeoutAction};
 
+mod reconnect;
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct StoredDownloadParams {
     pub direct_path: String,
@@ -396,7 +398,7 @@ pub extern "C" fn wa_register_log_callback(callback: extern "C" fn(c_int, *const
 /// Version of the C ABI. C# refuses to start with a bridge that reports a
 /// different value (ARCH-FFI-13). Bump it whenever an export's signature, a
 /// status code or a payload format changes.
-pub const WA_ABI_VERSION: u32 = 5;
+pub const WA_ABI_VERSION: u32 = 6;
 
 /// Status codes shared by command exports and completions. They mirror
 /// `People.Interop.BridgeStatus`; keep the two lists in step.
@@ -3903,6 +3905,7 @@ pub extern "C" fn wa_authenticate_qr(
                         // again (plan-02 stage 2c). Bumped before that event, so the outbox's writes
                         // see the new generation.
                         SOCKET_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        reconnect::SERVER_ASKED_TO_SLOW_DOWN.store(false, std::sync::atomic::Ordering::SeqCst);
                         if let Ok(mut g) = client_ref.lock() {
                             *g = Some(client.clone());
                         }
@@ -4554,8 +4557,18 @@ pub extern "C" fn wa_authenticate_qr(
                                 save_global_cache_to_disk_throttled(false);
                                 schedule_chats_updated();
                             }
-                            Event::Disconnected(_) => {
-                                eprintln!("WhatsApp connection disconnected.");
+                            Event::Disconnected(d) => {
+                                // The kind only: the reason text can carry server details.
+                                let kind = match &d.reason {
+                                    whatsapp_rust::wacore::net::DisconnectReason::ServerClose { code: Some(c), .. } => format!("server closed it, code {c}"),
+                                    whatsapp_rust::wacore::net::DisconnectReason::ServerClose { code: None, .. } => "server closed it".to_string(),
+                                    whatsapp_rust::wacore::net::DisconnectReason::StreamEnded => "stream ended".to_string(),
+                                    whatsapp_rust::wacore::net::DisconnectReason::ReadError(_) => "read error".to_string(),
+                                    _ => "unknown".to_string(),
+                                };
+                                bridge_log(BRIDGE_LOG_INFO, &format!("WhatsApp connection lost ({kind})."));
+                                // The reconnect watch takes it from here (reconnect.rs).
+                                reconnect::WAKE.notify_one();
                                 INITIAL_SYNC_DONE.store(false, std::sync::atomic::Ordering::SeqCst);
                                 INITIAL_RECENT_SEEN.store(false, std::sync::atomic::Ordering::SeqCst);
                                 LAST_HISTORY_EVENT_MS.store(0, std::sync::atomic::Ordering::SeqCst);
@@ -4932,6 +4945,12 @@ pub extern "C" fn wa_authenticate_qr(
                                         ack.error.as_deref(),
                                     );
                                 }
+                            }
+                            Event::StreamError(e) if e.code == "429" => {
+                                // The server asked us to slow down: leave the library's longer
+                                // backoff alone until the next connection (reconnect.rs).
+                                reconnect::SERVER_ASKED_TO_SLOW_DOWN.store(true, std::sync::atomic::Ordering::SeqCst);
+                                bridge_log(BRIDGE_LOG_WARNING, "WhatsApp asked the app to slow down (stream error 429); reconnecting on its schedule.");
                             }
                             _ => {}
                         }
@@ -5757,6 +5776,7 @@ pub extern "C" fn wa_authenticate_qr(
         if let Ok(mut g) = client_ref.lock() {
             *g = Some(bot.client());
         }
+        spawn_reconnect_watch(Arc::downgrade(&bot.client()), conn_epoch);
 
         bot.run().await;
         eprintln!("WhatsApp bot runner loop exited.");
@@ -6952,6 +6972,88 @@ fn spawn_ack_timer(client: &Arc<Client>, id: String, attempt: u32) {
             }
         }
     });
+}
+
+/// Keeps the wait between reconnect attempts short while the connection is down (reconnect.rs).
+/// One task for each `wa_authenticate_qr`; while connected it sleeps until the connection drops
+/// or the app asks for a reconnect.
+fn spawn_reconnect_watch(client: std::sync::Weak<Client>, conn_epoch: u64) {
+    tokio::spawn(async move {
+        let clock = std::time::Instant::now();
+        let now_ms = move || clock.elapsed().as_millis() as u64;
+        let mut watch: Option<reconnect::ReconnectWatch> = None;
+        loop {
+            if CONNECTION_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != conn_epoch {
+                // A newer watch may have lost this wake to this one.
+                reconnect::WAKE.notify_one();
+                return;
+            }
+            let Some(c) = client.upgrade() else { return };
+            // Logged out, replaced or banned: the library won't reconnect, and neither may this.
+            if !c.enable_auto_reconnect.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            if c.is_connected() {
+                drop(c);
+                if let Some(w) = watch.take() {
+                    let (secs, cuts) = w.summary(now_ms());
+                    bridge_log(
+                        BRIDGE_LOG_INFO,
+                        &format!("WhatsApp connection back after {secs} s offline ({cuts} reconnect waits cut short)."),
+                    );
+                }
+                // A request made while connected needs nothing.
+                let _ = reconnect::take_request();
+                // The Disconnected event wakes it; the timeout covers a drop that reported none.
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(60), reconnect::WAKE.notified()).await;
+                continue;
+            }
+
+            let stats = c.stats();
+            let now = now_ms();
+            let w = watch.get_or_insert_with(|| {
+                reconnect::ReconnectWatch::new(stats.reconnects, stats.reconnect_errors, now)
+            });
+            w.observe(stats.reconnects, stats.reconnect_errors, now);
+            let (requested, urgent) = reconnect::take_request();
+            if requested {
+                w.request(urgent);
+            }
+            let message_waiting = PENDING_SENDS.lock_or_recover().has_unconfirmed();
+            let slow_down = reconnect::SERVER_ASKED_TO_SLOW_DOWN.load(std::sync::atomic::Ordering::SeqCst);
+            if let Some(cut) = w.decide(now, message_waiting, slow_down) {
+                w.cut(now, cut);
+                bridge_log(
+                    BRIDGE_LOG_INFO,
+                    &format!("Trying to reconnect now instead of waiting: {}.", cut.describe()),
+                );
+                // The library's own way to end a backoff early, with no penalty: the attempt
+                // after a resume starts at once.
+                c.pause().await;
+                c.resume();
+            }
+            drop(c);
+            // A look every second for the first two minutes of an outage, then every 5 s. A
+            // request from the app wakes it at once.
+            let poll_secs = if w.summary(now).0 < 120 { 1 } else { 5 };
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(poll_secs), reconnect::WAKE.notified()).await;
+        }
+    });
+}
+
+/// Asks the bridge to try to reconnect now instead of waiting out the library's backoff
+/// (plan-02 stage 2c retest). `reason` is 1 when Windows reported a network change and 2 when a
+/// message is waiting to be sent. Returns at once: `WA_OK` when the request was taken (it does
+/// nothing while connected), `WA_ERR_INVALID_ARGUMENT` for an unknown reason and
+/// `WA_ERR_NO_CLIENT` with no client.
+#[unsafe(no_mangle)]
+pub extern "C" fn wa_reconnect_now(client_ptr: *mut c_void, reason: c_int) -> c_int {
+    ffi_guard("wa_reconnect_now", WA_ERR_PANIC, || {
+        if client_ptr.is_null() {
+            return WA_ERR_NO_CLIENT;
+        }
+        if reconnect::request(reason) { WA_OK } else { WA_ERR_INVALID_ARGUMENT }
+    })
 }
 
 /// Sends an already serialized message as a `message` event.
