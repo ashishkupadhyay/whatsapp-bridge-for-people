@@ -3571,7 +3571,7 @@ fn process_single_conversation(
     }
     existing_msgs.sort_by_key(|m| m.timestamp);
 
-    let last_msg = existing_msgs.iter().rev().find(|m| m.mediaType != "system_notice" && (!m.text.trim().is_empty() || (!m.mediaType.is_empty() && m.mediaType != "text"))).cloned();
+    let last_msg = existing_msgs.iter().rev().find(|m| is_preview_worthy(m)).cloned();
     let conv_ts = conv.conversation_timestamp
         .or(conv.last_msg_timestamp)
         .unwrap_or(0) as i64;
@@ -7851,16 +7851,23 @@ async fn delete_message_for_me_task(
 
     let ts_opt = if timestamp_ms > 0 { Some(timestamp_ms) } else { None };
 
-    // The local copy goes first, whatever the server says, so an ack that lands during the
-    // network call below can't bring back a message deleted while it was still sending.
-    if let Ok(mut msgs_guard) = MESSAGES.lock() {
-        if let Some(ref mut map) = *msgs_guard {
-            if let Some(list) = map.get_mut(&chat_id_str) {
-                list.retain(|m| m.id != msg_id_str);
-            }
+    // The local copies go first, whatever the server says, so an ack that lands during the
+    // network call below can't bring back a message deleted while it was still sending. That
+    // includes the chat's preview: the app stores a preview it doesn't have as a message, and
+    // after a restart its outbox sent one that had been deleted while sending (2c retest 2).
+    let (stored_key, new_preview) = {
+        let mut guard = MESSAGES.lock_or_recover();
+        match guard.as_mut() {
+            Some(map) => remove_deleted_for_me(map, &chat_id_str, &msg_id_str, from_me),
+            None => (None, None),
         }
-    }
+    };
     PENDING_SENDS.lock_or_recover().forget(&msg_id_str);
+    // CHATS only once MESSAGES is released (lock order above the statics, ARCH-FFI-15).
+    let preview_key = stored_key.as_deref().unwrap_or(&chat_id_str);
+    if replace_deleted_preview(preview_key, &msg_id_str, from_me, new_preview) {
+        schedule_chats_updated();
+    }
     save_global_cache_to_disk();
 
     let res = tokio::time::timeout(
@@ -7872,6 +7879,73 @@ async fn delete_message_for_me_task(
     // Still a local success when the app-state sync fails (map_timed logs it).
     let _ = map_timed("wa_delete_message_for_me", res);
     Ok(String::new())
+}
+
+/// A message a chat's preview may show: not a system notice, and with text or media (the rule
+/// the history sync uses to pick a chat's preview).
+fn is_preview_worthy(m: &NativeMessage) -> bool {
+    m.mediaType != "system_notice" && (!m.text.trim().is_empty() || (!m.mediaType.is_empty() && m.mediaType != "text"))
+}
+
+/// The message a chat's preview shows: the newest one that may be shown there.
+fn preview_candidate(list: &[NativeMessage]) -> Option<NativeMessage> {
+    list.iter().filter(|m| is_preview_worthy(m)).max_by_key(|m| m.timestamp).cloned()
+}
+
+/// Removes the message `id` the user deleted for themselves from its chat in `map`. The chat is
+/// stored under `chat_key`, or, for the user's own message, possibly under the chat's other ID
+/// (LID or phone number), as `find_outgoing_key` allows. Returns that key and the message the
+/// chat's preview should show now; `(None, None)` when the message isn't stored.
+fn remove_deleted_for_me(
+    map: &mut HashMap<String, Vec<NativeMessage>>,
+    chat_key: &str,
+    id: &str,
+    from_me: bool,
+) -> (Option<String>, Option<NativeMessage>) {
+    let key = if map.get(chat_key).is_some_and(|list| list.iter().any(|m| m.id == id)) {
+        Some(chat_key.to_string())
+    } else if from_me {
+        find_outgoing_key(map, chat_key, id)
+    } else {
+        None
+    };
+    let Some(list) = key.as_ref().and_then(|k| map.get_mut(k)) else { return (None, None) };
+    list.retain(|m| m.id != id);
+    let preview = preview_candidate(list);
+    (key, preview)
+}
+
+/// Where the deleted message `id` is a chat's preview, shows `replacement` (the chat's newest
+/// remaining message, or nothing) instead, and moves the chat to that message's time, as the app
+/// does on its side. Looks at `chat_key` first, then at every chat's preview (a cheap ID
+/// comparison; the preview may sit under the chat's other ID). True when a preview changed.
+fn replace_deleted_preview(chat_key: &str, id: &str, from_me: bool, replacement: Option<NativeMessage>) -> bool {
+    let mut guard = CHATS.lock_or_recover();
+    let Some(chats) = guard.as_mut() else { return false };
+    replace_preview_in(chats, chat_key, id, from_me, replacement)
+}
+
+fn replace_preview_in(
+    chats: &mut HashMap<String, NativeChat>,
+    chat_key: &str,
+    id: &str,
+    from_me: bool,
+    replacement: Option<NativeMessage>,
+) -> bool {
+    let shows_it = |chat: &NativeChat| {
+        chat.lastMessage.as_ref().is_some_and(|lm| lm.id == id && lm.isOutgoing == from_me)
+    };
+    let key = if chats.get(chat_key).is_some_and(|c| shows_it(c)) {
+        Some(chat_key.to_string())
+    } else {
+        chats.iter().find(|(_, c)| shows_it(c)).map(|(k, _)| k.clone())
+    };
+    let Some(chat) = key.and_then(|k| chats.get_mut(&k)) else { return false };
+    if let Some(ts) = replacement.as_ref().map(|m| m.timestamp).filter(|ts| *ts > 0) {
+        chat.lastMessageTimestamp = ts;
+    }
+    chat.lastMessage = replacement;
+    true
 }
 
 #[unsafe(no_mangle)]
@@ -9953,5 +10027,69 @@ mod tests {
         }
         println!("1000 senders, shared index: {:?}", start.elapsed());
         *PN_TO_LIDS.lock_or_recover() = None;
+    }
+
+    // 2c retest 2: a message deleted for me must leave the chat preview too, or the app stores
+    // it again from there (and its outbox sends it after a restart if it was still sending).
+
+    #[test]
+    fn deleting_the_last_message_moves_the_preview_to_the_one_before() {
+        let older = test_outgoing("3EB0000000000000000001", 1, 100);
+        let mut notice = test_outgoing("3EB0000000000000000002", 1, 150);
+        notice.mediaType = "system_notice".to_string();
+        let deleted = test_outgoing(SEND_TEST_ID, 0, 200);
+        let mut messages = HashMap::from([(SEND_TEST_CHAT.to_string(), vec![older.clone(), notice, deleted.clone()])]);
+        let mut chat = test_chat(SEND_TEST_CHAT, "Ana", 200);
+        chat.lastMessage = Some(deleted);
+        let mut chats = HashMap::from([(SEND_TEST_CHAT.to_string(), chat)]);
+
+        let (key, preview) = remove_deleted_for_me(&mut messages, SEND_TEST_CHAT, SEND_TEST_ID, true);
+        assert_eq!(key.as_deref(), Some(SEND_TEST_CHAT));
+        assert_eq!(messages[SEND_TEST_CHAT].len(), 2, "only the deleted message goes");
+        assert_eq!(preview.as_ref().map(|m| m.id.as_str()), Some(older.id.as_str()), "a system notice is never the preview");
+
+        assert!(replace_preview_in(&mut chats, SEND_TEST_CHAT, SEND_TEST_ID, true, preview));
+        let chat = &chats[SEND_TEST_CHAT];
+        assert_eq!(chat.lastMessage.as_ref().map(|m| m.id.as_str()), Some(older.id.as_str()));
+        assert_eq!(chat.lastMessageTimestamp, 100, "the chat moves to its new last message's time");
+    }
+
+    #[test]
+    fn the_preview_is_found_under_the_chat_s_other_id() {
+        let lid_chat = "123456789012345@lid";
+        let deleted = test_outgoing(SEND_TEST_ID, 0, 200);
+        // Stored under the phone number, previewed under the LID.
+        let mut messages = HashMap::from([(SEND_TEST_CHAT.to_string(), vec![deleted.clone()])]);
+        let mut chat = test_chat(lid_chat, "Ana", 200);
+        chat.lastMessage = Some(deleted);
+        let mut chats = HashMap::from([(lid_chat.to_string(), chat)]);
+
+        let (key, preview) = remove_deleted_for_me(&mut messages, lid_chat, SEND_TEST_ID, true);
+        assert_eq!(key.as_deref(), Some(SEND_TEST_CHAT), "the user's own message is found under the other ID");
+        assert!(messages[SEND_TEST_CHAT].is_empty());
+        assert!(preview.is_none());
+
+        assert!(replace_preview_in(&mut chats, SEND_TEST_CHAT, SEND_TEST_ID, true, preview));
+        let chat = &chats[lid_chat];
+        assert!(chat.lastMessage.is_none(), "nothing left to show");
+        assert_eq!(chat.lastMessageTimestamp, 200, "an emptied chat keeps its place");
+    }
+
+    #[test]
+    fn other_previews_are_left_alone() {
+        let kept = test_outgoing("3EB0000000000000000003", 1, 300);
+        let mut chat = test_chat(SEND_TEST_CHAT, "Ana", 300);
+        chat.lastMessage = Some(kept.clone());
+        let mut chats = HashMap::from([(SEND_TEST_CHAT.to_string(), chat)]);
+        let mut messages = HashMap::from([(SEND_TEST_CHAT.to_string(), vec![kept.clone()])]);
+
+        // Not stored, and not the preview: nothing changes.
+        let (key, preview) = remove_deleted_for_me(&mut messages, SEND_TEST_CHAT, SEND_TEST_ID, true);
+        assert!(key.is_none() && preview.is_none());
+        assert!(!replace_preview_in(&mut chats, SEND_TEST_CHAT, SEND_TEST_ID, true, None));
+        // Someone else's message with the same ID is not the user's deleted one.
+        assert!(!replace_preview_in(&mut chats, SEND_TEST_CHAT, &kept.id, false, None));
+        assert_eq!(chats[SEND_TEST_CHAT].lastMessage.as_ref().map(|m| m.id.as_str()), Some(kept.id.as_str()));
+        assert_eq!(messages[SEND_TEST_CHAT].len(), 1);
     }
 }
