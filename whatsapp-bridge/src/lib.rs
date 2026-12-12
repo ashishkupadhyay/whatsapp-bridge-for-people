@@ -7974,6 +7974,15 @@ async fn revoke_message_task(client_arc: Arc<Client>, raw_chat_id: String, msg_i
 
     match map_timed("wa_revoke_message", res) {
         Ok(_) => {
+            // The chat's preview is a separate copy: without this it kept showing the video after
+            // a restart, "You: Video" in the app's chat list (Ashish, 2026-12-12).
+            let preview_changed = {
+                let mut guard = CHATS.lock_or_recover();
+                guard.as_mut().is_some_and(|chats| revoke_preview_in(chats, &chat_id_str, &msg_id_str))
+            };
+            if preview_changed {
+                schedule_chats_updated();
+            }
             // Update local in-memory message to revoked placeholder
             if let Ok(mut msgs_guard) = MESSAGES.lock() {
                 if let Some(ref mut map) = *msgs_guard {
@@ -8128,6 +8137,38 @@ fn replace_deleted_preview(chat_key: &str, id: &str, from_me: bool, replacement:
     let mut guard = CHATS.lock_or_recover();
     let Some(chats) = guard.as_mut() else { return false };
     replace_preview_in(chats, chat_key, id, from_me, replacement)
+}
+
+/// Where the user's own message `id`, just deleted for everyone, is a chat's preview, shows it as
+/// deleted. Looks at `chat_key` first, then at every chat's preview, as `replace_preview_in` does.
+/// True when a preview changed.
+fn revoke_preview_in(chats: &mut HashMap<String, NativeChat>, chat_key: &str, id: &str) -> bool {
+    let shows_it = |chat: &NativeChat| {
+        chat.lastMessage.as_ref().is_some_and(|lm| lm.id == id && lm.isOutgoing && !lm.isRevoked)
+    };
+    let key = if chats.get(chat_key).is_some_and(|c| shows_it(c)) {
+        Some(chat_key.to_string())
+    } else {
+        chats.iter().find(|(_, c)| shows_it(c)).map(|(k, _)| k.clone())
+    };
+    let Some(lm) = key.and_then(|k| chats.get_mut(&k)).and_then(|c| c.lastMessage.as_mut()) else { return false };
+    lm.text = "You deleted this message".to_string();
+    lm.mediaType = "revoked".to_string();
+    lm.isRevoked = true;
+    lm.isEdited = false;
+    lm.caption = None;
+    lm.fileName = None;
+    lm.fileSize = None;
+    lm.mimeType = None;
+    lm.thumbnailBase64 = None;
+    lm.mediaUrl = None;
+    lm.durationSeconds = None;
+    lm.quotedText = None;
+    lm.quotedSender = None;
+    lm.quotedParticipant = None;
+    lm.reactions.clear();
+    lm.reactionDetails = None;
+    true
 }
 
 fn replace_preview_in(
@@ -10309,6 +10350,28 @@ mod tests {
         let chat = &chats[SEND_TEST_CHAT];
         assert_eq!(chat.lastMessage.as_ref().map(|m| m.id.as_str()), Some(older.id.as_str()));
         assert_eq!(chat.lastMessageTimestamp, 100, "the chat moves to its new last message's time");
+    }
+
+    // 2026-12-12: a video deleted for everyone came back as "You: Video" in the chat list after
+    // a restart, because only the message list was updated.
+    #[test]
+    fn deleting_for_everyone_shows_the_preview_as_deleted() {
+        let mut video = test_outgoing(SEND_TEST_ID, 3, 200);
+        video.mediaType = "video".to_string();
+        video.fileName = Some("clip.mp4".to_string());
+        let lid_chat = "123456789012345@lid";
+        let mut chat = test_chat(lid_chat, "Ana", 200);
+        chat.lastMessage = Some(video);
+        let mut chats = HashMap::from([(lid_chat.to_string(), chat)]);
+
+        assert!(revoke_preview_in(&mut chats, SEND_TEST_CHAT, SEND_TEST_ID), "found under the chat's other ID");
+        let chat = &chats[lid_chat];
+        let lm = chat.lastMessage.as_ref().expect("the preview stays, as deleted");
+        assert!(lm.isRevoked);
+        assert_eq!(lm.mediaType, "revoked");
+        assert!(lm.fileName.is_none());
+        assert_eq!(chat.lastMessageTimestamp, 200, "the chat keeps its place");
+        assert!(!revoke_preview_in(&mut chats, SEND_TEST_CHAT, SEND_TEST_ID), "only once");
     }
 
     #[test]
