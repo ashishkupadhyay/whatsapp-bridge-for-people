@@ -680,6 +680,10 @@ struct MediaLimits {
     video: u64,
     audio: u64,
     document: u64,
+    /// Whether WhatsApp has sent its image, video and audio limits. Until it has, the fallbacks
+    /// stand in, and WhatsApp's own limit may be higher. Not part of the payload.
+    #[serde(skip)]
+    from_server: [bool; 3],
 }
 
 impl MediaLimits {
@@ -691,6 +695,31 @@ impl MediaLimits {
             _ => self.document,
         }
     }
+
+    /// Whether the limit for `media_type` is WhatsApp's own. The document limit is fixed.
+    fn is_from_server(&self, media_type: MediaType) -> bool {
+        match media_type {
+            MediaType::Image => self.from_server[0],
+            MediaType::Video => self.from_server[1],
+            MediaType::Audio => self.from_server[2],
+            _ => true,
+        }
+    }
+}
+
+/// UX-CHAT-33's backstop in `wa_send_media`. Over a limit WhatsApp sent: too large, for good. Over
+/// a fallback before WhatsApp has sent its own limit: `WA_ERR_NOT_CONNECTED`, which the app's
+/// outbox tries again with the clock (ADR-P11). Right after a start the outbox sent a 154 MiB
+/// video, interrupted by a crash, before the limits arrived; the 64 MiB fallback refused it, and
+/// it showed as "Not sent" (2b retest 3, 2026-12-12).
+fn check_media_size(len: u64, limit: u64, limit_from_server: bool) -> Result<(), c_int> {
+    if len <= limit {
+        Ok(())
+    } else if limit_from_server {
+        Err(WA_ERR_TOO_LARGE)
+    } else {
+        Err(WA_ERR_NOT_CONNECTED)
+    }
 }
 
 /// Limits used until the server has sent its own (A/B props arrive on every connect). The
@@ -700,10 +729,15 @@ const FALLBACK_IMAGE_LIMIT_MB: i64 = 16;
 const FALLBACK_VIDEO_LIMIT_MB: i64 = 64;
 const FALLBACK_AUDIO_LIMIT_MB: i64 = 16;
 
+/// The server's value in MiB if it is sane.
+fn sane_server_mb(server_mb: Option<i64>) -> Option<i64> {
+    let max_mb = (MAX_UPLOAD_BYTES / (1024 * 1024)) as i64;
+    server_mb.filter(|mb| *mb > 0 && *mb <= max_mb)
+}
+
 /// The server's value in MiB if it sent a sane one, otherwise the fallback, as bytes.
 fn limit_bytes(server_mb: Option<i64>, fallback_mb: i64) -> u64 {
-    let max_mb = (MAX_UPLOAD_BYTES / (1024 * 1024)) as i64;
-    let mb = server_mb.filter(|mb| *mb > 0 && *mb <= max_mb).unwrap_or(fallback_mb);
+    let mb = sane_server_mb(server_mb).unwrap_or(fallback_mb);
     (mb as u64) * 1024 * 1024
 }
 
@@ -724,6 +758,11 @@ async fn media_limits(client: Option<&Client>) -> MediaLimits {
         video: limit_bytes(video, FALLBACK_VIDEO_LIMIT_MB),
         audio: limit_bytes(audio, FALLBACK_AUDIO_LIMIT_MB),
         document: MAX_UPLOAD_BYTES,
+        from_server: [
+            sane_server_mb(image).is_some(),
+            sane_server_mb(video).is_some(),
+            sane_server_mb(audio).is_some(),
+        ],
     }
 }
 
@@ -7310,13 +7349,19 @@ async fn send_media_task(
 
     // UX-CHAT-33: the app checks this when the file is attached; this is the backstop, so a file
     // the server would refuse is never uploaded at all.
-    let limit = media_limits(Some(&client_arc)).await.for_type(target_media_type);
-    if source_len > limit {
-        bridge_log(
-            BRIDGE_LOG_WARNING,
-            &format!("wa_send_media: refused a {source_len} byte {target_media_type:?}, over the {limit} byte limit"),
-        );
-        return Err(WA_ERR_TOO_LARGE);
+    let limits = media_limits(Some(&client_arc)).await;
+    let limit = limits.for_type(target_media_type);
+    if let Err(status) = check_media_size(source_len, limit, limits.is_from_server(target_media_type)) {
+        let detail = if status == WA_ERR_TOO_LARGE {
+            format!("wa_send_media: refused a {source_len} byte {target_media_type:?}, over the {limit} byte limit")
+        } else {
+            format!(
+                "wa_send_media: a {source_len} byte {target_media_type:?} is over the {limit} byte fallback, \
+                 and WhatsApp hasn't sent its own limit yet; try again later"
+            )
+        };
+        bridge_log(BRIDGE_LOG_WARNING, &detail);
+        return Err(status);
     }
 
     let lid_mappings = LID_MAPPINGS.lock_or_recover().clone().unwrap_or_default();
@@ -9556,6 +9601,16 @@ mod tests {
     }
 
     #[test]
+    fn media_size_over_a_fallback_is_tried_again_not_refused() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(check_media_size(10 * MIB, 64 * MIB, false), Ok(()));
+        assert_eq!(check_media_size(64 * MIB, 64 * MIB, true), Ok(()), "at the limit is fine");
+        assert_eq!(check_media_size(200 * MIB, 180 * MIB, true), Err(WA_ERR_TOO_LARGE));
+        // Retest 3: a 154 MiB video right after a start, before WhatsApp's 180 MiB limit arrived.
+        assert_eq!(check_media_size(154 * MIB, 64 * MIB, false), Err(WA_ERR_NOT_CONNECTED));
+    }
+
+    #[test]
     fn media_limits_prefer_sane_server_values() {
         const MIB: u64 = 1024 * 1024;
         assert_eq!(limit_bytes(None, 64), 64 * MIB);
@@ -9573,6 +9628,9 @@ mod tests {
         assert_eq!(limits.document, MAX_UPLOAD_BYTES);
         assert_eq!(limits.for_type(MediaType::Video), limits.video);
         assert_eq!(limits.for_type(MediaType::Document), MAX_UPLOAD_BYTES);
+        assert!(!limits.is_from_server(MediaType::Video), "no client: the fallbacks stand in");
+        assert!(!limits.is_from_server(MediaType::Image));
+        assert!(limits.is_from_server(MediaType::Document), "the document limit is fixed");
         assert_eq!(
             serde_json::to_string(&limits).unwrap(),
             format!(r#"{{"image":{},"video":{},"audio":{},"document":{}}}"#, 16 * MIB, 64 * MIB, 16 * MIB, MAX_UPLOAD_BYTES)
