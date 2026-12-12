@@ -4,7 +4,7 @@ use std::os::raw::c_int;
 use std::sync::{Arc, Mutex};
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
-use whatsapp_rust::download::{DownloadParams, MediaType};
+use whatsapp_rust::download::MediaType;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore_binary::JidExt;
 use whatsapp_rust::serde::{Deserialize, Serialize};
@@ -28,6 +28,8 @@ mod reconnect;
 
 mod uploads;
 
+mod downloads;
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct StoredDownloadParams {
     pub direct_path: String,
@@ -36,6 +38,14 @@ pub struct StoredDownloadParams {
     pub file_enc_sha256: Option<Vec<u8>>,
     pub file_length: u64,
     pub media_type: u8, // 0 = Image, 1 = Video, 2 = Audio, 3 = Document
+    /// Where the message came from, for the re-upload request (plan-02 2d). Entries cached
+    /// before 2d have none and fall back to the chat the app names.
+    #[serde(default)]
+    pub from_me: bool,
+    #[serde(default)]
+    pub participant: Option<String>,
+    #[serde(default)]
+    pub chat_jid: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -2096,22 +2106,15 @@ fn extract_full_media_info(raw_msg: &wa::Message) -> ExtractedMediaInfo {
         let thumb_b64 = img.jpeg_thumbnail.as_ref().filter(|b| !b.is_empty()).map(|bytes| {
             format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
         });
-        let download_params = if let (Some(dp), Some(key), Some(sha)) = (
-            img.direct_path.as_deref().or(img.url.as_deref()),
-            img.media_key.as_ref(),
-            img.file_sha256.as_ref().or(img.file_enc_sha256.as_ref()),
-        ) {
-            Some(StoredDownloadParams {
-                direct_path: dp.to_string(),
-                media_key: Some(key.to_vec()),
-                file_sha256: sha.to_vec(),
-                file_enc_sha256: img.file_enc_sha256.as_ref().map(|v| v.to_vec()),
-                file_length: img.file_length.unwrap_or(0),
-                media_type: 0,
-            })
-        } else {
-            None
-        };
+        let download_params = downloads::stored_params(
+            img.direct_path.as_deref(),
+            img.url.as_deref(),
+            img.media_key.as_deref(),
+            img.file_sha256.as_deref(),
+            img.file_enc_sha256.as_deref(),
+            img.file_length,
+            0,
+        );
         return ExtractedMediaInfo {
             media_type: "image",
             text: desc,
@@ -2134,22 +2137,15 @@ fn extract_full_media_info(raw_msg: &wa::Message) -> ExtractedMediaInfo {
         let thumb_b64 = vid.jpeg_thumbnail.as_ref().filter(|b| !b.is_empty()).map(|bytes| {
             format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
         });
-        let download_params = if let (Some(dp), Some(key), Some(sha)) = (
-            vid.direct_path.as_deref().or(vid.url.as_deref()),
-            vid.media_key.as_ref(),
-            vid.file_sha256.as_ref().or(vid.file_enc_sha256.as_ref()),
-        ) {
-            Some(StoredDownloadParams {
-                direct_path: dp.to_string(),
-                media_key: Some(key.to_vec()),
-                file_sha256: sha.to_vec(),
-                file_enc_sha256: vid.file_enc_sha256.as_ref().map(|v| v.to_vec()),
-                file_length: vid.file_length.unwrap_or(0),
-                media_type: 1,
-            })
-        } else {
-            None
-        };
+        let download_params = downloads::stored_params(
+            vid.direct_path.as_deref(),
+            vid.url.as_deref(),
+            vid.media_key.as_deref(),
+            vid.file_sha256.as_deref(),
+            vid.file_enc_sha256.as_deref(),
+            vid.file_length,
+            1,
+        );
         return ExtractedMediaInfo {
             media_type: "video",
             text: desc,
@@ -2165,22 +2161,15 @@ fn extract_full_media_info(raw_msg: &wa::Message) -> ExtractedMediaInfo {
     if let Some(aud) = msg.audio_message.as_option() {
         let is_voice = aud.ptt.unwrap_or(false);
         let desc = if is_voice { "🎤 Voice message" } else { "🎵 Audio" };
-        let download_params = if let (Some(dp), Some(key), Some(sha)) = (
-            aud.direct_path.as_deref().or(aud.url.as_deref()),
-            aud.media_key.as_ref(),
-            aud.file_sha256.as_ref().or(aud.file_enc_sha256.as_ref()),
-        ) {
-            Some(StoredDownloadParams {
-                direct_path: dp.to_string(),
-                media_key: Some(key.to_vec()),
-                file_sha256: sha.to_vec(),
-                file_enc_sha256: aud.file_enc_sha256.as_ref().map(|v| v.to_vec()),
-                file_length: aud.file_length.unwrap_or(0),
-                media_type: 2,
-            })
-        } else {
-            None
-        };
+        let download_params = downloads::stored_params(
+            aud.direct_path.as_deref(),
+            aud.url.as_deref(),
+            aud.media_key.as_deref(),
+            aud.file_sha256.as_deref(),
+            aud.file_enc_sha256.as_deref(),
+            aud.file_length,
+            2,
+        );
         return ExtractedMediaInfo {
             media_type: "audio",
             text: desc.to_string(),
@@ -2200,22 +2189,15 @@ fn extract_full_media_info(raw_msg: &wa::Message) -> ExtractedMediaInfo {
         let thumb_b64 = doc.jpeg_thumbnail.as_ref().filter(|b| !b.is_empty()).map(|bytes| {
             format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
         });
-        let download_params = if let (Some(dp), Some(key), Some(sha)) = (
-            doc.direct_path.as_deref().or(doc.url.as_deref()),
-            doc.media_key.as_ref(),
-            doc.file_sha256.as_ref().or(doc.file_enc_sha256.as_ref()),
-        ) {
-            Some(StoredDownloadParams {
-                direct_path: dp.to_string(),
-                media_key: Some(key.to_vec()),
-                file_sha256: sha.to_vec(),
-                file_enc_sha256: doc.file_enc_sha256.as_ref().map(|v| v.to_vec()),
-                file_length: doc.file_length.unwrap_or(0),
-                media_type: 3,
-            })
-        } else {
-            None
-        };
+        let download_params = downloads::stored_params(
+            doc.direct_path.as_deref(),
+            doc.url.as_deref(),
+            doc.media_key.as_deref(),
+            doc.file_sha256.as_deref(),
+            doc.file_enc_sha256.as_deref(),
+            doc.file_length,
+            3,
+        );
         return ExtractedMediaInfo {
             media_type: "document",
             text: desc,
@@ -3430,7 +3412,13 @@ fn process_single_conversation(
                 continue;
             }
 
+            if let Some(line) = downloads::note_media(extracted.media_type, extracted.download_params.is_some(), extracted.thumbnail_base64.is_some()) {
+                bridge_log(BRIDGE_LOG_INFO, &format!("History sync: {line}"));
+            }
             if let Some(dp) = extracted.download_params {
+                // The chat and sender as WhatsApp knows them, for a re-upload request.
+                let participant = (is_group && !from_me && raw_sender_id != "peer").then_some(raw_sender_id.as_str());
+                let dp = dp.with_origin(&raw_chat_id, from_me, participant);
                 let mut mp_guard = MEDIA_PARAMS.lock_or_recover();
                 let mp = mp_guard.get_or_insert_with(HashMap::new);
                 mp.insert(msg_id.clone(), dp);
@@ -3775,6 +3763,7 @@ pub extern "C" fn wa_clear_session(db_path: *const c_char) -> c_int {
     PENDING_SENDS.lock_or_recover().clear();
     // Uploads stop and kept encrypted files go; the folder itself is deleted below.
     uploads::stop_all();
+    downloads::stop_all();
     reset_chat_delta();
 
     PIC_RATE_LIMIT_UNTIL.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -5343,7 +5332,15 @@ pub extern "C" fn wa_authenticate_qr(
                             return;
                         }
 
+                        if let Some(line) = downloads::note_media(extracted.media_type, extracted.download_params.is_some(), extracted.thumbnail_base64.is_some()) {
+                            bridge_log(BRIDGE_LOG_INFO, &line);
+                        }
                         if let Some(dp) = extracted.download_params {
+                            // The chat and sender as WhatsApp knows them, for a re-upload request.
+                            let source = &ctx.info.source;
+                            let sender = source.sender.to_string();
+                            let participant = (source.is_group && !source.is_from_me).then_some(sender.as_str());
+                            let dp = dp.with_origin(&source.chat.to_string(), source.is_from_me, participant);
                             let mut mp_guard = MEDIA_PARAMS.lock_or_recover();
                             let mp = mp_guard.get_or_insert_with(HashMap::new);
                             mp.insert(ctx.info.id.to_string(), dp);
@@ -7694,39 +7691,6 @@ pub extern "C" fn wa_cancel_upload(message_id: *const c_char) -> c_int {
     })
 }
 
-struct ProgressFile {
-    file: std::fs::File,
-    msg_id: String,
-    total_len: u64,
-    written: u64,
-}
-
-impl std::io::Write for ProgressFile {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = self.file.write(buf)?;
-        self.written += n as u64;
-        // Coalesced on the event stream: C# sees at most one update per batch.
-        events::push_download_progress(&self.msg_id, self.written as i64, self.total_len as i64);
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.file.flush()
-    }
-}
-
-impl std::io::Seek for ProgressFile {
-    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
-        self.file.seek(pos)
-    }
-}
-
-impl whatsapp_rust::wacore::download::DownloadWriter for ProgressFile {
-    fn truncate(&mut self, len: u64) -> std::io::Result<()> {
-        self.file.set_len(len)
-    }
-}
-
 /// Downloads a received attachment to `output_path`. Async command; the
 /// completion payload is the path written. Progress is reported as
 /// `downloadProgress` events.
@@ -7773,30 +7737,11 @@ async fn download_media_task(
         }
     }
 
-    let params = {
-        let guard = MEDIA_PARAMS.lock_or_recover();
-        match guard.as_ref().and_then(|m| m.get(&msg_id_str)).cloned() {
-            Some(p) => p,
-            None => {
-                bridge_log(BRIDGE_LOG_WARNING, "wa_download_media: no download parameters for this message");
-                return Err(WA_ERR_NOT_FOUND);
-            }
-        }
-    };
-
-    let media_type = match params.media_type {
-        0 => MediaType::Image,
-        1 => MediaType::Video,
-        2 => MediaType::Audio,
-        _ => MediaType::Document,
-    };
-    let dl_params = DownloadParams {
-        direct_path: params.direct_path,
-        media_key: params.media_key,
-        file_sha256: params.file_sha256,
-        file_enc_sha256: params.file_enc_sha256,
-        file_length: params.file_length,
-        media_type,
+    // The lock is released before logging: the log goes through a C# callback (ARCH-FFI-15).
+    let params = MEDIA_PARAMS.lock_or_recover().as_ref().and_then(|m| m.get(&msg_id_str)).cloned();
+    let Some(params) = params else {
+        bridge_log(BRIDGE_LOG_WARNING, "wa_download_media: no download parameters for this message");
+        return Err(WA_ERR_NOT_FOUND);
     };
 
     // Ensure parent directory exists
@@ -7804,108 +7749,50 @@ async fn download_media_task(
         let _ = tokio::fs::create_dir_all(parent).await;
     }
 
-    let file = match create_std_file(&out_path_str).await {
-        Ok(f) => f,
-        Err(_) => {
+    let outcome = match download_attempt(&client_arc, &params, &msg_id_str, &out_path_str).await {
+        Ok(()) => Ok(()),
+        // A sign-out or quit: no re-upload request.
+        Err(downloads::AttemptFailure::Shutdown) => Err(WA_ERR_CANCELLED),
+        Err(downloads::AttemptFailure::Io) => {
             bridge_log(BRIDGE_LOG_WARNING, "wa_download_media: could not create the target file");
-            return Err(WA_ERR_IO);
+            Err(WA_ERR_IO)
         }
-    };
-
-    let writer = ProgressFile {
-        file,
-        msg_id: msg_id_str.clone(),
-        total_len: dl_params.file_length,
-        written: 0,
-    };
-
-    let download_res = tokio::time::timeout(
-        std::time::Duration::from_secs(90),
-        client_arc.download_from_params_to_writer(&dl_params, writer),
-    )
-    .await;
-
-    let download_success = match download_res {
-        Ok(Ok(mut final_writer)) => {
-            use std::io::Write;
-            let _ = final_writer.flush();
-            true
-        }
-        Ok(Err(_)) => {
-            bridge_log(BRIDGE_LOG_WARNING, "wa_download_media: download failed; asking the sender's phone to re-upload");
-            false
-        }
-        Err(_) => {
-            bridge_log(BRIDGE_LOG_WARNING, "wa_download_media: download timed out; asking the sender's phone to re-upload");
-            false
-        }
-    };
-
-    if !download_success {
-        let mut reupload_succeeded = false;
-        if let Some(ref mkey) = dl_params.media_key {
-            let clean_chat_id = chat_id_str.strip_prefix("wa_").unwrap_or(&chat_id_str);
-            let jid_res: Result<Jid, _> = clean_chat_id.parse();
-            if let Ok(target_jid) = jid_res {
-                let req = whatsapp_rust::features::MediaReuploadRequest {
-                    msg_id: &msg_id_str,
-                    chat_jid: &target_jid,
-                    media_key: mkey,
-                    is_from_me: false,
-                    participant: None,
-                };
-                let reupload_res = tokio::time::timeout(
-                    std::time::Duration::from_secs(15),
-                    client_arc.media_reupload().request(&req),
-                )
-                .await;
-
-                if let Ok(Ok(whatsapp_rust::wacore::media_retry::MediaRetryResult::Success { direct_path })) = reupload_res {
-                    let fresh_dl_params = DownloadParams {
-                        direct_path: direct_path.clone(),
-                        media_key: dl_params.media_key,
-                        file_sha256: dl_params.file_sha256,
-                        file_enc_sha256: dl_params.file_enc_sha256,
-                        file_length: dl_params.file_length,
-                        media_type: dl_params.media_type,
-                    };
-
-                    // Update stored MEDIA_PARAMS
-                    if let Ok(mut g) = MEDIA_PARAMS.lock() {
-                        if let Some(map) = g.as_mut() {
-                            if let Some(p) = map.get_mut(&msg_id_str) {
-                                p.direct_path = direct_path;
-                            }
-                        }
+        Err(first) => {
+            // The link may have expired: ask the sender's phone to upload it again.
+            bridge_log(
+                BRIDGE_LOG_WARNING,
+                &format!("wa_download_media: {}; asking the sender's phone to upload it again", first.describe()),
+            );
+            match request_reupload(&client_arc, &params, &chat_id_str, &msg_id_str).await {
+                downloads::Reupload::NewPath(direct_path) => {
+                    if let Some(p) = MEDIA_PARAMS.lock_or_recover().as_mut().and_then(|m| m.get_mut(&msg_id_str)) {
+                        p.direct_path = direct_path.clone();
                     }
-
-                    if let Ok(file) = create_std_file(&out_path_str).await {
-                        let retry_writer = ProgressFile {
-                            file,
-                            msg_id: msg_id_str.clone(),
-                            total_len: fresh_dl_params.file_length,
-                            written: 0,
-                        };
-                        let retry_dl_res = tokio::time::timeout(
-                            std::time::Duration::from_secs(90),
-                            client_arc.download_from_params_to_writer(&fresh_dl_params, retry_writer),
-                        )
-                        .await;
-
-                        if let Ok(Ok(mut retry_final)) = retry_dl_res {
-                            use std::io::Write;
-                            let _ = retry_final.flush();
-                            reupload_succeeded = true;
+                    let fresh = StoredDownloadParams { direct_path, ..params.clone() };
+                    match download_attempt(&client_arc, &fresh, &msg_id_str, &out_path_str).await {
+                        Ok(()) => Ok(()),
+                        Err(again) => {
+                            bridge_log(
+                                BRIDGE_LOG_WARNING,
+                                &format!("wa_download_media: the phone uploaded it again, but {}", again.describe()),
+                            );
+                            Err(again.status())
                         }
                     }
                 }
+                downloads::Reupload::Gone => {
+                    bridge_log(BRIDGE_LOG_WARNING, "wa_download_media: the sender's phone no longer has the file");
+                    Err(WA_ERR_NOT_FOUND)
+                }
+                // request_reupload logged why.
+                downloads::Reupload::Failed => Err(first.status()),
             }
         }
+    };
 
-        if !reupload_succeeded {
-            let _ = tokio::fs::remove_file(&out_path_str).await;
-            return Err(WA_ERR_REMOTE);
-        }
+    if let Err(status) = outcome {
+        let _ = tokio::fs::remove_file(&out_path_str).await;
+        return Err(status);
     }
 
     // Update in-memory message mediaUrl
@@ -7923,6 +7810,110 @@ async fn download_media_task(
     }
 
     Ok(out_path_str)
+}
+
+/// One download into `out_path`, stopped when no byte has moved for 30 s (plan-02 2d).
+async fn download_attempt(
+    client: &Client,
+    params: &StoredDownloadParams,
+    msg_id: &str,
+    out_path: &str,
+) -> Result<(), downloads::AttemptFailure> {
+    use whatsapp_rust::ErrorChainExt;
+    let file = create_std_file(out_path).await.map_err(|_| downloads::AttemptFailure::Io)?;
+    let watch = downloads::DownloadWatch::new();
+    let writer = downloads::ProgressFile::new(file, msg_id, params.file_length, Arc::clone(&watch));
+    match downloads::watch(&watch, client.download_to_writer(params, writer)).await? {
+        Ok(mut written) => {
+            use std::io::Write;
+            let _ = written.flush();
+            Ok(())
+        }
+        // The writer refuses bytes once the watch stopped it, so the download ends with an error.
+        Err(_) if watch.is_stopped() => Err(downloads::AttemptFailure::Stalled),
+        Err(e) => {
+            // The media server's HTTP status only (404 or 410 = the link expired); never the URL.
+            let answer = match e.http_status() {
+                Some(status) => format!("the media server answered {status}"),
+                None => "no answer from the media server".to_string(),
+            };
+            bridge_log(BRIDGE_LOG_WARNING, &format!("wa_download_media: {answer}"));
+            Err(downloads::AttemptFailure::Failed)
+        }
+    }
+}
+
+/// Asks the sender's phone to upload the file again (plan-02 2d), naming the chat, sender and
+/// from-me flag as WhatsApp knows them.
+///
+/// Built here from the library's parts instead of `client.media_reupload()`, which addresses
+/// the request to this PC's own device (`to` = the account JID with this device's number).
+/// WhatsApp Web, whatsmeow and the library's own history-sync request send it to the account
+/// (`to_non_ad`), and in the 2d retest no request of ours was ever answered, not even with
+/// "not found" for a photo the phone no longer has.
+async fn request_reupload(client: &Client, params: &StoredDownloadParams, chat_id: &str, msg_id: &str) -> downloads::Reupload {
+    use whatsapp_rust::wacore::media_retry::{
+        build_media_retry_receipt, encrypt_media_retry_receipt, parse_media_retry_notification,
+    };
+    let Some(key) = params.media_key.as_deref() else { return downloads::Reupload::Failed };
+    let Some(own) = client.pn().map(|j| j.to_non_ad()) else { return downloads::Reupload::Failed };
+    let own_text = own.to_string();
+
+    // The bridge's copy of the message, for entries cached before 2d (no origin stored).
+    let kept = if params.chat_jid.is_none() {
+        let key = chat_id.strip_prefix("wa_").unwrap_or(chat_id);
+        MESSAGES.lock_or_recover().as_ref().and_then(|map| {
+            map.get(key)
+                .and_then(|list| list.iter().find(|m| m.id == msg_id))
+                .map(|m| (m.isOutgoing, m.senderId.clone()))
+        })
+    } else {
+        None
+    };
+    let origin = downloads::reupload_origin(
+        params,
+        chat_id,
+        kept.as_ref().map(|(out, sender)| (*out, sender.as_str())),
+        Some(&own_text),
+    );
+    let Ok(chat_jid) = origin.chat.parse::<Jid>() else {
+        bridge_log(BRIDGE_LOG_WARNING, "wa_download_media: the chat ID isn't a JID; no re-upload request");
+        return downloads::Reupload::Failed;
+    };
+    let participant: Option<Jid> = origin.participant.as_deref().and_then(|p| p.parse::<Jid>().ok()).map(|j| j.to_non_ad());
+    let Ok((ciphertext, iv)) = encrypt_media_retry_receipt(key, msg_id) else { return downloads::Reupload::Failed };
+
+    // Registered before sending, so an early answer isn't missed.
+    let waiter = client.wait_for_node(
+        whatsapp_rust::NodeFilter::tag("notification").attr("type", "mediaretry").attr("id", msg_id),
+    );
+    let receipt = build_media_retry_receipt(&own, msg_id, &chat_jid, origin.from_me, participant.as_ref(), &ciphertext, &iv);
+    if client.send_node(receipt).await.is_err() {
+        bridge_log(BRIDGE_LOG_WARNING, "wa_download_media: the re-upload request couldn't be sent");
+        return downloads::Reupload::Failed;
+    }
+    // Kinds only (SEC-LOG-01): whether it was a group and the user's own message.
+    let kind = format!(
+        "{}{}",
+        if chat_jid.to_string().ends_with("@g.us") { "group" } else { "direct chat" },
+        if origin.from_me { ", own message" } else { "" }
+    );
+    match tokio::time::timeout(downloads::REUPLOAD_TIMEOUT, waiter).await {
+        Ok(Ok(node)) => match parse_media_retry_notification(&node.get(), key) {
+            Ok(answer) => {
+                bridge_log(BRIDGE_LOG_INFO, &format!("wa_download_media: the phone answered the re-upload request ({kind}): {}", downloads::describe_reupload(&answer)));
+                downloads::classify_reupload(Some(answer))
+            }
+            Err(_) => {
+                bridge_log(BRIDGE_LOG_WARNING, &format!("wa_download_media: the phone's answer ({kind}) couldn't be read"));
+                downloads::Reupload::Failed
+            }
+        },
+        _ => {
+            bridge_log(BRIDGE_LOG_WARNING, &format!("wa_download_media: no answer to the re-upload request in 35 s ({kind})"));
+            downloads::Reupload::Failed
+        }
+    }
 }
 
 /// Creates (or truncates) a file without blocking a runtime worker thread.
@@ -9044,6 +9035,7 @@ pub extern "C" fn wa_destroy_client(client_ptr: *mut c_void) {
         // Uploads in flight stop at their next read, so their blocking threads don't keep the
         // runtime's shutdown waiting (plan-02 stage 2b).
         uploads::stop_all();
+        downloads::stop_all();
 
         // SAFETY: `client_ptr` came from `wa_create_client` (Box::into_raw) and
         // C# passes it here exactly once, after every other call has returned.
