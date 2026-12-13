@@ -7832,10 +7832,15 @@ async fn download_attempt(
         // The writer refuses bytes once the watch stopped it, so the download ends with an error.
         Err(_) if watch.is_stopped() => Err(downloads::AttemptFailure::Stalled),
         Err(e) => {
-            // The media server's HTTP status only (404 or 410 = the link expired); never the URL.
+            // The media server's HTTP status (404 or 410 = the link expired), or why the file was
+            // refused and how much of it had arrived; never the URL.
             let answer = match e.http_status() {
                 Some(status) => format!("the media server answered {status}"),
-                None => "no answer from the media server".to_string(),
+                None => {
+                    let got = watch.most_written();
+                    let share = if params.file_length > 0 { got.saturating_mul(100) / params.file_length } else { 0 };
+                    format!("{} ({share}% of the file had arrived)", downloads::failure_detail(e.as_ref()))
+                }
             };
             bridge_log(BRIDGE_LOG_WARNING, &format!("wa_download_media: {answer}"));
             Err(downloads::AttemptFailure::Failed)

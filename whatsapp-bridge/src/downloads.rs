@@ -50,6 +50,8 @@ pub(crate) struct DownloadWatch {
     /// Milliseconds after `started` when a byte was last written.
     last_activity_ms: AtomicU64,
     stopped: AtomicBool,
+    /// The most bytes written before the library started the file again, for the log.
+    most_written: AtomicU64,
 }
 
 impl DownloadWatch {
@@ -59,6 +61,7 @@ impl DownloadWatch {
             generation: GENERATION.load(Ordering::SeqCst),
             last_activity_ms: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
+            most_written: AtomicU64::new(0),
         })
     }
 
@@ -74,6 +77,14 @@ impl DownloadWatch {
     fn idle_for(&self, now: Instant) -> Duration {
         let last = self.last_activity_ms.load(Ordering::Relaxed);
         Duration::from_millis(self.elapsed_ms(now).saturating_sub(last))
+    }
+
+    pub(crate) fn note_written(&self, total: u64) {
+        self.most_written.fetch_max(total, Ordering::Relaxed);
+    }
+
+    pub(crate) fn most_written(&self) -> u64 {
+        self.most_written.load(Ordering::Relaxed)
     }
 
     /// True once stalled, or after a sign-out or quit.
@@ -122,6 +133,45 @@ impl AttemptFailure {
     }
 }
 
+/// Why the library's download failed, in words with no URL, hash or path (SEC-LOG-01). The
+/// library tries each media host in turn and starts the file again for each, so this is the
+/// last host's reason (2d retest 2: every host failed after the file had nearly all arrived).
+pub(crate) fn failure_detail(e: &(dyn std::error::Error + 'static)) -> &'static str {
+    use whatsapp_rust::wacore::download::MediaDecryptionError as D;
+    for cause in std::iter::successors(Some(e), |c| c.source()) {
+        if let Some(d) = cause.downcast_ref::<D>() {
+            return match d {
+                D::EncryptedSha256Mismatch => "the encrypted file's hash didn't match",
+                D::PlaintextSha256Mismatch => "the decrypted file's hash didn't match",
+                D::InvalidMac => "the file's MAC didn't match",
+                D::PayloadTooShort => "the file was too short",
+                _ => "the file couldn't be decrypted",
+            };
+        }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            return match io.kind() {
+                std::io::ErrorKind::TimedOut => "reading timed out",
+                std::io::ErrorKind::UnexpectedEof => "the connection ended early",
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted => "the connection was reset",
+                _ => "a read or write failed",
+            };
+        }
+    }
+    // Plain-text errors from the library's decryptor; compared, never logged.
+    let text = e.to_string();
+    if text.contains("MAC mismatch") {
+        "the file's MAC didn't match"
+    } else if text.contains("Invalid final media size") {
+        "the file's size didn't fit"
+    } else if text.contains("PKCS7") {
+        "the file's padding was wrong"
+    } else if text.contains("SHA-256 mismatch") {
+        "the decrypted file's hash didn't match"
+    } else {
+        "another error"
+    }
+}
+
 /// Awaits `fut` until it finishes, the download stalls or a sign-out stops it.
 pub(crate) async fn watch<F: std::future::Future>(watch: &DownloadWatch, fut: F) -> Result<F::Output, AttemptFailure> {
     tokio::pin!(fut);
@@ -167,6 +217,7 @@ impl Write for ProgressFile {
             self.watch.note_activity();
         }
         self.written += n as u64;
+        self.watch.note_written(self.written);
         // Coalesced on the event stream: C# sees at most one update per batch.
         crate::events::push_download_progress(&self.msg_id, self.written as i64, self.total_len as i64);
         Ok(n)
