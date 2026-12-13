@@ -7744,12 +7744,23 @@ async fn download_media_task(
         return Err(WA_ERR_NOT_FOUND);
     };
 
+    // One download per message at a time: a second one would write the same file.
+    let Some(_in_flight) = downloads::InFlight::claim(&msg_id_str) else {
+        bridge_log(BRIDGE_LOG_WARNING, "wa_download_media: this file is already downloading");
+        return Err(WA_ERR_BUSY);
+    };
+
     // Ensure parent directory exists
     if let Some(parent) = std::path::Path::new(&out_path_str).parent() {
         let _ = tokio::fs::create_dir_all(parent).await;
     }
 
-    let outcome = match download_attempt(&client_arc, &params, &msg_id_str, &out_path_str).await {
+    // The bytes go to "<target>.part" and are renamed into place once the file checks out, so a
+    // file at the target path is always a finished one. Before, a half-written file there was
+    // taken as finished by a second request, and the bubble showed an empty photo with no
+    // download button (2d retest 3, 2026-12-13).
+    let part_path = downloads::part_path(&out_path_str);
+    let outcome = match download_attempt(&client_arc, &params, &msg_id_str, &part_path).await {
         Ok(()) => Ok(()),
         // A sign-out or quit: no re-upload request.
         Err(downloads::AttemptFailure::Shutdown) => Err(WA_ERR_CANCELLED),
@@ -7769,7 +7780,7 @@ async fn download_media_task(
                         p.direct_path = direct_path.clone();
                     }
                     let fresh = StoredDownloadParams { direct_path, ..params.clone() };
-                    match download_attempt(&client_arc, &fresh, &msg_id_str, &out_path_str).await {
+                    match download_attempt(&client_arc, &fresh, &msg_id_str, &part_path).await {
                         Ok(()) => Ok(()),
                         Err(again) => {
                             bridge_log(
@@ -7784,6 +7795,8 @@ async fn download_media_task(
                     bridge_log(BRIDGE_LOG_WARNING, "wa_download_media: the sender's phone no longer has the file");
                     Err(WA_ERR_NOT_FOUND)
                 }
+                // The phone is off or offline: the app says so (UX-CHAT-34, retest 3).
+                downloads::Reupload::NoAnswer => Err(WA_ERR_TIMEOUT),
                 // request_reupload logged why.
                 downloads::Reupload::Failed => Err(first.status()),
             }
@@ -7791,8 +7804,13 @@ async fn download_media_task(
     };
 
     if let Err(status) = outcome {
-        let _ = tokio::fs::remove_file(&out_path_str).await;
+        let _ = tokio::fs::remove_file(&part_path).await;
         return Err(status);
+    }
+    if tokio::fs::rename(&part_path, &out_path_str).await.is_err() {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        bridge_log(BRIDGE_LOG_WARNING, "wa_download_media: could not move the finished file into place");
+        return Err(WA_ERR_IO);
     }
 
     // Update in-memory message mediaUrl
@@ -7843,9 +7861,73 @@ async fn download_attempt(
                 }
             };
             bridge_log(BRIDGE_LOG_WARNING, &format!("wa_download_media: {answer}"));
+            if downloads::is_mac_failure(e.as_ref()) && check_after_mac_failure(client, params, out_path).await {
+                return Ok(());
+            }
             Err(downloads::AttemptFailure::Failed)
         }
     }
+}
+
+/// After a MAC failure (2d retest 3: every file the phone sent again arrived whole and failed
+/// its MAC), downloads the encrypted file as it is and checks it against the message's encrypted
+/// hash. That says which side is wrong: the same hash means the server has the original file and
+/// the key or media type the bridge used can't open it; a different hash means the server's file
+/// isn't the one the message describes. If the original opens with another media type's key, it
+/// is written to `out_path` and the download succeeds. Files over 64 MB are not checked (held in
+/// memory). Logs kinds only, never hashes, keys or paths (SEC-LOG-01).
+async fn check_after_mac_failure(client: &Client, params: &StoredDownloadParams, out_path: &str) -> bool {
+    use whatsapp_rust::wacore::download::DownloadUtils;
+    const MAX_CHECKED: u64 = 64 * 1024 * 1024;
+    if params.file_length > MAX_CHECKED {
+        return false;
+    }
+    let Some(key) = params.media_key.as_deref() else { return false };
+    let Some(enc) = params.file_enc_sha256.as_deref() else { return false };
+    let raw = downloads::RawCiphertext(params);
+    let fetched = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        client.download_to_writer(&raw, std::io::Cursor::new(Vec::new())),
+    )
+    .await;
+    let bytes = match fetched {
+        Ok(Ok(cursor)) => cursor.into_inner(),
+        Ok(Err(e)) => {
+            let why = if e.to_string().contains("SHA-256 mismatch") {
+                "the server's file isn't the one the message describes (its encrypted hash differs)"
+            } else {
+                downloads::failure_detail(e.as_ref())
+            };
+            bridge_log(BRIDGE_LOG_WARNING, &format!("wa_download_media: check after the MAC failure: {why}"));
+            return false;
+        }
+        Err(_) => {
+            bridge_log(BRIDGE_LOG_WARNING, "wa_download_media: check after the MAC failure: no answer in 60 s");
+            return false;
+        }
+    };
+    let stored = downloads::media_type_name(params.media_type);
+    let plain = whatsapp_rust::wacore::download::Downloadable::file_sha256(params);
+    for (name, kind) in downloads::KEY_TYPES {
+        let mut out = Vec::with_capacity(bytes.len());
+        if DownloadUtils::decrypt_stream_to_writer_with_hashes(&bytes[..], key, *kind, Some(enc), plain, &mut out).is_ok() {
+            if *name == stored {
+                // The bytes the library refused open now: the failure was in transit.
+                bridge_log(BRIDGE_LOG_WARNING, "wa_download_media: check after the MAC failure: the original file opens; the first copy was damaged in transit");
+            } else {
+                bridge_log(
+                    BRIDGE_LOG_WARNING,
+                    &format!("wa_download_media: check after the MAC failure: the original file opens as {name}, not as the stored {stored}"),
+                );
+            }
+            return tokio::fs::write(out_path, &out).await.is_ok();
+        }
+    }
+    bridge_log(
+        BRIDGE_LOG_WARNING,
+        &format!("wa_download_media: check after the MAC failure: the server has the original file ({} bytes), but the stored key opens it as no media type", bytes.len()),
+    );
+    false
 }
 
 /// Asks the sender's phone to upload the file again (plan-02 2d), naming the chat, sender and
@@ -7914,9 +7996,13 @@ async fn request_reupload(client: &Client, params: &StoredDownloadParams, chat_i
                 downloads::Reupload::Failed
             }
         },
-        _ => {
-            bridge_log(BRIDGE_LOG_WARNING, &format!("wa_download_media: no answer to the re-upload request in 35 s ({kind})"));
+        Ok(Err(_)) => {
+            bridge_log(BRIDGE_LOG_WARNING, &format!("wa_download_media: stopped waiting for the phone's answer ({kind})"));
             downloads::Reupload::Failed
+        }
+        Err(_) => {
+            bridge_log(BRIDGE_LOG_WARNING, &format!("wa_download_media: no answer to the re-upload request in 35 s ({kind})"));
+            downloads::Reupload::NoAnswer
         }
     }
 }

@@ -38,6 +38,35 @@ pub(crate) const REUPLOAD_TIMEOUT: Duration = Duration::from_secs(35);
 /// Bumped by `stop_all` (sign-out, quit): every download started before it stops.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
+/// Messages whose file is downloading now.
+static IN_FLIGHT: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+
+/// A message's claim on its download; dropping it (on every return path) frees the message.
+pub(crate) struct InFlight(String);
+
+impl InFlight {
+    /// None when the same message is already downloading: both would write the same file.
+    pub(crate) fn claim(message_id: &str) -> Option<Self> {
+        let mut guard = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get_or_insert_with(Default::default).insert(message_id.to_string()).then(|| Self(message_id.to_string()))
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let mut guard = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(set) = guard.as_mut() {
+            set.remove(&self.0);
+        }
+    }
+}
+
+/// Where a download writes until the file checks out: "<target>.part", in the same folder, so
+/// the rename into place is one step on the same volume.
+pub(crate) fn part_path(target: &str) -> String {
+    format!("{target}.part")
+}
+
 /// Stops every running download (sign-out, quit). Returns at once.
 pub(crate) fn stop_all() {
     GENERATION.fetch_add(1, Ordering::SeqCst);
@@ -113,10 +142,12 @@ pub(crate) enum AttemptFailure {
 
 impl AttemptFailure {
     /// The status the app gets when nothing else worked. Only `WA_ERR_NOT_FOUND` means "gone";
-    /// everything here can work on another try.
+    /// everything here can work on another try. A stall is `WA_ERR_NETWORK`: for a download,
+    /// `WA_ERR_TIMEOUT` means only that the phone didn't answer the re-upload request
+    /// (`Reupload::NoAnswer`), which the app tells the user (2d retest 3).
     pub(crate) fn status(self) -> std::ffi::c_int {
         match self {
-            AttemptFailure::Stalled => crate::WA_ERR_TIMEOUT,
+            AttemptFailure::Stalled => crate::WA_ERR_NETWORK,
             AttemptFailure::Shutdown => crate::WA_ERR_CANCELLED,
             AttemptFailure::Failed => crate::WA_ERR_NETWORK,
             AttemptFailure::Io => crate::WA_ERR_IO,
@@ -169,6 +200,59 @@ pub(crate) fn failure_detail(e: &(dyn std::error::Error + 'static)) -> &'static 
         "the decrypted file's hash didn't match"
     } else {
         "another error"
+    }
+}
+
+pub(crate) fn is_mac_failure(e: &(dyn std::error::Error + 'static)) -> bool {
+    failure_detail(e) == "the file's MAC didn't match"
+}
+
+/// The media types whose keys `check_after_mac_failure` tries, by name. A sticker uses the
+/// image keys.
+pub(crate) const KEY_TYPES: &[(&str, MediaType)] = &[
+    ("photo", MediaType::Image),
+    ("video", MediaType::Video),
+    ("audio", MediaType::Audio),
+    ("document", MediaType::Document),
+];
+
+pub(crate) fn media_type_name(stored: u8) -> &'static str {
+    match stored {
+        0 => "photo",
+        1 => "video",
+        2 => "audio",
+        _ => "document",
+    }
+}
+
+/// A stored download read as unencrypted: the library then hands over the encrypted file as it
+/// is and checks it against the encrypted hash, which is the plain hash it sees here (the URL
+/// token is the same hash either way).
+pub(crate) struct RawCiphertext<'a>(pub &'a StoredDownloadParams);
+
+impl Downloadable for RawCiphertext<'_> {
+    fn direct_path(&self) -> Option<&str> {
+        self.0.direct_path()
+    }
+
+    fn media_key(&self) -> Option<&[u8]> {
+        None
+    }
+
+    fn file_enc_sha256(&self) -> Option<&[u8]> {
+        self.0.file_enc_sha256.as_deref()
+    }
+
+    fn file_sha256(&self) -> Option<&[u8]> {
+        self.0.file_enc_sha256.as_deref()
+    }
+
+    fn file_length(&self) -> Option<u64> {
+        None
+    }
+
+    fn app_info(&self) -> MediaType {
+        self.0.app_info()
     }
 }
 
@@ -383,7 +467,10 @@ pub(crate) enum Reupload {
     NewPath(String),
     /// It doesn't have the file any more: nothing will bring it back.
     Gone,
-    /// No answer, or an error: another try later may work.
+    /// No answer in `REUPLOAD_TIMEOUT`: the phone is most likely off or offline
+    /// (`WA_ERR_TIMEOUT`, so the app can say so).
+    NoAnswer,
+    /// An error: another try later may work.
     Failed,
 }
 
@@ -559,6 +646,45 @@ mod tests {
     }
 
     #[test]
+    fn a_message_downloads_once_at_a_time() {
+        let first = InFlight::claim("in-flight-test").expect("the first claim");
+        assert!(InFlight::claim("in-flight-test").is_none(), "a second download of the same file waits its turn");
+        assert!(InFlight::claim("in-flight-other").is_some(), "another message is free");
+        drop(first);
+        assert!(InFlight::claim("in-flight-test").is_some(), "free again once the first ends");
+    }
+
+    #[test]
+    fn the_file_is_written_beside_its_target_until_it_checks_out() {
+        assert_eq!(part_path(r"C:\Media\ID\IMG_ID.jpg"), r"C:\Media\ID\IMG_ID.jpg.part");
+    }
+
+    #[test]
+    fn the_raw_check_reads_the_file_unencrypted_against_its_encrypted_hash() {
+        let p = params_without_origin();
+        let raw = RawCiphertext(&p);
+        assert!(!raw.is_encrypted());
+        assert_eq!(raw.file_sha256(), Some(&[3u8; 32][..]));
+        assert_eq!(raw.direct_path(), Some("/v/p"));
+    }
+
+    #[test]
+    fn a_wrong_media_type_key_fails_the_mac_and_the_right_one_opens_it() {
+        use whatsapp_rust::wacore::download::DownloadUtils;
+        // Encrypt a small "document" with the library's own upload code, then open it.
+        let plain = b"not a real document, just test bytes".to_vec();
+        let enc = whatsapp_rust::wacore::upload::encrypt_media(&plain, MediaType::Document).unwrap();
+        let mut out = Vec::new();
+        let wrong = DownloadUtils::decrypt_stream_to_writer(&enc.data_to_upload[..], &enc.media_key, MediaType::Image, &mut out).unwrap_err();
+        assert!(is_mac_failure(wrong.as_ref()));
+        let opened = KEY_TYPES.iter().find(|(_, kind)| {
+            let mut out = Vec::new();
+            DownloadUtils::decrypt_stream_to_writer(&enc.data_to_upload[..], &enc.media_key, *kind, &mut out).is_ok() && out == plain
+        });
+        assert_eq!(opened.map(|(name, _)| *name), Some("document"));
+    }
+
+    #[test]
     fn only_not_found_means_the_file_is_gone() {
         assert_eq!(
             classify_reupload(Some(MediaRetryResult::Success { direct_path: "/v/new".into() })),
@@ -567,15 +693,16 @@ mod tests {
         assert_eq!(classify_reupload(Some(MediaRetryResult::NotFound)), Reupload::Gone);
         assert_eq!(classify_reupload(Some(MediaRetryResult::GeneralError)), Reupload::Failed);
         assert_eq!(classify_reupload(Some(MediaRetryResult::DecryptionError)), Reupload::Failed);
-        assert_eq!(classify_reupload(None), Reupload::Failed, "no answer in time");
+        assert_eq!(classify_reupload(None), Reupload::Failed, "an answer that couldn't be read");
     }
 
     #[test]
     fn failures_other_than_gone_can_be_tried_again() {
-        assert_eq!(AttemptFailure::Stalled.status(), crate::WA_ERR_TIMEOUT);
+        assert_eq!(AttemptFailure::Stalled.status(), crate::WA_ERR_NETWORK, "a stall isn't the phone not answering");
         assert_eq!(AttemptFailure::Failed.status(), crate::WA_ERR_NETWORK);
         for f in [AttemptFailure::Stalled, AttemptFailure::Shutdown, AttemptFailure::Failed, AttemptFailure::Io] {
             assert_ne!(f.status(), crate::WA_ERR_NOT_FOUND);
+            assert_ne!(f.status(), crate::WA_ERR_TIMEOUT, "WA_ERR_TIMEOUT is kept for a phone that didn't answer");
         }
     }
 
