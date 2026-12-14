@@ -1834,6 +1834,11 @@ fn load_cache_from_disk(cache_path: &str, force_reload: bool) {
                 None,
             );
 
+            let healed = heal_chat_previews(&mut cache.chats, &cache.messages);
+            if healed > 0 {
+                bridge_log(BRIDGE_LOG_INFO, &format!("Chat cache: {healed} chats were dated ahead of their preview; repaired"));
+            }
+
             if let Ok(mut g) = CHATS.lock() {
                 *g = Some(cache.chats.clone());
             }
@@ -1859,7 +1864,7 @@ fn load_cache_from_disk(cache_path: &str, force_reload: bool) {
                 *g = Some(cache.media_params.clone());
             }
 
-            if did_migrate {
+            if did_migrate || healed > 0 {
                 save_cache_to_disk(&cache_path, &cache.chats, &cache.messages, &cache.pushnames, &cache.group_names, &cache.lid_mappings, &cache.contact_names);
             }
         }
@@ -3626,11 +3631,16 @@ fn process_single_conversation(
     }
     existing_msgs.sort_by_key(|m| m.timestamp);
 
-    let last_msg = existing_msgs.iter().rev().find(|m| is_preview_worthy(m)).cloned();
+    // The chat's time is its preview's (REL-TIME-01). The conversation's own timestamp moves with
+    // activity that isn't a message the preview shows, so it dates only a chat with nothing to
+    // show. Taking the later of the two dated a chat 22:24, when the app reconnected, beside a
+    // 15:44 preview, and its 16:10 to 20:53 messages that arrived next never became the preview
+    // (2d retest 4).
+    let last_msg = preview_candidate(existing_msgs);
     let conv_ts = conv.conversation_timestamp
         .or(conv.last_msg_timestamp)
         .unwrap_or(0) as i64;
-    let final_ts = last_msg.as_ref().map(|m| m.timestamp.max(conv_ts)).unwrap_or(conv_ts);
+    let final_ts = last_msg.as_ref().map_or(conv_ts, |m| m.timestamp);
 
     let unread_count = conv.unread_count.unwrap_or(0) as i32;
 
@@ -3649,11 +3659,12 @@ fn process_single_conversation(
         entry.title = title;
     }
     entry.unreadCount = unread_count;
-    if final_ts > entry.lastMessageTimestamp || entry.lastMessage.is_none() {
-        entry.lastMessageTimestamp = final_ts;
-        if last_msg.is_some() {
-            entry.lastMessage = last_msg;
+    match last_msg {
+        Some(m) => {
+            offer_preview(entry, m);
         }
+        None if entry.lastMessage.is_none() && final_ts > entry.lastMessageTimestamp => entry.lastMessageTimestamp = final_ts,
+        None => {}
     }
 
     Some((chat_id, touched_count))
@@ -5784,10 +5795,8 @@ pub extern "C" fn wa_authenticate_qr(
                                     native_msg.status = existing_lm.status;
                                 }
                             }
-                            if now_ts >= entry.lastMessageTimestamp {
-                                entry.lastMessageTimestamp = now_ts;
-                                entry.lastMessage = Some(native_msg.clone());
-                            }
+                            // Against the preview's time, not the chat's (2d retest 4).
+                            offer_preview(entry, native_msg.clone());
                             if !is_outgoing {
                                 entry.unreadCount += 1;
                             }
@@ -7774,14 +7783,22 @@ async fn download_media_task(
                 BRIDGE_LOG_WARNING,
                 &format!("wa_download_media: {}; asking the sender's phone to upload it again", first.describe()),
             );
+            // Back to an empty ring, which the app draws as indeterminate while the phone answers
+            // (MessageContent.IsProgressIndeterminate), instead of the last attempt's percentage.
+            events::push_download_progress(&msg_id_str, 0, params.file_length as i64);
             match request_reupload(&client_arc, &params, &chat_id_str, &msg_id_str).await {
                 downloads::Reupload::NewPath(direct_path) => {
-                    if let Some(p) = MEDIA_PARAMS.lock_or_recover().as_mut().and_then(|m| m.get_mut(&msg_id_str)) {
-                        p.direct_path = direct_path.clone();
-                    }
                     let fresh = StoredDownloadParams { direct_path, ..params.clone() };
-                    match download_attempt(&client_arc, &fresh, &msg_id_str, &part_path).await {
-                        Ok(()) => Ok(()),
+                    let raw_path = downloads::raw_path(&out_path_str);
+                    match download_reuploaded_copy(&client_arc, &fresh, &msg_id_str, &raw_path, &part_path).await {
+                        Ok(()) => {
+                            // Kept only once it opened: a copy that can't be opened would cost a
+                            // whole download before every later request (retest 4).
+                            if let Some(p) = MEDIA_PARAMS.lock_or_recover().as_mut().and_then(|m| m.get_mut(&msg_id_str)) {
+                                p.direct_path = fresh.direct_path.clone();
+                            }
+                            Ok(())
+                        }
                         Err(again) => {
                             bridge_log(
                                 BRIDGE_LOG_WARNING,
@@ -7849,6 +7866,15 @@ async fn download_attempt(
         }
         // The writer refuses bytes once the watch stopped it, so the download ends with an error.
         Err(_) if watch.is_stopped() => Err(downloads::AttemptFailure::Stalled),
+        // A whole file that didn't check out: the writer refused to fetch it again from the other
+        // hosts (retest 4). The library's own reason went with the first host when others came
+        // after it.
+        Err(e) if watch.whole_copy_refused() => {
+            let detail = downloads::failure_detail(e.as_ref());
+            let why = if detail == "a read or write failed" { "its MAC or a hash didn't match" } else { detail };
+            bridge_log(BRIDGE_LOG_WARNING, &format!("wa_download_media: the whole file arrived, but {why}"));
+            Err(downloads::AttemptFailure::Refused)
+        }
         Err(e) => {
             // The media server's HTTP status (404 or 410 = the link expired), or why the file was
             // refused and how much of it had arrived; never the URL.
@@ -7861,73 +7887,85 @@ async fn download_attempt(
                 }
             };
             bridge_log(BRIDGE_LOG_WARNING, &format!("wa_download_media: {answer}"));
-            if downloads::is_mac_failure(e.as_ref()) && check_after_mac_failure(client, params, out_path).await {
-                return Ok(());
-            }
             Err(downloads::AttemptFailure::Failed)
         }
     }
 }
 
-/// After a MAC failure (2d retest 3: every file the phone sent again arrived whole and failed
-/// its MAC), downloads the encrypted file as it is and checks it against the message's encrypted
-/// hash. That says which side is wrong: the same hash means the server has the original file and
-/// the key or media type the bridge used can't open it; a different hash means the server's file
-/// isn't the one the message describes. If the original opens with another media type's key, it
-/// is written to `out_path` and the download succeeds. Files over 64 MB are not checked (held in
-/// memory). Logs kinds only, never hashes, keys or paths (SEC-LOG-01).
-async fn check_after_mac_failure(client: &Client, params: &StoredDownloadParams, out_path: &str) -> bool {
-    use whatsapp_rust::wacore::download::DownloadUtils;
-    const MAX_CHECKED: u64 = 64 * 1024 * 1024;
-    if params.file_length > MAX_CHECKED {
-        return false;
-    }
-    let Some(key) = params.media_key.as_deref() else { return false };
-    let Some(enc) = params.file_enc_sha256.as_deref() else { return false };
-    let raw = downloads::RawCiphertext(params);
-    let fetched = tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        client.download_to_writer(&raw, std::io::Cursor::new(Vec::new())),
-    )
-    .await;
-    let bytes = match fetched {
-        Ok(Ok(cursor)) => cursor.into_inner(),
-        Ok(Err(e)) => {
-            let why = if e.to_string().contains("SHA-256 mismatch") {
-                "the server's file isn't the one the message describes (its encrypted hash differs)"
-            } else {
-                downloads::failure_detail(e.as_ref())
-            };
-            bridge_log(BRIDGE_LOG_WARNING, &format!("wa_download_media: check after the MAC failure: {why}"));
-            return false;
+/// Fetches the copy the phone sent again (`params` holds its new path) once, as it is, into
+/// `raw_path`, then opens it into `part_path` with the message's key (2d retest 4).
+///
+/// Since late September 2026 an Android phone encrypts this copy with a new key it never
+/// shares: it arrives whole, the same size as the original, and fails its MAC under the
+/// message's key for every media type. Other projects found no way to open it, and report that
+/// WhatsApp Web can't either (whatsapp-rust #2133, wacli #462, zapo #286). That is `Unreadable`,
+/// which the app tells the user. Fetched through `RawCiphertext`, which the library checks
+/// against the original's encrypted hash, so a success there means the copy is the original
+/// byte for byte. Logs kinds only, never hashes, keys or paths (SEC-LOG-01).
+async fn download_reuploaded_copy(
+    client: &Client,
+    params: &StoredDownloadParams,
+    msg_id: &str,
+    raw_path: &str,
+    part_path: &str,
+) -> Result<(), downloads::AttemptFailure> {
+    use whatsapp_rust::ErrorChainExt;
+    use whatsapp_rust::wacore::download::Downloadable;
+    let Some(key) = params.media_key.clone() else { return Err(downloads::AttemptFailure::Failed) };
+    let file = create_std_file(raw_path).await.map_err(|_| downloads::AttemptFailure::Io)?;
+    let watch = downloads::DownloadWatch::new();
+    let writer = downloads::ProgressFile::new(file, msg_id, params.file_length, Arc::clone(&watch));
+    let fetched = downloads::watch(&watch, client.download_to_writer(&downloads::RawCiphertext(params), writer)).await;
+    let is_original = match fetched {
+        Ok(Ok(writer)) => {
+            drop(writer);
+            true
         }
-        Err(_) => {
-            bridge_log(BRIDGE_LOG_WARNING, "wa_download_media: check after the MAC failure: no answer in 60 s");
-            return false;
+        // A whole copy whose bytes aren't the original's, kept by the writer for the check below.
+        Ok(Err(_)) if watch.whole_copy_refused() && !watch.is_stopped() => false,
+        Ok(Err(e)) => {
+            let _ = tokio::fs::remove_file(raw_path).await;
+            if watch.is_stopped() {
+                return Err(downloads::AttemptFailure::Stalled);
+            }
+            let answer = match e.http_status() {
+                Some(status) => format!("the media server answered {status}"),
+                None => downloads::failure_detail(e.as_ref()).to_string(),
+            };
+            bridge_log(BRIDGE_LOG_WARNING, &format!("wa_download_media: the phone's new copy: {answer}"));
+            return Err(downloads::AttemptFailure::Failed);
+        }
+        Err(stopped) => {
+            let _ = tokio::fs::remove_file(raw_path).await;
+            return Err(stopped);
         }
     };
-    let stored = downloads::media_type_name(params.media_type);
-    let plain = whatsapp_rust::wacore::download::Downloadable::file_sha256(params);
-    for (name, kind) in downloads::KEY_TYPES {
-        let mut out = Vec::with_capacity(bytes.len());
-        if DownloadUtils::decrypt_stream_to_writer_with_hashes(&bytes[..], key, *kind, Some(enc), plain, &mut out).is_ok() {
-            if *name == stored {
-                // The bytes the library refused open now: the failure was in transit.
-                bridge_log(BRIDGE_LOG_WARNING, "wa_download_media: check after the MAC failure: the original file opens; the first copy was damaged in transit");
-            } else {
+
+    let kind = params.app_info();
+    let plain = if is_original { params.file_sha256().map(<[u8]>::to_vec) } else { None };
+    let (raw, out) = (std::path::PathBuf::from(raw_path), std::path::PathBuf::from(part_path));
+    let opened = tokio::task::spawn_blocking(move || downloads::open_reuploaded_copy(&raw, &out, &key, kind, plain.as_deref())).await;
+    let _ = tokio::fs::remove_file(raw_path).await;
+    match opened {
+        Ok(Ok(_)) => {
+            if !is_original {
                 bridge_log(
-                    BRIDGE_LOG_WARNING,
-                    &format!("wa_download_media: check after the MAC failure: the original file opens as {name}, not as the stored {stored}"),
+                    BRIDGE_LOG_INFO,
+                    "wa_download_media: the phone's new copy differs from the original but opens with the message's key (accepted by its MAC)",
                 );
             }
-            return tokio::fs::write(out_path, &out).await.is_ok();
+            Ok(())
         }
+        Ok(Err(downloads::CopyFailure::Unreadable(why))) => {
+            bridge_log(
+                BRIDGE_LOG_WARNING,
+                &format!("wa_download_media: the phone's new copy can't be opened with the message's key ({why}); the phone most likely encrypted it with a new key it didn't share"),
+            );
+            Err(downloads::AttemptFailure::Unreadable)
+        }
+        Ok(Err(downloads::CopyFailure::Io)) => Err(downloads::AttemptFailure::Io),
+        Err(_) => Err(downloads::AttemptFailure::Failed),
     }
-    bridge_log(
-        BRIDGE_LOG_WARNING,
-        &format!("wa_download_media: check after the MAC failure: the server has the original file ({} bytes), but the stored key opens it as no media type", bytes.len()),
-    );
-    false
 }
 
 /// Asks the sender's phone to upload the file again (plan-02 2d), naming the chat, sender and
@@ -8186,6 +8224,44 @@ fn is_preview_worthy(m: &NativeMessage) -> bool {
 /// The message a chat's preview shows: the newest one that may be shown there.
 fn preview_candidate(list: &[NativeMessage]) -> Option<NativeMessage> {
     list.iter().filter(|m| is_preview_worthy(m)).max_by_key(|m| m.timestamp).cloned()
+}
+
+/// Shows `candidate` as `chat`'s preview when it is at least as new as the preview shown, and
+/// dates the chat by it (REL-TIME-01). Compared with the shown preview's time, not the chat's: a
+/// chat time that had run ahead of its preview kept every newer message out of it (2d retest 4).
+/// True when the preview changed.
+fn offer_preview(chat: &mut NativeChat, candidate: NativeMessage) -> bool {
+    if chat.lastMessage.as_ref().is_some_and(|shown| candidate.timestamp < shown.timestamp) {
+        return false;
+    }
+    if candidate.timestamp > 0 {
+        chat.lastMessageTimestamp = candidate.timestamp;
+    }
+    chat.lastMessage = Some(candidate);
+    true
+}
+
+/// Repairs chats saved with a time ahead of their preview (2d retest 4): the history sync dated a
+/// chat by its conversation timestamp, which moves with activity that isn't a message, and newer
+/// messages then never became its preview. Each such chat shows its newest stored message that
+/// may be shown, at that message's time, or keeps its preview at the preview's time
+/// (pitfalls: only a message bumps a chat). Returns how many chats changed.
+fn heal_chat_previews(chats: &mut HashMap<String, NativeChat>, msgs: &HashMap<String, Vec<NativeMessage>>) -> usize {
+    let mut healed = 0;
+    for (key, chat) in chats.iter_mut() {
+        let Some(shown_ts) = chat.lastMessage.as_ref().map(|m| m.timestamp).filter(|ts| *ts > 0) else { continue };
+        if chat.lastMessageTimestamp <= shown_ts {
+            continue;
+        }
+        match msgs.get(key).and_then(|list| preview_candidate(list)).filter(|m| m.timestamp > shown_ts) {
+            Some(newest) => {
+                offer_preview(chat, newest);
+            }
+            None => chat.lastMessageTimestamp = shown_ts,
+        }
+        healed += 1;
+    }
+    healed
 }
 
 /// Removes the message `id` the user deleted for themselves from its chat in `map`. The chat is
@@ -10282,6 +10358,98 @@ mod tests {
         }
         let list = &messages["15550001111@s.whatsapp.net"];
         assert_eq!(list.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["A1", "B2"]);
+    }
+
+    // 2d retest 4: after hours offline, a chat showed 22:24 (when the app reconnected) beside a
+    // 15:44 preview, while its 20:53 message and three before it were stored.
+
+    #[test]
+    fn a_conversation_timestamp_never_dates_a_chat_past_its_last_message() {
+        let chat_id = SEND_TEST_CHAT;
+        let shown = test_outgoing("3EB0000000000000000020", 3, 2000);
+        let mut chat = test_chat(chat_id, "Ana", 2000);
+        chat.lastMessage = Some(shown.clone());
+        let mut chats = HashMap::from([(chat_id.to_string(), chat)]);
+        let mut messages = HashMap::from([(chat_id.to_string(), vec![shown])]);
+        // The phone's history names the chat's activity at 5000, after its last message.
+        let conv = wa::Conversation {
+            id: chat_id.to_string(),
+            conversation_timestamp: Some(5000),
+            ..Default::default()
+        };
+        let empty: HashMap<String, String> = HashMap::new();
+        let no_rev: HashMap<String, Vec<String>> = HashMap::new();
+        process_single_conversation(&conv, &mut chats, &mut messages, &empty, &empty, &empty, &empty, &no_rev);
+        assert_eq!(chats[chat_id].lastMessageTimestamp, 2000, "dated by its last message");
+
+        // So a message that arrives next, sent before the reconnect, still becomes the preview.
+        let next = test_outgoing("3EB0000000000000000030", 0, 3000);
+        assert!(offer_preview(chats.get_mut(chat_id).unwrap(), next));
+        assert_eq!(chats[chat_id].lastMessage.as_ref().map(|m| m.timestamp), Some(3000));
+        assert_eq!(chats[chat_id].lastMessageTimestamp, 3000);
+    }
+
+    #[test]
+    fn a_chat_with_nothing_to_show_is_dated_by_its_conversation() {
+        let conv = wa::Conversation {
+            id: SEND_TEST_CHAT.to_string(),
+            conversation_timestamp: Some(5000),
+            ..Default::default()
+        };
+        let mut chats = HashMap::new();
+        let mut messages = HashMap::new();
+        let empty: HashMap<String, String> = HashMap::new();
+        let no_rev: HashMap<String, Vec<String>> = HashMap::new();
+        process_single_conversation(&conv, &mut chats, &mut messages, &empty, &empty, &empty, &empty, &no_rev);
+        assert_eq!(chats[SEND_TEST_CHAT].lastMessageTimestamp, 5000);
+        assert!(chats[SEND_TEST_CHAT].lastMessage.is_none());
+    }
+
+    #[test]
+    fn an_older_message_never_replaces_a_newer_preview() {
+        let mut chat = test_chat(SEND_TEST_CHAT, "Ana", 3000);
+        chat.lastMessage = Some(test_outgoing("3EB0000000000000000030", 3, 3000));
+        assert!(!offer_preview(&mut chat, test_outgoing("3EB0000000000000000020", 3, 2000)), "a late copy of an older message");
+        assert_eq!(chat.lastMessageTimestamp, 3000);
+        assert_eq!(chat.lastMessage.as_ref().map(|m| m.timestamp), Some(3000));
+    }
+
+    #[test]
+    fn chats_saved_ahead_of_their_preview_are_repaired_at_load() {
+        let stale = test_outgoing("3EB0000000000000000010", 3, 1000);
+        let newest = test_outgoing("3EB0000000000000000020", 3, 2000);
+        let mut notice = test_outgoing("3EB0000000000000000025", 3, 2500);
+        notice.mediaType = "system_notice".to_string();
+
+        // Stored newer messages: the newest that may be shown becomes the preview.
+        let mut behind = test_chat("15550000001@s.whatsapp.net", "Ana", 5000);
+        behind.lastMessage = Some(stale.clone());
+        // Nothing newer stored: the chat goes back to its preview's time.
+        let mut ahead = test_chat("15550000002@s.whatsapp.net", "Ben", 5000);
+        ahead.lastMessage = Some(stale.clone());
+        // Already right.
+        let mut fine = test_chat("15550000003@s.whatsapp.net", "Cy", 2000);
+        fine.lastMessage = Some(newest.clone());
+        let mut chats = HashMap::from([
+            (behind.id.clone(), behind),
+            (ahead.id.clone(), ahead),
+            (fine.id.clone(), fine),
+        ]);
+        let messages = HashMap::from([
+            ("15550000001@s.whatsapp.net".to_string(), vec![stale.clone(), newest.clone(), notice]),
+            ("15550000002@s.whatsapp.net".to_string(), vec![stale.clone()]),
+            ("15550000003@s.whatsapp.net".to_string(), vec![newest.clone()]),
+        ]);
+
+        assert_eq!(heal_chat_previews(&mut chats, &messages), 2);
+        let behind = &chats["15550000001@s.whatsapp.net"];
+        assert_eq!(behind.lastMessage.as_ref().map(|m| m.id.as_str()), Some(newest.id.as_str()), "never the system notice");
+        assert_eq!(behind.lastMessageTimestamp, 2000);
+        let ahead = &chats["15550000002@s.whatsapp.net"];
+        assert_eq!(ahead.lastMessage.as_ref().map(|m| m.id.as_str()), Some(stale.id.as_str()));
+        assert_eq!(ahead.lastMessageTimestamp, 1000);
+        assert_eq!(chats["15550000003@s.whatsapp.net"].lastMessageTimestamp, 2000);
+        assert_eq!(heal_chat_previews(&mut chats, &messages), 0, "once is enough");
     }
 
     #[test]

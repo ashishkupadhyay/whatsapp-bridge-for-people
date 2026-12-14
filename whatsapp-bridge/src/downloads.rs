@@ -12,6 +12,11 @@
 //!   user's phone.
 //! * "The phone doesn't have it either" (`MediaRetryResult::NotFound`) is reported as
 //!   `WA_ERR_NOT_FOUND`, so the app can say the file is gone instead of offering a retry.
+//! * A whole file that fails its MAC or hash isn't fetched again from the other media hosts:
+//!   they serve the same bytes (2d retest 4).
+//! * The copy the phone sends again is fetched as it is and opened here with the message's key.
+//!   One that the key can't open is `WA_ERR_REMOTE`: since late September 2026 an Android phone
+//!   encrypts it with a new key it never shares, so no client can open it, WhatsApp Web included.
 //! * No lock is held while logging: the log goes through a C# callback (ARCH-FFI-15).
 
 use std::io::Write;
@@ -81,6 +86,9 @@ pub(crate) struct DownloadWatch {
     stopped: AtomicBool,
     /// The most bytes written before the library started the file again, for the log.
     most_written: AtomicU64,
+    /// The whole file arrived and the library refused it (MAC or hash), so the writer refused to
+    /// start it again from the next media host (`ProgressFile::truncate`).
+    whole_copy_refused: AtomicBool,
 }
 
 impl DownloadWatch {
@@ -91,7 +99,12 @@ impl DownloadWatch {
             last_activity_ms: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
             most_written: AtomicU64::new(0),
+            whole_copy_refused: AtomicBool::new(false),
         })
+    }
+
+    pub(crate) fn whole_copy_refused(&self) -> bool {
+        self.whole_copy_refused.load(Ordering::SeqCst)
     }
 
     fn elapsed_ms(&self, now: Instant) -> u64 {
@@ -136,6 +149,13 @@ pub(crate) enum AttemptFailure {
     /// The media server refused it, a hash didn't match, or the connection broke. An expired
     /// link looks like this too, which is when the re-upload request helps.
     Failed,
+    /// The whole file arrived, but it didn't check out (its MAC or a hash). Every media host
+    /// serves the same file, so it isn't fetched again from the others (2d retest 4).
+    Refused,
+    /// The copy the user's phone sent again can't be opened with the message's key: since late
+    /// September 2026 an Android phone encrypts that copy with a new key it never shares, and
+    /// WhatsApp Web can't open these either (whatsapp-rust #2133, wacli #462, zapo #286).
+    Unreadable,
     /// The target file couldn't be created.
     Io,
 }
@@ -145,11 +165,14 @@ impl AttemptFailure {
     /// everything here can work on another try. A stall is `WA_ERR_NETWORK`: for a download,
     /// `WA_ERR_TIMEOUT` means only that the phone didn't answer the re-upload request
     /// (`Reupload::NoAnswer`), which the app tells the user (2d retest 3).
+    /// `WA_ERR_REMOTE` is kept for the phone's copy that can't be opened, which the app tells the
+    /// user (retest 4).
     pub(crate) fn status(self) -> std::ffi::c_int {
         match self {
             AttemptFailure::Stalled => crate::WA_ERR_NETWORK,
             AttemptFailure::Shutdown => crate::WA_ERR_CANCELLED,
-            AttemptFailure::Failed => crate::WA_ERR_NETWORK,
+            AttemptFailure::Failed | AttemptFailure::Refused => crate::WA_ERR_NETWORK,
+            AttemptFailure::Unreadable => crate::WA_ERR_REMOTE,
             AttemptFailure::Io => crate::WA_ERR_IO,
         }
     }
@@ -159,6 +182,8 @@ impl AttemptFailure {
             AttemptFailure::Stalled => "no data for 30 s",
             AttemptFailure::Shutdown => "stopped by sign-out or quit",
             AttemptFailure::Failed => "the download failed",
+            AttemptFailure::Refused => "the whole file arrived, but it didn't check out",
+            AttemptFailure::Unreadable => "it can't be opened with the message's key",
             AttemptFailure::Io => "could not create the target file",
         }
     }
@@ -203,31 +228,10 @@ pub(crate) fn failure_detail(e: &(dyn std::error::Error + 'static)) -> &'static 
     }
 }
 
-pub(crate) fn is_mac_failure(e: &(dyn std::error::Error + 'static)) -> bool {
-    failure_detail(e) == "the file's MAC didn't match"
-}
-
-/// The media types whose keys `check_after_mac_failure` tries, by name. A sticker uses the
-/// image keys.
-pub(crate) const KEY_TYPES: &[(&str, MediaType)] = &[
-    ("photo", MediaType::Image),
-    ("video", MediaType::Video),
-    ("audio", MediaType::Audio),
-    ("document", MediaType::Document),
-];
-
-pub(crate) fn media_type_name(stored: u8) -> &'static str {
-    match stored {
-        0 => "photo",
-        1 => "video",
-        2 => "audio",
-        _ => "document",
-    }
-}
-
 /// A stored download read as unencrypted: the library then hands over the encrypted file as it
 /// is and checks it against the encrypted hash, which is the plain hash it sees here (the URL
-/// token is the same hash either way).
+/// token is the same hash either way). Used for the copy the phone sends again, which the bridge
+/// checks itself (`open_reuploaded_copy`).
 pub(crate) struct RawCiphertext<'a>(pub &'a StoredDownloadParams);
 
 impl Downloadable for RawCiphertext<'_> {
@@ -323,9 +327,74 @@ impl std::io::Seek for ProgressFile {
 }
 
 impl whatsapp_rust::wacore::download::DownloadWriter for ProgressFile {
+    /// The library empties the writer before each media host and after the last failure. A pass
+    /// that wrote the whole file failed its MAC or a hash, and every host serves the same file,
+    /// so the writer refuses to start again: one bad copy costs one download, not one per host
+    /// (2d retest 4: the ring started over several times per selection). The bytes stay in the
+    /// file, where `open_reuploaded_copy` can check them; the library then fails every
+    /// remaining host before sending it a request.
     fn truncate(&mut self, len: u64) -> std::io::Result<()> {
+        if len == 0 && is_whole_copy(self.written, self.total_len) {
+            self.watch.whole_copy_refused.store(true, Ordering::SeqCst);
+            return Err(std::io::Error::other("the whole file was refused; not fetching it again"));
+        }
         self.file.set_len(len)
     }
+}
+
+/// The library's decryptor holds back the last block and the MAC (at most 41 bytes) until the
+/// file ends, so a pass that got the whole file wrote at least this close to its length.
+const WHOLE_COPY_SLACK: u64 = 48;
+
+/// Whether a pass that wrote `written` bytes of a file `total_len` long (0 = unknown) got all of it.
+pub(crate) fn is_whole_copy(written: u64, total_len: u64) -> bool {
+    total_len > 0 && written.saturating_add(WHOLE_COPY_SLACK) >= total_len
+}
+
+/// Where the copy the phone sent again is fetched as it is, before it is checked and opened into
+/// the part file.
+pub(crate) fn raw_path(target: &str) -> String {
+    format!("{target}.raw")
+}
+
+/// Why the copy the phone sent again didn't open.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum CopyFailure {
+    /// The message's key can't open it (MAC, padding, size or the original's plain hash), in
+    /// words with no hash or path.
+    Unreadable(&'static str),
+    /// Reading the copy back or writing the file failed.
+    Io,
+}
+
+/// Opens the copy the phone sent again (`raw`, fetched as it is) into `out` with the message's
+/// key, which must pass the file's MAC (2d retest 4). `plain` is the original's plain hash, given
+/// only when the copy is byte for byte the original. A copy that differs but passes the MAC was
+/// made by someone holding the message's key and is accepted, as other clients do for an iPhone
+/// that encrypts its copy again with the same key (go-whatsapp-web-multidevice #959,
+/// whatsapp-cli #171). Blocking: run it on the blocking pool.
+pub(crate) fn open_reuploaded_copy(
+    raw: &std::path::Path,
+    out: &std::path::Path,
+    key: &[u8],
+    kind: MediaType,
+    plain: Option<&[u8]>,
+) -> Result<u64, CopyFailure> {
+    use whatsapp_rust::wacore::download::DownloadUtils;
+    let input = std::fs::File::open(raw).map_err(|_| CopyFailure::Io)?;
+    let output = std::fs::File::create(out).map_err(|_| CopyFailure::Io)?;
+    let mut writer = std::io::BufWriter::new(output);
+    let written = DownloadUtils::decrypt_stream_to_writer_with_hashes(std::io::BufReader::new(input), key, kind, None, plain, &mut writer)
+        .map_err(|e| {
+            let chain: &(dyn std::error::Error + 'static) = e.as_ref();
+            if std::iter::successors(Some(chain), |c| c.source()).any(|c| c.is::<std::io::Error>()) {
+                CopyFailure::Io
+            } else {
+                CopyFailure::Unreadable(failure_detail(chain))
+            }
+        })?;
+    writer.flush().map_err(|_| CopyFailure::Io)?;
+    Ok(written)
 }
 
 /// The path part of a media URL ("/v/t62...?ccb=..."), which is what a direct path is. A message
@@ -668,20 +737,103 @@ mod tests {
         assert_eq!(raw.direct_path(), Some("/v/p"));
     }
 
+    /// A file in the temp folder, removed when dropped.
+    struct TempFile(std::path::PathBuf);
+
+    impl TempFile {
+        fn new(name: &str) -> Self {
+            Self(std::env::temp_dir().join(format!("people-bridge-test-{}-{name}", std::process::id())))
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// Opens `copy` (as the phone's copy) with `key`, as `download_reuploaded_copy` does. `name`
+    /// keeps the files of tests running side by side apart.
+    fn open_copy(name: &str, copy: &[u8], key: &[u8], plain: Option<&[u8]>) -> (Result<u64, CopyFailure>, Vec<u8>) {
+        let raw = TempFile::new(&format!("{name}.raw"));
+        let out = TempFile::new(&format!("{name}.out"));
+        std::fs::write(&raw.0, copy).unwrap();
+        let opened = open_reuploaded_copy(&raw.0, &out.0, key, MediaType::Image, plain);
+        (opened, std::fs::read(&out.0).unwrap_or_default())
+    }
+
     #[test]
-    fn a_wrong_media_type_key_fails_the_mac_and_the_right_one_opens_it() {
-        use whatsapp_rust::wacore::download::DownloadUtils;
-        // Encrypt a small "document" with the library's own upload code, then open it.
-        let plain = b"not a real document, just test bytes".to_vec();
-        let enc = whatsapp_rust::wacore::upload::encrypt_media(&plain, MediaType::Document).unwrap();
-        let mut out = Vec::new();
-        let wrong = DownloadUtils::decrypt_stream_to_writer(&enc.data_to_upload[..], &enc.media_key, MediaType::Image, &mut out).unwrap_err();
-        assert!(is_mac_failure(wrong.as_ref()));
-        let opened = KEY_TYPES.iter().find(|(_, kind)| {
-            let mut out = Vec::new();
-            DownloadUtils::decrypt_stream_to_writer(&enc.data_to_upload[..], &enc.media_key, *kind, &mut out).is_ok() && out == plain
-        });
-        assert_eq!(opened.map(|(name, _)| *name), Some("document"));
+    fn a_copy_the_phone_encrypted_with_a_new_key_does_not_open() {
+        use whatsapp_rust::wacore::upload::encrypt_media;
+        // Retest 4: the phone's copy is the same photo under a key it never shared.
+        let photo = b"not a real photo, just test bytes".to_vec();
+        let original = encrypt_media(&photo, MediaType::Image).unwrap();
+        let rekeyed = encrypt_media(&photo, MediaType::Image).unwrap();
+        assert_eq!(rekeyed.data_to_upload.len(), original.data_to_upload.len(), "same size, as in the logs");
+        let (opened, _) = open_copy("rekeyed", &rekeyed.data_to_upload, &original.media_key, None);
+        assert_eq!(opened, Err(CopyFailure::Unreadable("the file's MAC didn't match")));
+    }
+
+    #[test]
+    fn the_original_copy_opens_and_is_checked_against_its_plain_hash() {
+        use whatsapp_rust::wacore::upload::encrypt_media;
+        let photo = b"not a real photo, just test bytes".to_vec();
+        let original = encrypt_media(&photo, MediaType::Image).unwrap();
+        let (opened, out) = open_copy("original", &original.data_to_upload, &original.media_key, Some(&original.file_sha256));
+        assert_eq!(opened, Ok(photo.len() as u64));
+        assert_eq!(out, photo);
+        let (opened, _) = open_copy("original-other-hash", &original.data_to_upload, &original.media_key, Some(&[0; 32]));
+        assert_eq!(opened, Err(CopyFailure::Unreadable("the decrypted file's hash didn't match")));
+        let missing = TempFile::new("no-such-copy");
+        let out = TempFile::new("no-such-copy.out");
+        assert_eq!(open_reuploaded_copy(&missing.0, &out.0, &original.media_key, MediaType::Image, None), Err(CopyFailure::Io));
+    }
+
+    #[test]
+    fn a_different_copy_under_the_messages_key_opens_by_its_mac() {
+        use whatsapp_rust::wacore::upload::{encrypt_media, encrypt_media_with_key};
+        // As reported for an iPhone: the copy is encrypted again with the same key, so its
+        // hashes differ from the message's but its MAC checks out.
+        let original = encrypt_media(b"the photo as first sent", MediaType::Image).unwrap();
+        let again = encrypt_media_with_key(b"the photo as the phone sent it again", MediaType::Image, Some(&original.media_key)).unwrap();
+        assert_ne!(again.file_enc_sha256, original.file_enc_sha256);
+        let (opened, out) = open_copy("same-key", &again.data_to_upload, &original.media_key, None);
+        assert!(opened.is_ok());
+        assert_eq!(out, b"the photo as the phone sent it again");
+    }
+
+    #[test]
+    fn a_pass_with_the_whole_file_is_not_fetched_again() {
+        use whatsapp_rust::wacore::download::DownloadWriter;
+        let _serial = serial();
+        // The writer reports progress as events; collecting them keeps the event tests' counts
+        // free of this test's.
+        let _events = crate::events::tests::start_collecting();
+        assert!(!is_whole_copy(10, 0), "unknown length");
+        assert!(is_whole_copy(1000 - WHOLE_COPY_SLACK, 1000), "the decryptor held back the last block and MAC");
+        assert!(!is_whole_copy(1000 - WHOLE_COPY_SLACK - 1, 1000), "cut short: another host may do better");
+        assert!(is_whole_copy(1026, 1000), "a copy fetched as it is is longer than the plain file");
+
+        let file = TempFile::new("whole-copy");
+        let watch = DownloadWatch::new();
+        let mut writer = ProgressFile::new(std::fs::File::create(&file.0).unwrap(), "whole-copy-test", 100, Arc::clone(&watch));
+        // A pass cut short starts again from zero.
+        writer.write_all(&[7; 40]).unwrap();
+        writer.truncate(0).unwrap();
+        std::io::Seek::rewind(&mut writer).unwrap();
+        assert!(!watch.whole_copy_refused());
+        // A pass with the whole file that the library then refused isn't started again.
+        writer.write_all(&[7; 100]).unwrap();
+        assert!(writer.truncate(0).is_err());
+        assert!(watch.whole_copy_refused());
+        assert!(writer.truncate(0).is_err(), "nor from any other host");
+        drop(writer);
+        assert_eq!(std::fs::metadata(&file.0).unwrap().len(), 100, "its bytes stay for the bridge's own check");
+    }
+
+    #[test]
+    fn the_phones_copy_is_fetched_beside_the_target() {
+        assert_eq!(raw_path(r"C:\Media\ID\IMG_ID.jpg"), r"C:\Media\ID\IMG_ID.jpg.raw");
     }
 
     #[test]
@@ -700,10 +852,13 @@ mod tests {
     fn failures_other_than_gone_can_be_tried_again() {
         assert_eq!(AttemptFailure::Stalled.status(), crate::WA_ERR_NETWORK, "a stall isn't the phone not answering");
         assert_eq!(AttemptFailure::Failed.status(), crate::WA_ERR_NETWORK);
-        for f in [AttemptFailure::Stalled, AttemptFailure::Shutdown, AttemptFailure::Failed, AttemptFailure::Io] {
+        assert_eq!(AttemptFailure::Refused.status(), crate::WA_ERR_NETWORK);
+        for f in [AttemptFailure::Stalled, AttemptFailure::Shutdown, AttemptFailure::Failed, AttemptFailure::Refused, AttemptFailure::Io] {
             assert_ne!(f.status(), crate::WA_ERR_NOT_FOUND);
             assert_ne!(f.status(), crate::WA_ERR_TIMEOUT, "WA_ERR_TIMEOUT is kept for a phone that didn't answer");
+            assert_ne!(f.status(), crate::WA_ERR_REMOTE, "WA_ERR_REMOTE is kept for a copy that can't be opened");
         }
+        assert_eq!(AttemptFailure::Unreadable.status(), crate::WA_ERR_REMOTE);
     }
 
     #[tokio::test(start_paused = true)]
