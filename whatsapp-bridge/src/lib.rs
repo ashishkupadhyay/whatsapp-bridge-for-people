@@ -30,6 +30,10 @@ mod uploads;
 
 mod downloads;
 
+mod send_details;
+use send_details::SendDetails;
+mod hd_media;
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct StoredDownloadParams {
     pub direct_path: String,
@@ -97,6 +101,10 @@ pub struct NativeMessage {
     pub isEdited: bool,
     #[serde(default)]
     pub isRevoked: bool,
+    /// Part 2e: the sender sent this photo or video in HD and its HD copy arrived; its download
+    /// parameters are now the HD file's. Never cleared once set, except by a revoke.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub isHd: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -410,7 +418,7 @@ pub extern "C" fn wa_register_log_callback(callback: extern "C" fn(c_int, *const
 /// Version of the C ABI. C# refuses to start with a bridge that reports a
 /// different value (ARCH-FFI-13). Bump it whenever an export's signature, a
 /// status code or a payload format changes.
-pub const WA_ABI_VERSION: u32 = 7;
+pub const WA_ABI_VERSION: u32 = 8;
 
 /// Status codes shared by command exports and completions. They mirror
 /// `People.Interop.BridgeStatus`; keep the two lists in step.
@@ -3275,6 +3283,8 @@ fn process_single_conversation(
 
     let mut chat_msgs = Vec::new();
     let mut latest_ts: i64 = 0;
+    // Standard copies whose HD copy came in this batch (part 2e).
+    let mut hd_parents: Vec<String> = Vec::new();
 
     for hmsg in &conv.messages {
         if let Some(wmsg) = hmsg.message.as_option() {
@@ -3313,6 +3323,7 @@ fn process_single_conversation(
                         durationSeconds: None,
                         isEdited: false,
                         isRevoked: true,
+                        isHd: false,
                     });
                     continue;
                 }
@@ -3347,6 +3358,7 @@ fn process_single_conversation(
                         durationSeconds: None,
                         isEdited: false,
                         isRevoked: false,
+                        isHd: false,
                     });
                 }
                 continue;
@@ -3412,6 +3424,22 @@ fn process_single_conversation(
                 }
             };
 
+            // Part 2e: the HD copy of a photo or video marks the standard copy HD instead of
+            // showing as a message of its own (hd_media).
+            if let Some(hd) = wmsg.message.as_option().and_then(hd_media::hd_copy) {
+                let hd_extracted = extract_full_media_info(hd.media);
+                if hd_extracted.media_type == hd.media_type {
+                    if let Some(dp) = hd_extracted.download_params {
+                        let participant = (is_group && !from_me && raw_sender_id != "peer").then_some(raw_sender_id.as_str());
+                        let dp = dp.with_origin(&raw_chat_id, from_me, participant);
+                        hd_media::register(&hd.parent_id, hd_media::HdInfo { file_size: hd_extracted.file_size });
+                        MEDIA_PARAMS.lock_or_recover().get_or_insert_with(HashMap::new).insert(hd.parent_id.clone(), dp);
+                        hd_parents.push(hd.parent_id);
+                    }
+                }
+                continue;
+            }
+
             // Skip empty protocol/stub messages (e.g. E2EE notices, ciphertext stubs)
             if extracted.media_type == "text" && extracted.text.trim().is_empty() {
                 continue;
@@ -3420,7 +3448,8 @@ fn process_single_conversation(
             if let Some(line) = downloads::note_media(extracted.media_type, extracted.download_params.is_some(), extracted.thumbnail_base64.is_some()) {
                 bridge_log(BRIDGE_LOG_INFO, &format!("History sync: {line}"));
             }
-            if let Some(dp) = extracted.download_params {
+            // A standard copy whose HD copy is already known keeps the HD file's parameters.
+            if let Some(dp) = extracted.download_params.filter(|_| hd_media::lookup(&msg_id).is_none()) {
                 // The chat and sender as WhatsApp knows them, for a re-upload request.
                 let participant = (is_group && !from_me && raw_sender_id != "peer").then_some(raw_sender_id.as_str());
                 let dp = dp.with_origin(&raw_chat_id, from_me, participant);
@@ -3552,6 +3581,7 @@ fn process_single_conversation(
                     durationSeconds: extracted.duration_seconds,
                     isEdited: is_edit,
                     isRevoked: is_revoke,
+                    isHd: false,
                 });
             }
         }
@@ -3561,13 +3591,18 @@ fn process_single_conversation(
     let existing_msgs = msgs_map.entry(chat_id.clone()).or_default();
     // Index the chat's messages by ID once, instead of a linear search per history message.
     let mut index_by_id: HashMap<String, usize> = existing_msgs.iter().enumerate().map(|(i, m)| (m.id.clone(), i)).collect();
-    for m in chat_msgs {
+    for mut m in chat_msgs {
+        hd_media::apply(&mut m);
         if let Some(pos) = index_by_id.get(&m.id).copied() {
+            if m.isHd && hd_media::apply(&mut existing_msgs[pos]) {
+                touched_count += 1;
+            }
             if m.isRevoked {
                 existing_msgs[pos].text = m.text;
                 existing_msgs[pos].mediaType = "revoked".to_string();
                 existing_msgs[pos].isRevoked = true;
                 existing_msgs[pos].isEdited = false;
+                existing_msgs[pos].isHd = false;
                 existing_msgs[pos].caption = None;
                 existing_msgs[pos].fileName = None;
                 existing_msgs[pos].fileSize = None;
@@ -3627,6 +3662,14 @@ fn process_single_conversation(
             index_by_id.insert(m.id.clone(), existing_msgs.len());
             existing_msgs.push(m);
             touched_count += 1;
+        }
+    }
+    // An HD copy in this batch whose standard copy came in an earlier one (part 2e).
+    for parent_id in &hd_parents {
+        if let Some(pos) = index_by_id.get(parent_id).copied() {
+            if hd_media::apply(&mut existing_msgs[pos]) {
+                touched_count += 1;
+            }
         }
     }
     existing_msgs.sort_by_key(|m| m.timestamp);
@@ -5333,6 +5376,49 @@ pub extern "C" fn wa_authenticate_qr(
                             return;
                         }
 
+                        // Part 2e: the HD copy of a photo or video marks the standard copy HD and
+                        // gives it the HD file's download parameters; it never shows on its own.
+                        if let Some(hd) = hd_media::hd_copy(&ctx.message) {
+                            let hd_extracted = extract_full_media_info(hd.media);
+                            let mut updated = None;
+                            if hd_extracted.media_type == hd.media_type {
+                                if let Some(dp) = hd_extracted.download_params {
+                                    let source = &ctx.info.source;
+                                    let sender = source.sender.to_string();
+                                    let participant = (source.is_group && !source.is_from_me).then_some(sender.as_str());
+                                    let dp = dp.with_origin(&source.chat.to_string(), source.is_from_me, participant);
+                                    hd_media::register(&hd.parent_id, hd_media::HdInfo { file_size: hd_extracted.file_size });
+                                    MEDIA_PARAMS.lock_or_recover().get_or_insert_with(HashMap::new).insert(hd.parent_id.clone(), dp);
+                                    let mut msgs_guard = MESSAGES.lock_or_recover();
+                                    if let Some(m) = msgs_guard
+                                        .as_mut()
+                                        .and_then(|map| map.values_mut().flat_map(|l| l.iter_mut()).find(|m| m.id == hd.parent_id))
+                                    {
+                                        if hd_media::apply(m) {
+                                            updated = Some(m.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            // SEC-LOG-01: the kind and whether it matched, nothing else.
+                            bridge_log(
+                                BRIDGE_LOG_INFO,
+                                &format!(
+                                    "HD copy of a {} received; standard copy {}",
+                                    hd.media_type,
+                                    if updated.is_some() { "marked HD" } else { "not here yet, or the copy was unusable" }
+                                ),
+                            );
+                            if let Some(m) = updated {
+                                save_global_cache_to_disk_throttled(false);
+                                emit_message(&m);
+                            }
+                            if early_learned_pushname {
+                                request_name_backfill();
+                            }
+                            return;
+                        }
+
                         let extracted = extract_full_media_info(&ctx.message);
                         let is_real_media = !extracted.media_type.is_empty() && extracted.media_type != "text";
                         // Skip empty protocol, sync or stub messages (e.g. E2EE notices, security alerts)
@@ -5346,7 +5432,8 @@ pub extern "C" fn wa_authenticate_qr(
                         if let Some(line) = downloads::note_media(extracted.media_type, extracted.download_params.is_some(), extracted.thumbnail_base64.is_some()) {
                             bridge_log(BRIDGE_LOG_INFO, &line);
                         }
-                        if let Some(dp) = extracted.download_params {
+                        // A standard copy whose HD copy came first keeps the HD file's parameters.
+                        if let Some(dp) = extracted.download_params.filter(|_| hd_media::lookup(&ctx.info.id.to_string()).is_none()) {
                             // The chat and sender as WhatsApp knows them, for a re-upload request.
                             let source = &ctx.info.source;
                             let sender = source.sender.to_string();
@@ -5707,7 +5794,11 @@ pub extern "C" fn wa_authenticate_qr(
                             durationSeconds: if is_revoke { None } else { extracted.duration_seconds },
                             isEdited: is_edit,
                             isRevoked: is_revoke,
+                            isHd: false,
                         };
+                        if !is_edit && !is_revoke {
+                            hd_media::apply(&mut native_msg);
+                        }
 
                         // Add to messages map
                         {
@@ -5731,6 +5822,7 @@ pub extern "C" fn wa_authenticate_qr(
                                     list[pos].mediaType = "revoked".to_string();
                                     list[pos].isRevoked = true;
                                     list[pos].isEdited = false;
+                                    list[pos].isHd = false;
                                     list[pos].caption = None;
                                     list[pos].fileName = None;
                                     list[pos].fileSize = None;
@@ -6745,6 +6837,7 @@ async fn send_text_task(
         durationSeconds: None,
         isEdited: false,
         isRevoked: false,
+        isHd: false,
     };
     store_pending_outgoing(&chat_id_str, native_msg, &lid_mappings);
 
@@ -7283,6 +7376,13 @@ async fn send_reaction_task(
 /// was written before (the socket dropped before its ack, or it failed) writes
 /// the same message again without uploading the file again. The file is read on
 /// the runtime, not on the calling thread.
+///
+/// ABI 8 (plan-02 part 2e): a photo or video can carry a JPEG preview
+/// (`thumbnail`, `thumbnail_len` bytes, copied before the export returns), its
+/// `width` and `height`, and a video's length in `seconds`. Null, 0 or an empty
+/// preview means "not known". Each value is checked (`send_details`) and dropped
+/// on its own if it fails; that never stops the send. Ignored for audio and
+/// documents.
 #[unsafe(no_mangle)]
 pub extern "C" fn wa_send_media(
     client_ptr: *mut c_void,
@@ -7293,6 +7393,11 @@ pub extern "C" fn wa_send_media(
     caption: *const c_char,
     file_name: *const c_char,
     message_id: *const c_char,
+    thumbnail: *const u8,
+    thumbnail_len: usize,
+    width: u32,
+    height: u32,
+    seconds: u32,
 ) -> c_int {
     ffi_guard("wa_send_media", WA_ERR_PANIC, || {
         let Some(state) = (unsafe { bridge_state(client_ptr) }) else { return WA_ERR_INVALID_ARGUMENT };
@@ -7304,6 +7409,26 @@ pub extern "C" fn wa_send_media(
             Ok(id) => id,
             Err(status) => return status,
         };
+        // SEC-FFI-06: a length over the cap is never read; it is dropped like a bad preview.
+        let thumbnail_bytes: Option<&[u8]> = if thumbnail.is_null() || thumbnail_len == 0 {
+            None
+        } else if thumbnail_len > send_details::MAX_THUMBNAIL_BYTES {
+            Some(&[0u8][..])
+        } else {
+            // SAFETY: C# passes a pinned buffer of `thumbnail_len` bytes, valid for this call;
+            // it is copied by `checked` before the export returns.
+            Some(unsafe { std::slice::from_raw_parts(thumbnail, thumbnail_len) })
+        };
+        let (details, dropped) = match media_type {
+            0 | 1 => SendDetails::checked(thumbnail_bytes, width, height, if media_type == 1 { seconds } else { 0 }),
+            _ => (SendDetails::default(), Default::default()),
+        };
+        if dropped.any() {
+            bridge_log(
+                BRIDGE_LOG_WARNING,
+                &format!("wa_send_media: sending without the {} the app gave, which failed its check", dropped.describe()),
+            );
+        }
         let client_arc = match bridge_client(state) {
             Ok(c) => c,
             Err(status) => return status,
@@ -7315,12 +7440,13 @@ pub extern "C" fn wa_send_media(
         spawn_request(
             &state.runtime,
             completion,
-            send_media_task(client_arc, chat_id, file_path, media_type, caption, file_name, message_id),
+            send_media_task(client_arc, chat_id, file_path, media_type, caption, file_name, message_id, details),
         );
         WA_OK
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_media_task(
     client_arc: Arc<Client>,
     raw_chat_id: String,
@@ -7329,6 +7455,7 @@ async fn send_media_task(
     caption_str: Option<String>,
     file_name_str: Option<String>,
     message_id: Option<String>,
+    details: SendDetails,
 ) -> TaskResult {
     if !client_arc.is_connected() {
         return Err(WA_ERR_NOT_CONNECTED);
@@ -7420,11 +7547,14 @@ async fn send_media_task(
         fileName: actual_filename.clone(),
         fileSize: Some(file_len),
         mimeType: None,
-        thumbnailBase64: None,
+        // Part 2e: the same preview and length the phone gets, so this PC's bubble shows them
+        // before its own file loads.
+        thumbnailBase64: details.thumbnail_data_uri(),
         caption: caption_str.clone(),
-        durationSeconds: None,
+        durationSeconds: details.seconds,
         isEdited: false,
         isRevoked: false,
+        isHd: false,
     };
 
     // Written before, and the upload is still on WhatsApp's servers: write the same message
@@ -7469,23 +7599,32 @@ async fn send_media_task(
                 } else {
                     "image/jpeg"
                 };
-                whatsapp_rust::media::image_message(
+                let mut msg = whatsapp_rust::media::image_message(
                     upload,
                     whatsapp_rust::media::ImageOptions {
                         caption: caption_str.clone(),
                         mimetype: Some(img_mime.to_string()),
+                        jpeg_thumbnail: details.thumbnail.clone(),
                         ..Default::default()
                     },
-                )
+                );
+                apply_media_size(&mut msg, &details);
+                msg
             },
-            1 => whatsapp_rust::media::video_message(
-                upload,
-                whatsapp_rust::media::VideoOptions {
-                    caption: caption_str.clone(),
-                    mimetype: Some(video_mimetype(path_str).to_string()),
-                    ..Default::default()
-                },
-            ),
+            1 => {
+                let mut msg = whatsapp_rust::media::video_message(
+                    upload,
+                    whatsapp_rust::media::VideoOptions {
+                        caption: caption_str.clone(),
+                        mimetype: Some(video_mimetype(path_str).to_string()),
+                        jpeg_thumbnail: details.thumbnail.clone(),
+                        duration_seconds: details.seconds,
+                        ..Default::default()
+                    },
+                );
+                apply_media_size(&mut msg, &details);
+                msg
+            },
             2 => whatsapp_rust::media::audio_message(
                 upload,
                 whatsapp_rust::media::AudioOptions {
@@ -7547,6 +7686,20 @@ async fn send_media_task(
     .await
     .map_err(media_write_status)?;
     Ok(id)
+}
+
+/// Puts the width and height on a built photo or video message. The library's options have no
+/// size fields, but the phone uses them to give the bubble its shape before the file loads.
+fn apply_media_size(msg: &mut wa::Message, details: &SendDetails) {
+    let (Some(width), Some(height)) = (details.width, details.height) else { return };
+    if let Some(img) = msg.image_message.as_option_mut() {
+        img.width = Some(width);
+        img.height = Some(height);
+    }
+    if let Some(vid) = msg.video_message.as_option_mut() {
+        vid.width = Some(width);
+        vid.height = Some(height);
+    }
 }
 
 /// The status a media send reports when writing its message failed after the upload. Every
@@ -8119,6 +8272,7 @@ async fn revoke_message_task(client_arc: Arc<Client>, raw_chat_id: String, msg_i
                             m.thumbnailBase64 = None;
                             m.mediaUrl = None;
                             m.durationSeconds = None;
+                            m.isHd = false;
                             m.quotedText = None;
                             m.quotedSender = None;
                             m.reactions.clear();
@@ -8321,6 +8475,7 @@ fn revoke_preview_in(chats: &mut HashMap<String, NativeChat>, chat_key: &str, id
     lm.thumbnailBase64 = None;
     lm.mediaUrl = None;
     lm.durationSeconds = None;
+    lm.isHd = false;
     lm.quotedText = None;
     lm.quotedSender = None;
     lm.quotedParticipant = None;
@@ -9401,6 +9556,7 @@ mod tests {
             durationSeconds: None,
             isEdited: false,
             isRevoked: false,
+            isHd: false,
         }
     }
 
@@ -9923,6 +10079,7 @@ mod tests {
                     durationSeconds: None,
                     isEdited: false,
                     isRevoked: false,
+                    isHd: false,
                 }),
                 pictureUrl: None,
             },
@@ -10170,6 +10327,55 @@ mod tests {
     #[test]
     fn abi_version_is_reported() {
         assert_eq!(wa_abi_version(), WA_ABI_VERSION);
+    }
+
+    #[test]
+    fn the_hd_mark_applies_to_photos_and_videos_only_and_brings_the_hd_size() {
+        hd_media::register("hd-test-photo", hd_media::HdInfo { file_size: Some(4_000_000) });
+        let mut photo = test_outgoing("hd-test-photo", 3, 1);
+        photo.mediaType = "image".to_string();
+        photo.fileSize = Some(300_000);
+        assert!(hd_media::apply(&mut photo));
+        assert!(photo.isHd);
+        assert_eq!(photo.fileSize, Some(4_000_000));
+        assert!(!hd_media::apply(&mut photo), "applying twice changes nothing");
+
+        hd_media::register("hd-test-text", hd_media::HdInfo::default());
+        let mut text = test_outgoing("hd-test-text", 3, 1);
+        assert!(!hd_media::apply(&mut text));
+        assert!(!text.isHd);
+
+        // The mark is left out of the JSON when false, so older messages read the same.
+        let json = serde_json::to_string(&text).unwrap();
+        assert!(!json.contains("isHd"));
+        assert!(serde_json::to_string(&photo).unwrap().contains("\"isHd\":true"));
+    }
+
+    #[test]
+    fn media_size_goes_on_photos_and_videos_only_when_both_are_known() {
+        let details = SendDetails { width: Some(1080), height: Some(1920), ..Default::default() };
+        let mut photo = wa::Message {
+            image_message: MessageField::some(wa::message::ImageMessage::default()),
+            ..Default::default()
+        };
+        apply_media_size(&mut photo, &details);
+        let img = photo.image_message.as_option().unwrap();
+        assert_eq!((img.width, img.height), (Some(1080), Some(1920)));
+
+        let mut video = wa::Message {
+            video_message: MessageField::some(wa::message::VideoMessage::default()),
+            ..Default::default()
+        };
+        apply_media_size(&mut video, &details);
+        let vid = video.video_message.as_option().unwrap();
+        assert_eq!((vid.width, vid.height), (Some(1080), Some(1920)));
+
+        let mut unknown = wa::Message {
+            video_message: MessageField::some(wa::message::VideoMessage::default()),
+            ..Default::default()
+        };
+        apply_media_size(&mut unknown, &SendDetails::default());
+        assert_eq!(unknown.video_message.as_option().unwrap().width, None);
     }
 
     #[test]
@@ -10547,6 +10753,7 @@ mod tests {
                     durationSeconds: None,
                     isEdited: false,
                     isRevoked: false,
+                    isHd: false,
                 });
             }
             messages.insert(cid, list);
