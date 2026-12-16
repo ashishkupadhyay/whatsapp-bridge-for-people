@@ -34,6 +34,11 @@ mod send_details;
 use send_details::SendDetails;
 mod hd_media;
 
+// Plan-09 stage A2: delivery counters and sync stage timing, numbers only (REL-OBS-01, SEC-LOG-01).
+mod counters;
+use counters::Count;
+mod sync_timing;
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct StoredDownloadParams {
     pub direct_path: String,
@@ -1390,6 +1395,11 @@ fn emit_sync_progress_monotonic(pct: i32, allow_complete: bool) {
         INITIAL_SYNC_DONE.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     let prev = SYNC_LAST_EMITTED.load(std::sync::atomic::Ordering::SeqCst);
+    if clamped == 100 && prev < 100 {
+        // Plan-09 A2: when the sync was called done, and the counters at that point.
+        sync_timing::note_initial_sync_done();
+        counters::log_if_due(true, "initial sync done");
+    }
     if clamped > prev || (prev == -1 && clamped >= 0) {
         SYNC_LAST_EMITTED.store(clamped, std::sync::atomic::Ordering::SeqCst);
         SYNC_PAUSED_UI.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1927,6 +1937,8 @@ fn save_global_cache_to_disk_throttled(force: bool) {
     // Holding all of them while copying deadlocked against readers that take two of them in
     // another order, which froze the bridge in the 2026-12-10 sign-in retest. The copies can be
     // a moment apart, which is fine for a cache that is rewritten every few seconds.
+    // Read before MESSAGES is copied: every message counted so far is in the copy (plan-09 A2).
+    let stored_new_at_copy = counters::COUNTERS.stored_new_now();
     let chats = CHATS.lock_or_recover().clone().unwrap_or_default();
     let messages = MESSAGES.lock_or_recover().clone().unwrap_or_default();
     let pushnames = PUSHNAMES.lock_or_recover().clone().unwrap_or_default();
@@ -1938,6 +1950,7 @@ fn save_global_cache_to_disk_throttled(force: bool) {
     write_cache_in_background(
         path,
         BridgeCache { chats, messages, pushnames, group_names, lid_mappings, contact_names, media_params },
+        Some(stored_new_at_copy),
     );
 }
 
@@ -1970,6 +1983,7 @@ fn save_cache_to_disk(
             contact_names: contact_names.clone(),
             media_params,
         },
+        None,
     );
 }
 
@@ -1987,9 +2001,12 @@ fn try_begin_cache_write() -> bool {
 }
 
 /// Writes a copy of the cache on its own thread. The caller has claimed the writer with
-/// try_begin_cache_write; this releases it when the write ends.
-fn write_cache_in_background(path: String, cache: BridgeCache) {
+/// try_begin_cache_write; this releases it when the write ends. `stored_new_at_copy` is the
+/// delivery counter read before the messages were copied (plan-09 A2), when the copy is of the
+/// bridge's live maps.
+fn write_cache_in_background(path: String, cache: BridgeCache, stored_new_at_copy: Option<u64>) {
     std::thread::spawn(move || {
+        let write_started = std::time::Instant::now();
         struct SaveGuard;
         impl Drop for SaveGuard {
             fn drop(&mut self) {
@@ -2051,9 +2068,19 @@ fn write_cache_in_background(path: String, cache: BridgeCache) {
         if let Ok(json) = serde_json::to_string(&cache) {
             let tmp_path = format!("{}.tmp", path);
             if std::fs::write(&tmp_path, json.as_bytes()).is_ok() {
-                if std::fs::rename(&tmp_path, &path).is_err() {
+                let mut in_place = std::fs::rename(&tmp_path, &path).is_ok();
+                if !in_place {
                     let _ = std::fs::remove_file(&path);
-                    let _ = std::fs::rename(&tmp_path, &path);
+                    in_place = std::fs::rename(&tmp_path, &path).is_ok();
+                }
+                // Plan-09 A2: only a write that reached cache.json moves the "saved" mark.
+                if in_place && let Some(stored_new) = stored_new_at_copy {
+                    counters::COUNTERS.cache_saved(
+                        stored_new,
+                        write_started.elapsed().as_millis() as u64,
+                        json.len() as u64,
+                    );
+                    counters::log_if_due(false, "periodic");
                 }
             }
         }
@@ -4017,6 +4044,8 @@ pub extern "C" fn wa_authenticate_qr(
                         // again (plan-02 stage 2c). Bumped before that event, so the outbox's writes
                         // see the new generation.
                         SOCKET_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        // Plan-09 A2: this connection's sync is timed from here.
+                        sync_timing::note_connected();
                         reconnect::SERVER_ASKED_TO_SLOW_DOWN.store(false, std::sync::atomic::Ordering::SeqCst);
                         if let Ok(mut g) = client_ref.lock() {
                             *g = Some(client.clone());
@@ -4495,19 +4524,26 @@ pub extern "C" fn wa_authenticate_qr(
                                         }
                                     }
                                 }
+                                let decode_ms = locks_taken.saturating_duration_since(chunk_started).as_millis() as u64;
+                                let apply_ms = locks_taken.elapsed().as_millis() as u64;
                                 // Counts and times only (SEC-LOG-01). Tells a slow server from slow processing.
                                 bridge_log(
                                     BRIDGE_LOG_INFO,
                                     &format!(
-                                        "History chunk: type {}, progress {}, {} conversations, {} messages; processed in {} ms, chat and message locks held {} ms.",
+                                        "History chunk: type {}, progress {}, {} conversations, {} messages; processed in {} ms (decoding {} ms), chat and message locks held {} ms.",
                                         st,
                                         raw_progress,
                                         convs_slice.len(),
                                         chunk_messages,
                                         chunk_started.elapsed().as_millis(),
-                                        locks_taken.elapsed().as_millis()
+                                        decode_ms,
+                                        apply_ms
                                     ),
                                 );
+                                // Plan-09 A2: delivery counters and sync-stage timing.
+                                counters::add(Count::HistoryChunks);
+                                counters::add_n(Count::HistoryMessages, chunk_messages as u64);
+                                sync_timing::note_history_chunk(st as i32, raw_progress as i32, chunk_messages as u64, decode_ms, apply_ms, is_pdo);
 
                                 // Run full backfill for history syncs or when new identity/pushname mappings arrived; skip full scan on routine PDO scroll chunks
                                 if (!is_pdo && !convs_slice.is_empty()) || !pn_slice.is_empty() || !lid_slice.is_empty() || !ic_slice.is_empty() {
@@ -4641,9 +4677,11 @@ pub extern "C" fn wa_authenticate_qr(
                                 LAST_HISTORY_PROGRESS.store(0, std::sync::atomic::Ordering::SeqCst);
                                 LAST_HISTORY_EVENT_MS.store(0, std::sync::atomic::Ordering::SeqCst);
                                 bridge_log(BRIDGE_LOG_INFO, "Paired; waiting for the history sync.");
+                                sync_timing::note_paired();
                                 spawn_sync_progress_monitor(client.clone(), conn_epoch);
                             }
                             Event::OfflineSyncPreview(p) => {
+                                sync_timing::note_offline_preview(p.total as u64);
                                 if !INITIAL_SYNC_DONE.load(std::sync::atomic::Ordering::SeqCst) {
                                     if p.total > 0 {
                                         HAD_OFFLINE_BACKLOG.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -4658,6 +4696,10 @@ pub extern "C" fn wa_authenticate_qr(
                                 }
                             }
                             Event::OfflineSyncCompleted(_) => {
+                                sync_timing::note_offline_completed(
+                                    OFFLINE_BRIDGE_PROCESSED.load(std::sync::atomic::Ordering::SeqCst) as u64,
+                                );
+                                counters::log_if_due(true, "offline drain done");
                                 OFFLINE_IB_COMPLETED.store(true, std::sync::atomic::Ordering::SeqCst);
                                 request_name_backfill();
                                 save_global_cache_to_disk_throttled(false);
@@ -4679,6 +4721,7 @@ pub extern "C" fn wa_authenticate_qr(
                                     _ => "unknown".to_string(),
                                 };
                                 bridge_log(BRIDGE_LOG_INFO, &format!("WhatsApp connection lost ({kind})."));
+                                counters::log_if_due(true, "disconnected");
                                 // The reconnect watch takes it from here (reconnect.rs).
                                 reconnect::WAKE.notify_one();
                                 INITIAL_SYNC_DONE.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -5077,6 +5120,9 @@ pub extern "C" fn wa_authenticate_qr(
                     let client_ref = client_ref.clone();
                     async move {
                         let _msg_guard = HandlerActiveGuard::new(&ACTIVE_MESSAGE_HANDLERS);
+                        // Plan-09 A2: every live message the library hands over. With no
+                        // durability hook it has already acknowledged it to WhatsApp (R1).
+                        counters::add(Count::Received);
                         let (client_pn_user, client_lid_user) = if let Ok(guard) = client_ref.lock() {
                             if let Some(ref c) = *guard {
                                 (
@@ -5101,6 +5147,7 @@ pub extern "C" fn wa_authenticate_qr(
 
                         let mut raw_chat_id = ctx.info.source.chat.to_string();
                         if raw_chat_id == "status@broadcast" {
+                            counters::add(Count::StatusBroadcast);
                             return;
                         }
 
@@ -5373,6 +5420,7 @@ pub extern "C" fn wa_authenticate_qr(
                                     request_name_backfill();
                                 }
                             }
+                            counters::add(Count::Reaction);
                             return;
                         }
 
@@ -5416,6 +5464,7 @@ pub extern "C" fn wa_authenticate_qr(
                             if early_learned_pushname {
                                 request_name_backfill();
                             }
+                            counters::add(Count::HdCopy);
                             return;
                         }
 
@@ -5426,6 +5475,7 @@ pub extern "C" fn wa_authenticate_qr(
                             if early_learned_pushname {
                                 request_name_backfill();
                             }
+                            counters::add(Count::NothingToShow);
                             return;
                         }
 
@@ -5805,6 +5855,11 @@ pub extern "C" fn wa_authenticate_qr(
                             let mut msgs_guard = MESSAGES.lock_or_recover();
                             let msgs_map = msgs_guard.get_or_insert_with(HashMap::new);
                             let list = msgs_map.entry(target_key.clone()).or_default();
+                            // Plan-09 A2: counted inside the lock, so a cache copy taken after this
+                            // point holds the message and counts it as saved.
+                            let looked_up = if is_edit || is_revoke { &final_msg_id } else { &msg_id };
+                            let known = list.iter().any(|m| &m.id == looked_up);
+                            counters::add(if known { Count::StoredKnown } else { Count::StoredNew });
                             if is_edit {
                                 if let Some(pos) = list.iter().position(|m| m.id == final_msg_id) {
                                     list[pos].text = native_msg.text.clone();
@@ -7063,6 +7118,7 @@ fn apply_send_outcome(chat_key: &str, id: &str, is_self: bool, outcome: &SendOut
 /// that is still sending again, under the same ID, and that write is tracked).
 fn handle_message_ack(id: &str, server_ts: Option<i64>, error: Option<&str>) {
     let Some(send) = PENDING_SENDS.lock_or_recover().take(id) else { return };
+    counters::add(if error.is_none() { Count::ServerAcked } else { Count::ServerRejected });
     let outcome = match error {
         None => SendOutcome::Acked { server_ts },
         Some(code) => {
@@ -7095,12 +7151,14 @@ async fn write_claimed_send(
     let sent = tokio::time::timeout(write_timeout, client.send_message_with_options(to, message, options)).await;
     match map_timed(op, sent) {
         Ok(_) => {
+            counters::add(Count::SendWritten);
             if PENDING_SENDS.lock_or_recover().mark_written(id, attempt) {
                 spawn_ack_timer(client, id.to_string(), attempt);
             }
             Ok(())
         }
         Err(status) => {
+            counters::add(Count::SendWriteFailed);
             record_write_failure(id, attempt);
             Err(status)
         }
@@ -7126,6 +7184,7 @@ fn spawn_ack_timer(client: &Arc<Client>, id: String, attempt: u32) {
         let Some(connected) = client.upgrade().map(|c| c.is_connected()) else { return };
         let action = PENDING_SENDS.lock_or_recover().on_ack_timeout(&id, attempt, current_socket_generation(), connected);
         if action == TimeoutAction::StillWaiting {
+            counters::add(Count::AckTimeout);
             bridge_log(
                 BRIDGE_LOG_WARNING,
                 "a sent message had no reply from WhatsApp after 30 s; it keeps showing as sending until WhatsApp confirms it",
@@ -9351,6 +9410,8 @@ pub extern "C" fn wa_destroy_client(client_ptr: *mut c_void) {
         if client_ptr.is_null() {
             return;
         }
+        // Plan-09 A2: this run's totals, once more before the client goes.
+        counters::log_if_due(true, "closing");
         CONNECTION_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         NEEDS_SAVE_DISK.store(false, std::sync::atomic::Ordering::SeqCst);
         *BRIDGE_RUNTIME.lock_or_recover() = None;
