@@ -16,6 +16,9 @@
 *.cache.json
 *.cache.json.tmp
 
+# Recordings for replay tests (plan-09 A3). Scrubbed, but they stay on this PC.
+**/fixtures-local/
+
 # OS / Editor
 .DS_Store
 Thumbs.db

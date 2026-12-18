@@ -6,6 +6,8 @@ rem linker and libraries come from the newest Visual Studio (or Build Tools)
 rem install that has the C++ x64 tools, found with vswhere (-prerelease so
 rem Visual Studio Insiders/Preview installs are found too).
 rem Extra arguments are passed to cargo, for example: build_rust.bat --locked
+rem "build_rust.bat recorder" builds the bridge with the fixture recorder instead
+rem (plan-09 A3), into target\recorder. Only Debug builds of People use that one.
 setlocal
 cd /d "%~dp0"
 
@@ -33,4 +35,10 @@ set "PATH=%PATH%;%ProgramFiles(x86)%\Microsoft Visual Studio\Installer"
 call "%VCVARS%" >nul || exit /b 1
 
 :build
+if /i "%~1"=="recorder" goto recorder
 cargo build --release %*
+exit /b %errorlevel%
+
+:recorder
+cargo build --profile recorder --features fixture-recorder
+exit /b %errorlevel%

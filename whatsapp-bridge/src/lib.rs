@@ -39,6 +39,11 @@ mod counters;
 use counters::Count;
 mod sync_timing;
 
+// Plan-09 A3: records scrubbed events for replay tests. Not in the shipping DLL (SEC-REL-01).
+#[cfg(any(test, feature = "fixture-recorder"))]
+#[cfg_attr(not(feature = "fixture-recorder"), allow(dead_code))]
+mod fixtures;
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct StoredDownloadParams {
     pub direct_path: String,
@@ -3977,6 +3982,8 @@ pub extern "C" fn wa_authenticate_qr(
 
     let cache_path = format!("{}.cache.json", db_path_str);
     load_cache_from_disk(&cache_path, false);
+    #[cfg(feature = "fixture-recorder")]
+    fixtures::start_if_asked(&db_path_str, |line| bridge_log(BRIDGE_LOG_WARNING, line));
 
     let state = unsafe { &*(client_ptr as *mut WhatsAppBridgeState) };
     if let Ok(mut r) = state.runner.lock() {
@@ -4405,6 +4412,8 @@ pub extern "C" fn wa_authenticate_qr(
                 let cache_path = cache_path_events;
                 move |event, client| {
                     let _cache_path = cache_path.clone();
+                    #[cfg(feature = "fixture-recorder")]
+                    fixtures::record(&event);
                     async move {
                         match &*event {
                             Event::HistorySync(lazy) => {
@@ -9491,6 +9500,9 @@ async fn prepare_quit(client: Option<Arc<Client>>, runner: Option<JoinHandle<()>
     let delivered =
         tokio::task::spawn_blocking(|| events::wait_until_delivered(QUIT_EVENTS_LIMIT)).await.unwrap_or(false);
 
+    #[cfg(feature = "fixture-recorder")]
+    let _ = tokio::task::spawn_blocking(|| fixtures::finish(std::time::Duration::from_secs(3))).await;
+
     let complete = disconnected && handled && saved && delivered;
     bridge_log(
         if complete { BRIDGE_LOG_INFO } else { BRIDGE_LOG_WARNING },
@@ -10418,7 +10430,9 @@ mod tests {
     }
 
     /// Points the cache at a temporary file for one test. Take CACHE_TEST_LOCK first.
+    /// Holds the event test lock, as `SendTestState` does: both swap the process-wide MESSAGES.
     fn with_temp_cache_file(name: &str, test: impl FnOnce(&std::path::Path)) {
+        let _events = events::tests::EVENT_TEST_LOCK.lock_or_recover();
         wait_for_cache_writer_to_finish();
         let dir = std::env::temp_dir().join(format!("wa-bridge-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

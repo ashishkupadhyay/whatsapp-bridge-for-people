@@ -6,6 +6,11 @@ edition = "2024"
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+# Plan-09 A3: the fixture recorder (src/fixtures.rs). Never on in a DLL that ships (SEC-REL-01).
+# People\tools\fixtures\Record-Fixtures.ps1 builds it, with the `recorder` profile below.
+fixture-recorder = []
+
 [dependencies]
 tokio = { version = "1.0", features = ["full"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -28,3 +33,10 @@ debug = false
 # Required: the catch_unwind guards at the FFI edge (ffi_guard in lib.rs) only
 # work with unwinding. Never switch this to "abort" (ARCH-FFI-16).
 panic = "unwind"
+
+# The bridge with the fixture recorder, for Debug builds of the app. Its own folder
+# (target\recorder), so it can't end up where the shipping DLL is taken from.
+[profile.recorder]
+inherits = "release"
+lto = "off"
+codegen-units = 16
