@@ -423,7 +423,7 @@ pub extern "C" fn wa_register_log_callback(callback: extern "C" fn(c_int, *const
 /// Version of the C ABI. C# refuses to start with a bridge that reports a
 /// different value (ARCH-FFI-13). Bump it whenever an export's signature, a
 /// status code or a payload format changes.
-pub const WA_ABI_VERSION: u32 = 8;
+pub const WA_ABI_VERSION: u32 = 9;
 
 /// Status codes shared by command exports and completions. They mirror
 /// `People.Interop.BridgeStatus`; keep the two lists in step.
@@ -1931,7 +1931,12 @@ fn save_global_cache_to_disk_throttled(force: bool) {
     if !try_begin_cache_write() {
         return;
     }
+    let _ = copy_and_write_cache(path);
+}
 
+/// Copies the bridge's live maps and writes them to `path` on the writer's own thread, which it
+/// returns. The caller has claimed the writer.
+fn copy_and_write_cache(path: String) -> std::thread::JoinHandle<()> {
     // One global lock at a time (see the lock order note at the statics): each map is copied
     // under its own lock, released at the end of its own statement, before the next is taken.
     // Holding all of them while copying deadlocked against readers that take two of them in
@@ -1951,7 +1956,40 @@ fn save_global_cache_to_disk_throttled(force: bool) {
         path,
         BridgeCache { chats, messages, pushnames, group_names, lid_mappings, contact_names, media_params },
         Some(stored_new_at_copy),
-    );
+    )
+}
+
+/// Claims the single cache writer without asking a running write to save again, as
+/// `try_begin_cache_write` does.
+fn claim_cache_writer() -> bool {
+    IS_SAVING_DISK
+        .compare_exchange(false, true, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst)
+        .is_ok()
+}
+
+/// The last cache write before the app exits: waits for a running write to end, then writes the
+/// maps as they are now and returns once the file is in place. Blocks, so it runs on a blocking
+/// thread. False when the writer stayed busy for `limit`. Writes nothing when the maps are empty
+/// (nobody is signed in), so a quit right after a sign-out can't bring the deleted file back.
+fn save_cache_before_exit(limit: std::time::Duration) -> bool {
+    let Some(path) = CACHE_PATH.lock_or_recover().clone() else {
+        return true;
+    };
+    let no_chats = CHATS.lock_or_recover().as_ref().is_none_or(|m| m.is_empty());
+    let no_messages = MESSAGES.lock_or_recover().as_ref().is_none_or(|m| m.is_empty());
+    if no_chats && no_messages {
+        return true;
+    }
+    let deadline = std::time::Instant::now() + limit;
+    while !claim_cache_writer() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // The copy below is newer than any save asked for until now.
+    NEEDS_SAVE_DISK.store(false, std::sync::atomic::Ordering::SeqCst);
+    copy_and_write_cache(path).join().is_ok()
 }
 
 const MAX_CACHED_MESSAGES_PER_CHAT: usize = 500;
@@ -1990,10 +2028,7 @@ fn save_cache_to_disk(
 /// Claims the single cache writer. False if a write is already running: that write saves once
 /// more when it ends, so no change is lost.
 fn try_begin_cache_write() -> bool {
-    if IS_SAVING_DISK
-        .compare_exchange(false, true, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst)
-        .is_err()
-    {
+    if !claim_cache_writer() {
         NEEDS_SAVE_DISK.store(true, std::sync::atomic::Ordering::SeqCst);
         return false;
     }
@@ -2004,7 +2039,11 @@ fn try_begin_cache_write() -> bool {
 /// try_begin_cache_write; this releases it when the write ends. `stored_new_at_copy` is the
 /// delivery counter read before the messages were copied (plan-09 A2), when the copy is of the
 /// bridge's live maps.
-fn write_cache_in_background(path: String, cache: BridgeCache, stored_new_at_copy: Option<u64>) {
+fn write_cache_in_background(
+    path: String,
+    cache: BridgeCache,
+    stored_new_at_copy: Option<u64>,
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let write_started = std::time::Instant::now();
         struct SaveGuard;
@@ -2084,7 +2123,7 @@ fn write_cache_in_background(path: String, cache: BridgeCache, stored_new_at_cop
                 }
             }
         }
-    });
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -4722,6 +4761,7 @@ pub extern "C" fn wa_authenticate_qr(
                                 };
                                 bridge_log(BRIDGE_LOG_INFO, &format!("WhatsApp connection lost ({kind})."));
                                 counters::log_if_due(true, "disconnected");
+                                sync_timing::note_disconnected();
                                 // The reconnect watch takes it from here (reconnect.rs).
                                 reconnect::WAKE.notify_one();
                                 INITIAL_SYNC_DONE.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -9399,6 +9439,87 @@ pub extern "C" fn wa_canonicalize_chat_id(chat_id: *const c_char) -> *mut c_char
     })
 }
 
+/// Longest wait for each step of `wa_prepare_quit`. A normal quit takes a fraction of a second;
+/// these only bound a dead connection or a stuck step.
+const QUIT_DISCONNECT_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+const QUIT_RUNNER_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
+const QUIT_HANDLERS_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
+const QUIT_SAVE_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+const QUIT_EVENTS_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Gets the client ready for the app to exit (plan-09 A2, 2026-12-18). Async command with an
+/// empty payload: it disconnects from WhatsApp, lets the message handlers still running finish,
+/// writes `cache.json` and delivers the last events, so nothing the bridge received is lost with
+/// the process. `WA_ERR_TIMEOUT` means a step ran out of time; the others were still done.
+/// The client can't connect again afterwards: the app calls `wa_destroy_client` next and exits.
+/// Not for sign-out, which deletes the cache this writes.
+#[unsafe(no_mangle)]
+pub extern "C" fn wa_prepare_quit(client_ptr: *mut c_void, request_id: u64) -> c_int {
+    ffi_guard("wa_prepare_quit", WA_ERR_PANIC, || {
+        let Some(state) = (unsafe { bridge_state(client_ptr) }) else { return WA_ERR_INVALID_ARGUMENT };
+        let completion = match Completion::try_new(request_id) {
+            Ok(c) => c,
+            Err(status) => return status,
+        };
+        // Sends stopped here keep their clock and go out on the next start (ADR-P11).
+        uploads::stop_all();
+        downloads::stop_all();
+        let client = state.client.lock_or_recover().clone();
+        let runner = state.runner.lock_or_recover().take();
+        spawn_request(&state.runtime, completion, prepare_quit(client, runner));
+        WA_OK
+    })
+}
+
+async fn prepare_quit(client: Option<Arc<Client>>, runner: Option<JoinHandle<()>>) -> TaskResult {
+    let started = std::time::Instant::now();
+
+    let mut disconnected = true;
+    let has_client = client.is_some();
+    if let Some(client) = client {
+        disconnected = tokio::time::timeout(QUIT_DISCONNECT_LIMIT, client.disconnect()).await.is_ok();
+    }
+    // The runner ends by itself once its client has disconnected. With no client it is still
+    // starting one, which must not connect now.
+    if let Some(mut runner) = runner {
+        if !has_client || tokio::time::timeout(QUIT_RUNNER_LIMIT, &mut runner).await.is_err() {
+            runner.abort();
+        }
+    }
+    let handled = wait_for_handlers(QUIT_HANDLERS_LIMIT).await;
+    let saved = tokio::task::spawn_blocking(|| save_cache_before_exit(QUIT_SAVE_LIMIT)).await.unwrap_or(false);
+    let delivered =
+        tokio::task::spawn_blocking(|| events::wait_until_delivered(QUIT_EVENTS_LIMIT)).await.unwrap_or(false);
+
+    let complete = disconnected && handled && saved && delivered;
+    bridge_log(
+        if complete { BRIDGE_LOG_INFO } else { BRIDGE_LOG_WARNING },
+        &format!(
+            "Ready to quit after {} ms (disconnected: {disconnected}, messages handled: {handled}, cache saved: {saved}, events delivered: {delivered}).",
+            started.elapsed().as_millis()
+        ),
+    );
+    if complete { Ok(String::new()) } else { Err(WA_ERR_TIMEOUT) }
+}
+
+/// Waits until no message or history handler has been running for two looks in a row.
+async fn wait_for_handlers(limit: std::time::Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + limit;
+    let mut quiet_looks = 0;
+    loop {
+        let running = ACTIVE_HISTORY_HANDLERS.load(std::sync::atomic::Ordering::SeqCst)
+            + ACTIVE_MESSAGE_HANDLERS.load(std::sync::atomic::Ordering::SeqCst);
+        quiet_looks = if running == 0 { quiet_looks + 1 } else { 0 };
+        if quiet_looks >= 2 {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 /// Starts tearing down a client and returns at once (ARCH-FFI-11). The
 /// disconnect and the runtime shutdown run on a background thread
 /// (`wa-teardown`); commands still in flight complete with
@@ -10294,6 +10415,73 @@ mod tests {
         assert!(save_was_waiting, "the save should have been waiting for CONTACT_NAMES");
         assert!(pushnames_free, "the save held PUSHNAMES while it waited for CONTACT_NAMES");
         assert!(save_finished, "the save did not finish once CONTACT_NAMES was free");
+    }
+
+    /// Points the cache at a temporary file for one test. Take CACHE_TEST_LOCK first.
+    fn with_temp_cache_file(name: &str, test: impl FnOnce(&std::path::Path)) {
+        wait_for_cache_writer_to_finish();
+        let dir = std::env::temp_dir().join(format!("wa-bridge-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("cache.json");
+        let previous_path = CACHE_PATH.lock_or_recover().replace(file.to_string_lossy().into_owned());
+        let previous_messages = MESSAGES.lock_or_recover().take();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(&file)));
+        IS_SAVING_DISK.store(false, std::sync::atomic::Ordering::SeqCst);
+        *MESSAGES.lock_or_recover() = previous_messages;
+        *CACHE_PATH.lock_or_recover() = previous_path;
+        let _ = std::fs::remove_dir_all(&dir);
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[test]
+    fn the_save_before_exit_waits_for_a_running_write_and_is_on_disk_when_it_returns() {
+        let _serial = CACHE_TEST_LOCK.lock_or_recover();
+        with_temp_cache_file("exit-save", |file| {
+            *MESSAGES.lock_or_recover() = Some(HashMap::from([("quit-test-chat".to_string(), Vec::new())]));
+            // Another write is running.
+            assert!(claim_cache_writer());
+            assert!(!save_cache_before_exit(std::time::Duration::from_millis(50)));
+            assert!(!file.exists());
+
+            let saver = std::thread::spawn(|| save_cache_before_exit(std::time::Duration::from_secs(5)));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!saver.is_finished());
+            IS_SAVING_DISK.store(false, std::sync::atomic::Ordering::SeqCst);
+            assert!(saver.join().unwrap());
+            let json = std::fs::read_to_string(file).expect("cache.json is in place");
+            assert!(json.contains("quit-test-chat"));
+        });
+    }
+
+    #[test]
+    fn preparing_to_quit_with_no_connection_saves_and_stops_a_starting_runner() {
+        let _serial = CACHE_TEST_LOCK.lock_or_recover();
+        with_temp_cache_file("prepare-quit", |file| {
+            *MESSAGES.lock_or_recover() = Some(HashMap::from([("quit-test-chat".to_string(), Vec::new())]));
+            test_runtime().block_on(async {
+                let runner = tokio::spawn(std::future::pending::<()>());
+                let still_running = runner.abort_handle();
+                let _ = prepare_quit(None, Some(runner)).await;
+                for _ in 0..100 {
+                    if still_running.is_finished() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                assert!(still_running.is_finished());
+            });
+            assert!(std::fs::read_to_string(file).expect("cache.json is in place").contains("quit-test-chat"));
+        });
+    }
+
+    #[test]
+    fn preparing_to_quit_rejects_a_null_client() {
+        let _completions = setup_completions();
+        let id = next_request_id();
+        assert_eq!(wa_prepare_quit(std::ptr::null_mut(), id), WA_ERR_INVALID_ARGUMENT);
+        assert!(completions_for(id).is_empty());
     }
 
     #[test]

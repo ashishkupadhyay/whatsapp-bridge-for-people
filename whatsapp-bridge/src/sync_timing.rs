@@ -58,6 +58,14 @@ impl SyncTimeline {
         self.offline = None;
     }
 
+    /// The connection dropped. The offline preview of the next one arrives before `connected()`,
+    /// so without this its time would count from the connection that is gone (Ashish's Wi-Fi test,
+    /// 2026-12-18: "791937 ms after connecting"). A pairing keeps its own timeline, as above.
+    pub(crate) fn disconnected(&mut self) {
+        self.connected_at = None;
+        self.offline = None;
+    }
+
     /// The start of the sync the times refer to: the pairing if there is one, else the connection.
     fn origin(&self) -> (Option<Instant>, &'static str) {
         match self.paired_at {
@@ -112,10 +120,13 @@ impl SyncTimeline {
     }
 
     /// WhatsApp announced `total` messages waiting since the last connection.
-    pub(crate) fn offline_preview(&mut self, now: Instant, total: u64) -> Option<String> {
+    /// It usually comes just before the connection is reported, so there is often no time to give.
+    pub(crate) fn offline_preview(&mut self, now: Instant, total: u64) -> String {
         self.offline = Some((now, total));
-        let after = since(self.connected_at, now)?;
-        Some(format!("Sync timing: {total} offline messages announced {} after connecting.", fmt_ms(after)))
+        let after = since(self.connected_at, now)
+            .map(|ms| format!(" {} after connecting", fmt_ms(ms)))
+            .unwrap_or_default();
+        format!("Sync timing: {total} offline messages announced{after}.")
     }
 
     /// The offline drain finished; `processed` is what the bridge handled meanwhile.
@@ -179,6 +190,10 @@ pub(crate) fn note_connected() {
     with_timeline(|t| t.connected(Instant::now()));
 }
 
+pub(crate) fn note_disconnected() {
+    with_timeline(|t| t.disconnected());
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn note_history_chunk(sync_type: i32, progress: i32, messages: u64, decode_ms: u64, apply_ms: u64, is_on_demand: bool) {
     let lines = with_timeline(|t| t.history_chunk(Instant::now(), sync_type, progress, messages, decode_ms, apply_ms, is_on_demand));
@@ -188,7 +203,7 @@ pub(crate) fn note_history_chunk(sync_type: i32, progress: i32, messages: u64, d
 }
 
 pub(crate) fn note_offline_preview(total: u64) {
-    log(with_timeline(|t| t.offline_preview(Instant::now(), total)));
+    log(Some(with_timeline(|t| t.offline_preview(Instant::now(), total))));
 }
 
 pub(crate) fn note_offline_completed(processed: u64) {
@@ -255,8 +270,8 @@ mod tests {
         t.connected(t0);
 
         assert_eq!(
-            t.offline_preview(at(t0, 900), 240).as_deref(),
-            Some("Sync timing: 240 offline messages announced 900 ms after connecting.")
+            t.offline_preview(at(t0, 900), 240),
+            "Sync timing: 240 offline messages announced 900 ms after connecting."
         );
         assert_eq!(
             t.offline_completed(at(t0, 3_400), 238).as_deref(),
@@ -267,6 +282,37 @@ mod tests {
             t.initial_sync_done(at(t0, 4_000)).as_deref(),
             Some("Sync timing: initial sync done 4000 ms after connecting (0 history chunks, 0 messages).")
         );
+    }
+
+    #[test]
+    fn a_preview_before_the_reconnect_is_reported_never_counts_from_the_old_connection() {
+        let t0 = Instant::now();
+        let mut t = SyncTimeline::default();
+        t.connected(t0);
+        t.initial_sync_done(at(t0, 1_000));
+
+        t.disconnected();
+        assert_eq!(t.offline_preview(at(t0, 800_000), 5), "Sync timing: 5 offline messages announced.");
+        assert_eq!(
+            t.offline_completed(at(t0, 800_006), 0).as_deref(),
+            Some("Sync timing: offline drain done in 6 ms (5 announced, 0 handled by the bridge).")
+        );
+        t.connected(at(t0, 800_010));
+        assert_eq!(
+            t.initial_sync_done(at(t0, 801_310)).as_deref(),
+            Some("Sync timing: initial sync done 1300 ms after connecting (0 history chunks, 0 messages).")
+        );
+    }
+
+    #[test]
+    fn the_reconnect_right_after_a_pairing_keeps_the_pairing_time() {
+        let t0 = Instant::now();
+        let mut t = SyncTimeline::default();
+        t.paired(t0);
+        t.disconnected();
+        t.connected(at(t0, 2_000));
+        let first = t.history_chunk(at(t0, 12_000), 0, 0, 120, 30, 20, false);
+        assert_eq!(first, vec!["Sync timing: first history chunk 12000 ms after pairing (type 0).".to_string()]);
     }
 
     #[test]

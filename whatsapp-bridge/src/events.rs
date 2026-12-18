@@ -45,6 +45,8 @@ struct Queue {
     /// Latest progress event per key, in first-seen order.
     progress: HashMap<String, String>,
     progress_order: Vec<String>,
+    /// The flusher has taken a batch and C# hasn't returned from it yet.
+    delivering: bool,
 }
 
 impl Queue {
@@ -154,9 +156,11 @@ fn flush_loop() {
                 }
                 q = wake.wait_timeout(q, deadline - now).unwrap_or_else(|p| p.into_inner()).0;
             }
+            q.delivering = true;
             q.take_batch()
         };
         if batch.is_empty() {
+            lock(&QUEUE.0).delivering = false;
             continue;
         }
         let sink = *lock(&SINK);
@@ -170,6 +174,25 @@ fn flush_loop() {
                 crate::bridge_log(crate::BRIDGE_LOG_ERROR, "wa-events: panic while delivering a batch");
             }
         }
+        lock(&QUEUE.0).delivering = false;
+    }
+}
+
+/// Waits until every event queued so far has reached C# (quit). Blocks the calling thread for at
+/// most `limit`; false when events were still waiting then.
+pub fn wait_until_delivered(limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    loop {
+        {
+            let q = lock(&QUEUE.0);
+            if q.is_empty() && !q.delivering {
+                return true;
+            }
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -348,6 +371,21 @@ pub(crate) mod tests {
         assert_eq!(events[50]["chatId"], "123@s.whatsapp.net");
         // 51 events pushed within one window must not mean 51 calls into C#.
         assert!(CALLS.load(Ordering::SeqCst) - calls_before <= 3);
+        register(None, std::ptr::null_mut());
+    }
+
+    #[test]
+    fn waiting_for_delivery_returns_once_csharp_has_every_event() {
+        let _g = start_collecting();
+        for i in 0..(MAX_BATCH_EVENTS as i32 * 3) {
+            push(BridgeEvent::SyncProgress { percent: i });
+        }
+        assert!(wait_until_delivered(Duration::from_secs(5)));
+        let received: usize = lock(&BATCHES)
+            .iter()
+            .map(|b| serde_json::from_str::<Vec<serde_json::Value>>(b).expect("batch is a JSON array").len())
+            .sum();
+        assert_eq!(received, MAX_BATCH_EVENTS * 3);
         register(None, std::ptr::null_mut());
     }
 
