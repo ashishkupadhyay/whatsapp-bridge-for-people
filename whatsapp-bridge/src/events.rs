@@ -220,6 +220,9 @@ pub enum BridgeEvent<'a> {
     SyncProgress { percent: i32 },
     /// The user read a chat on another device.
     ChatRead { chat_id: &'a str },
+    /// The user deleted this message for themselves, on another device or here. Sent whether or
+    /// not the bridge still had the message (ABI 10).
+    MessageDeleted { chat_id: &'a str, message_id: &'a str },
     /// Messages were added to this chat by history sync or a name backfill.
     HistoryChunk { chat_id: &'a str },
     /// 1 connected, 0 reconnecting, -1 failed or logged out.
@@ -483,13 +486,23 @@ pub(crate) mod tests {
             encode(&BridgeEvent::HistoryChunk { chat_id: "g@g.us" }),
             encode(&BridgeEvent::DownloadProgress { message_id: "M", written: 1, total: 2 }),
             encode(&BridgeEvent::UploadProgress { message_id: "U", phase: "uploading", done: 3, total: 4 }),
+            encode(&BridgeEvent::MessageDeleted { chat_id: "g@g.us", message_id: "D" }),
         ];
         let batch: Vec<String> = all.into_iter().map(|e| e.expect("encodes")).collect();
         let parsed: Vec<serde_json::Value> = serde_json::from_str(&batch_json(&batch)).expect("batch");
         let types: Vec<&str> = parsed.iter().map(|e| e["type"].as_str().expect("type")).collect();
         assert_eq!(
             types,
-            ["pictureUpdated", "qr", "authenticated", "error", "historyChunk", "downloadProgress", "uploadProgress"]
+            [
+                "pictureUpdated",
+                "qr",
+                "authenticated",
+                "error",
+                "historyChunk",
+                "downloadProgress",
+                "uploadProgress",
+                "messageDeleted"
+            ]
         );
         assert_eq!(parsed[0]["chatId"], "1");
         assert_eq!(parsed[5]["messageId"], "M");
@@ -497,6 +510,8 @@ pub(crate) mod tests {
         assert_eq!(parsed[6]["phase"], "uploading");
         assert_eq!(parsed[6]["done"], 3);
         assert_eq!(parsed[6]["total"], 4);
+        assert_eq!(parsed[7]["chatId"], "g@g.us");
+        assert_eq!(parsed[7]["messageId"], "D");
         // The type tag comes first, which the C# polymorphic reader relies on.
         assert!(batch.iter().all(|e| e.starts_with("{\"type\":")));
     }

@@ -57,6 +57,8 @@ impl Client {
     ///
     /// `Event::RawNode` remains enabled until every acquired lease is dropped.
     pub fn acquire_raw_node_forwarding(self: &Arc<Self>) -> RawNodeLease {
+        // People local patch: Rust 1.95 renamed `fetch_update` to `try_update`; this crate supports 1.94.
+        #[allow(deprecated)]
         let incremented = self
             .raw_node_forwarding
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
@@ -81,6 +83,8 @@ impl Client {
     ///
     /// [`Event::DecryptedPayload`]: wacore::types::events::Event::DecryptedPayload
     pub fn acquire_decrypted_payload_forwarding(self: &Arc<Self>) -> DecryptedPayloadLease {
+        // People local patch: Rust 1.95 renamed `fetch_update` to `try_update`; this crate supports 1.94.
+        #[allow(deprecated)]
         let incremented = self
             .decrypted_payload_forwarding
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
@@ -114,6 +118,8 @@ impl Client {
     ///
     /// [`Event::EncDecryptFailed`]: wacore::types::events::Event::EncDecryptFailed
     pub fn acquire_enc_decrypt_failed_forwarding(self: &Arc<Self>) -> EncDecryptFailedLease {
+        // People local patch: Rust 1.95 renamed `fetch_update` to `try_update`; this crate supports 1.94.
+        #[allow(deprecated)]
         let incremented = self
             .enc_decrypt_failed_forwarding
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {

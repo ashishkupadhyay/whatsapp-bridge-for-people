@@ -441,6 +441,8 @@ fn is_time(key: &str, value: &str) -> bool {
 fn is_protocol_word(kind: &str, key: &str, value: &str) -> bool {
     let is_word = value.len() <= 40 && value.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_' || b == b'-');
     match key {
+        // What a message does to another one ("1" edit, "2" pin, "7" and "8" delete).
+        "edit" if matches!(value.len(), 1 | 2) && value.bytes().all(|b| b.is_ascii_digit()) => true,
         "type" | "category" | "origin" | "addressing_mode" | "edit" | "media_type" | "update_type"
         | "unavailable_type" | "decrypt_fail_mode" | "class" | "dirty_type" | "request_method" => is_word,
         "reason" => is_word && matches!(kind, "Disconnected" | "ConnectFailure"),
@@ -867,7 +869,7 @@ mod tests {
             "timestamp": "2026-12-18T17:49:16Z",
             "action": { "pinned": true, "full_name": SECRET, "note": SECRET, "latitude": 12.5, "user_fbid": 919812345678u64 },
             "reason": SECRET, "type": "has spaces so not a word", "raw": { "tag": SECRET },
-            "12345678": 1,
+            "12345678": 1, "info": { "edit": "7" }, "note2": { "edit": "123" },
         }));
         assert_clean(out.to_string().as_bytes(), "event");
         assert_eq!(out["timestamp"], "2026-12-18T17:49:16Z");
@@ -875,6 +877,8 @@ mod tests {
         assert_eq!(out["jid"]["device"], 3);
         assert_eq!(out["action"]["pinned"], true);
         assert!(out.get("raw").is_none());
+        assert_eq!(out["info"]["edit"], "7", "tells an edit, a pin and a delete apart");
+        assert_ne!(out["note2"]["edit"], "123");
     }
 
     #[test]

@@ -66,7 +66,9 @@ impl FlushScope {
         // guard is alive, and usize::MAX/2 live guards is more Arcs than the
         // address space holds — so refusing to track is a formality, handled
         // the same way as a closed scope.
-        if self
+        // People local patch: Rust 1.95 renamed `fetch_update` to `try_update`; this crate supports 1.94.
+        #[allow(deprecated)]
+        let refused = self
             .state
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
                 if state & CLOSED != 0 {
@@ -74,8 +76,8 @@ impl FlushScope {
                 }
                 state.checked_add(ONE_TRACKED)
             })
-            .is_err()
-        {
+            .is_err();
+        if refused {
             #[cfg(test)]
             self.track_rejections.fetch_add(1, Ordering::Relaxed);
             return None;

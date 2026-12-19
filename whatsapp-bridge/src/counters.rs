@@ -29,6 +29,8 @@ pub(crate) enum Count {
     HdCopy,
     /// Protocol messages and stubs with nothing to show (E2EE notices and the like).
     NothingToShow,
+    /// Messages the user had already deleted for themselves, on the phone or here: not stored.
+    DeletedForMe,
     /// Messages the bridge stored as new.
     StoredNew,
     /// Messages the bridge already had: a redelivery, an edit or a delete for everyone.
@@ -51,7 +53,7 @@ pub(crate) enum Count {
     CacheSaves,
 }
 
-const COUNT_KINDS: usize = 15;
+const COUNT_KINDS: usize = 16;
 
 impl Count {
     const fn index(self) -> usize {
@@ -95,6 +97,7 @@ impl Snapshot {
             + self.get(Count::Reaction)
             + self.get(Count::HdCopy)
             + self.get(Count::NothingToShow)
+            + self.get(Count::DeletedForMe)
             + self.get(Count::StoredNew)
             + self.get(Count::StoredKnown);
         self.get(Count::Received).saturating_sub(explained)
@@ -170,7 +173,7 @@ impl Counters {
     fn format_line(&self, s: &Snapshot, reason: &str) -> String {
         format!(
             "Delivery counters ({reason}, this run): received {} (acknowledged to WhatsApp on receipt), \
-             stored new {}, already known {}, reactions {}, HD copies {}, nothing to show {}, status updates {}, \
+             stored new {}, already known {}, reactions {}, HD copies {}, nothing to show {}, deleted for me {}, status updates {}, \
              unexplained {}; cache.json writes {}, new messages not in cache.json yet {}, last write {} ms ({} KB); \
              history chunks {}, history messages {}; sends written {}, write failures {}, server acks {}, \
              rejected {}, no ack after 30 s {}.",
@@ -180,6 +183,7 @@ impl Counters {
             s.get(Count::Reaction),
             s.get(Count::HdCopy),
             s.get(Count::NothingToShow),
+            s.get(Count::DeletedForMe),
             s.get(Count::StatusBroadcast),
             s.unexplained(),
             s.get(Count::CacheSaves),
@@ -231,13 +235,14 @@ mod tests {
     #[test]
     fn every_received_message_is_explained_by_one_outcome() {
         let c = Counters::new();
-        for _ in 0..7 {
+        for _ in 0..8 {
             c.add(Count::Received);
         }
         c.add(Count::StatusBroadcast);
         c.add(Count::Reaction);
         c.add(Count::HdCopy);
         c.add(Count::NothingToShow);
+        c.add(Count::DeletedForMe);
         c.add_n(Count::StoredNew, 2);
         c.add(Count::StoredKnown);
 

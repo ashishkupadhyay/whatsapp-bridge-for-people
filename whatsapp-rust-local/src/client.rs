@@ -200,6 +200,8 @@ impl SentFrameTap {
     /// [`Client::acquire_sent_frame_forwarding`], which pairs this with a lease
     /// that releases it on drop; a caller here owns that pairing itself.
     pub(crate) fn acquire(&self) {
+        // People local patch: Rust 1.95 renamed `fetch_update` to `try_update`; this crate supports 1.94.
+        #[allow(deprecated)]
         let incremented = self
             .forwarding
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {

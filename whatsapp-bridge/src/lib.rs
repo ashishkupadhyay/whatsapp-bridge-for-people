@@ -33,6 +33,7 @@ mod downloads;
 mod send_details;
 use send_details::SendDetails;
 mod hd_media;
+mod deleted_for_me;
 
 // Plan-09 stage A2: delivery counters and sync stage timing, numbers only (REL-OBS-01, SEC-LOG-01).
 mod counters;
@@ -428,7 +429,7 @@ pub extern "C" fn wa_register_log_callback(callback: extern "C" fn(c_int, *const
 /// Version of the C ABI. C# refuses to start with a bridge that reports a
 /// different value (ARCH-FFI-13). Bump it whenever an export's signature, a
 /// status code or a payload format changes.
-pub const WA_ABI_VERSION: u32 = 9;
+pub const WA_ABI_VERSION: u32 = 10;
 
 /// Status codes shared by command exports and completions. They mirror
 /// `People.Interop.BridgeStatus`; keep the two lists in step.
@@ -2626,30 +2627,6 @@ fn get_chat_candidate_keys_with_rev(
     candidates
 }
 
-fn find_message_refs_for_chat<'a>(
-    map: &'a HashMap<String, Vec<NativeMessage>>,
-    chat_id: &str,
-    lid_mappings: &HashMap<String, String>,
-) -> Vec<&'a NativeMessage> {
-    let candidates = get_chat_candidate_keys(chat_id, lid_mappings);
-    let mut found = Vec::new();
-    let mut matched = false;
-    for cand in &candidates {
-        if let Some(list) = map.get(cand) {
-            found.extend(list.iter());
-            matched = true;
-        }
-    }
-    if !matched {
-        for (k, list) in map.iter() {
-            if chat_ids_match(k, chat_id, lid_mappings) {
-                found.extend(list.iter());
-            }
-        }
-    }
-    found
-}
-
 pub fn format_phone_number(raw: &str) -> String {
     let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
     if digits.is_empty() {
@@ -3663,6 +3640,10 @@ fn process_single_conversation(
     // Index the chat's messages by ID once, instead of a linear search per history message.
     let mut index_by_id: HashMap<String, usize> = existing_msgs.iter().enumerate().map(|(i, m)| (m.id.clone(), i)).collect();
     for mut m in chat_msgs {
+        // The phone's copy of the chat from before the user deleted this one for themselves.
+        if deleted_for_me::contains(&m.id) {
+            continue;
+        }
         hd_media::apply(&mut m);
         if let Some(pos) = index_by_id.get(&m.id).copied() {
             if m.isHd && hd_media::apply(&mut existing_msgs[pos]) {
@@ -3886,6 +3867,7 @@ pub extern "C" fn wa_clear_session(db_path: *const c_char) -> c_int {
     if let Ok(mut g) = PENDING_RECEIPTS.lock() { *g = Some(HashMap::new()); }
     if let Ok(mut g) = FAILED_PICTURES.lock() { *g = Some(HashMap::new()); }
     PENDING_SENDS.lock_or_recover().clear();
+    deleted_for_me::clear();
     // Uploads stop and kept encrypted files go; the folder itself is deleted below.
     uploads::stop_all();
     downloads::stop_all();
@@ -5124,6 +5106,11 @@ pub extern "C" fn wa_authenticate_qr(
                                     }
                                 }
                             }
+                            // Deleted for me on the phone or another linked device, or the echo
+                            // of a delete made here (F-SYNC-07).
+                            Event::DeleteMessageForMeUpdate(u) => {
+                                deleted_for_me::on_remote(&u.chat_jid.to_string(), &u.message_id, u.from_me);
+                            }
                             Event::DirtyState(ds) => {
                                 if matches!(
                                     ds.dirty_type,
@@ -5862,6 +5849,15 @@ pub extern "C" fn wa_authenticate_qr(
                         } else {
                             msg_id.clone()
                         };
+                        // The delete got here before its message, or this is a late edit or
+                        // "delete for everyone" of a message deleted for me: don't bring it back.
+                        if deleted_for_me::contains(&final_msg_id) {
+                            if learned_lid || learned_new_push {
+                                request_name_backfill();
+                            }
+                            counters::add(Count::DeletedForMe);
+                            return;
+                        }
 
                         let (eff_text, eff_media_type) = if is_revoke {
                             (if is_outgoing { "You deleted this message".to_string() } else { "This message was deleted".to_string() }, "revoked".to_string())
@@ -8447,23 +8443,7 @@ async fn delete_message_for_me_task(
     // network call below can't bring back a message deleted while it was still sending. That
     // includes the chat's preview: the app stores a preview it doesn't have as a message, and
     // after a restart its outbox sent one that had been deleted while sending (2c retest 2).
-    let (stored_key, new_preview) = {
-        let mut guard = MESSAGES.lock_or_recover();
-        match guard.as_mut() {
-            Some(map) => remove_deleted_for_me(map, &chat_id_str, &msg_id_str, from_me),
-            None => (None, None),
-        }
-    };
-    PENDING_SENDS.lock_or_recover().forget(&msg_id_str);
-    // A media message deleted while it uploads stops uploading (plan-02 stage 2b).
-    if from_me {
-        uploads::cancel(&msg_id_str);
-    }
-    // CHATS only once MESSAGES is released (lock order above the statics, ARCH-FFI-15).
-    let preview_key = stored_key.as_deref().unwrap_or(&chat_id_str);
-    if replace_deleted_preview(preview_key, &msg_id_str, from_me, new_preview) {
-        schedule_chats_updated();
-    }
+    deleted_for_me::apply(&raw_chat_id, &msg_id_str, from_me);
     save_global_cache_to_disk();
 
     let res = tokio::time::timeout(
@@ -8529,22 +8509,25 @@ fn heal_chat_previews(chats: &mut HashMap<String, NativeChat>, msgs: &HashMap<St
 /// Removes the message `id` the user deleted for themselves from its chat in `map`. The chat is
 /// stored under `chat_key`, or, for the user's own message, possibly under the chat's other ID
 /// (LID or phone number), as `find_outgoing_key` allows. Returns that key and the message the
-/// chat's preview should show now; `(None, None)` when the message isn't stored.
+/// chat's preview should show now. The key is `None` when the message isn't stored; the chat's
+/// preview can still show it.
 fn remove_deleted_for_me(
     map: &mut HashMap<String, Vec<NativeMessage>>,
     chat_key: &str,
     id: &str,
     from_me: bool,
 ) -> (Option<String>, Option<NativeMessage>) {
-    let key = if map.get(chat_key).is_some_and(|list| list.iter().any(|m| m.id == id)) {
+    let key = if map.get(chat_key).is_some_and(|list| list.iter().any(|m| m.id == id && m.isOutgoing == from_me)) {
         Some(chat_key.to_string())
     } else if from_me {
         find_outgoing_key(map, chat_key, id)
     } else {
         None
     };
-    let Some(list) = key.as_ref().and_then(|k| map.get_mut(k)) else { return (None, None) };
-    list.retain(|m| m.id != id);
+    let Some(list) = key.as_ref().and_then(|k| map.get_mut(k)) else {
+        return (None, map.get(chat_key).and_then(|list| preview_candidate(list)));
+    };
+    list.retain(|m| m.id != id || m.isOutgoing != from_me);
     let preview = preview_candidate(list);
     (key, preview)
 }
@@ -9771,6 +9754,7 @@ mod tests {
             let messages = MESSAGES.lock_or_recover().take();
             let receipts = PENDING_RECEIPTS.lock_or_recover().take();
             PENDING_SENDS.lock_or_recover().clear();
+            deleted_for_me::clear();
             if let Some(message) = stored {
                 let mut chat = test_chat(SEND_TEST_CHAT, "Ana", message.timestamp);
                 chat.lastMessage = Some(message.clone());
@@ -9813,6 +9797,7 @@ mod tests {
             *MESSAGES.lock_or_recover() = self.messages.take();
             *PENDING_RECEIPTS.lock_or_recover() = self.receipts.take();
             PENDING_SENDS.lock_or_recover().clear();
+            deleted_for_me::clear();
             reset_chat_delta();
             events::register(None, std::ptr::null_mut());
         }
@@ -11126,11 +11111,231 @@ mod tests {
 
         // Not stored, and not the preview: nothing changes.
         let (key, preview) = remove_deleted_for_me(&mut messages, SEND_TEST_CHAT, SEND_TEST_ID, true);
-        assert!(key.is_none() && preview.is_none());
-        assert!(!replace_preview_in(&mut chats, SEND_TEST_CHAT, SEND_TEST_ID, true, None));
+        assert!(key.is_none());
+        assert_eq!(preview.as_ref().map(|m| m.id.as_str()), Some(kept.id.as_str()), "only for a preview that shows the deleted one");
+        assert!(!replace_preview_in(&mut chats, SEND_TEST_CHAT, SEND_TEST_ID, true, preview));
         // Someone else's message with the same ID is not the user's deleted one.
         assert!(!replace_preview_in(&mut chats, SEND_TEST_CHAT, &kept.id, false, None));
         assert_eq!(chats[SEND_TEST_CHAT].lastMessage.as_ref().map(|m| m.id.as_str()), Some(kept.id.as_str()));
         assert_eq!(messages[SEND_TEST_CHAT].len(), 1);
+    }
+
+    // 2026-12-19 (F-SYNC-07): "Delete for me" on the phone left the message on this PC, because
+    // the event handler's catch-all arm dropped `DeleteMessageForMeUpdate`.
+
+    fn test_incoming(id: &str, chat: &str, ts: i64) -> NativeMessage {
+        let mut m = test_outgoing(id, 0, ts);
+        m.chatId = chat.to_string();
+        m.senderId = "15550003333@s.whatsapp.net".to_string();
+        m.senderName = "Ben".to_string();
+        m.isOutgoing = false;
+        m
+    }
+
+    /// Stores `list` as the only messages of `chat`, with the last one as its preview.
+    fn store_chat(chat: &str, list: Vec<NativeMessage>) {
+        let last = list.last().cloned().expect("a message");
+        let mut c = test_chat(chat, "Test", last.timestamp);
+        c.lastMessage = Some(last);
+        CHATS.lock_or_recover().get_or_insert_with(HashMap::new).insert(chat.to_string(), c);
+        MESSAGES.lock_or_recover().get_or_insert_with(HashMap::new).insert(chat.to_string(), list);
+    }
+
+    fn stored_ids(chat: &str) -> Vec<String> {
+        let guard = MESSAGES.lock_or_recover();
+        guard.as_ref().and_then(|m| m.get(chat)).map(|l| l.iter().map(|m| m.id.clone()).collect()).unwrap_or_default()
+    }
+
+    fn preview_id(chat: &str) -> Option<String> {
+        let guard = CHATS.lock_or_recover();
+        guard.as_ref().and_then(|c| c.get(chat)).and_then(|c| c.lastMessage.as_ref()).map(|m| m.id.clone())
+    }
+
+    /// The `messageDeleted` events that reached the app so far, as (chat, message).
+    fn deleted_events() -> Vec<(String, String)> {
+        assert!(events::wait_until_delivered(std::time::Duration::from_secs(5)));
+        events::tests::collected_events(0)
+            .iter()
+            .filter(|e| e["type"] == "messageDeleted")
+            .map(|e| (e["chatId"].as_str().unwrap_or_default().to_string(), e["messageId"].as_str().unwrap_or_default().to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_phone_delete_removes_own_and_received_messages_and_moves_the_preview() {
+        let _state = SendTestState::new(None);
+        let group = "120363000000000077@g.us";
+        store_chat(
+            group,
+            vec![
+                test_incoming("DFM-G1", group, 100),
+                test_incoming("DFM-G2", group, 200),
+                test_outgoing("DFM-G3", 3, 300),
+            ],
+        );
+
+        deleted_for_me::on_remote(group, "DFM-G3", true);
+        assert_eq!(stored_ids(group), ["DFM-G1", "DFM-G2"]);
+        assert_eq!(preview_id(group).as_deref(), Some("DFM-G2"), "the preview moves to the one before");
+
+        deleted_for_me::on_remote(group, "DFM-G2", false);
+        // The same delete again, as a resync sends it.
+        deleted_for_me::on_remote(group, "DFM-G2", false);
+        assert_eq!(stored_ids(group), ["DFM-G1"]);
+        assert_eq!(preview_id(group).as_deref(), Some("DFM-G1"));
+
+        // The other direction names another message: nothing goes.
+        deleted_for_me::apply(group, "DFM-G1", true);
+        assert_eq!(stored_ids(group), ["DFM-G1"]);
+
+        // The app hears of each one, since its database can hold more than the bridge does.
+        let expected = ["DFM-G3", "DFM-G2", "DFM-G2"].map(|id| (group.to_string(), id.to_string()));
+        assert_eq!(deleted_events(), expected);
+    }
+
+    #[test]
+    fn a_phone_delete_finds_a_chat_stored_under_its_other_id() {
+        let _state = SendTestState::new(None);
+        let previous_lids = LID_MAPPINGS.lock_or_recover().take();
+        let lid = "987650000000001";
+        *LID_MAPPINGS.lock_or_recover() = Some(HashMap::from([
+            (lid.to_string(), "15550002222".to_string()),
+            (format!("{lid}@lid"), SEND_TEST_CHAT.to_string()),
+        ]));
+        store_chat(
+            SEND_TEST_CHAT,
+            vec![test_incoming("DFM-L1", SEND_TEST_CHAT, 100), test_incoming("DFM-L2", SEND_TEST_CHAT, 200)],
+        );
+
+        // The phone names the chat by its LID.
+        deleted_for_me::on_remote(&format!("{lid}@lid"), "DFM-L2", false);
+        *LID_MAPPINGS.lock_or_recover() = previous_lids;
+
+        assert_eq!(stored_ids(SEND_TEST_CHAT), ["DFM-L1"]);
+        assert_eq!(preview_id(SEND_TEST_CHAT).as_deref(), Some("DFM-L1"));
+        assert_eq!(deleted_events(), [(SEND_TEST_CHAT.to_string(), "DFM-L2".to_string())]);
+    }
+
+    #[test]
+    fn a_preview_whose_message_is_not_stored_is_replaced_by_the_newest_stored_one() {
+        let _state = SendTestState::new(None);
+        store_chat(
+            SEND_TEST_CHAT,
+            vec![test_incoming("DFM-P1", SEND_TEST_CHAT, 100), test_incoming("DFM-P2", SEND_TEST_CHAT, 200)],
+        );
+        MESSAGES.lock_or_recover().as_mut().and_then(|m| m.get_mut(SEND_TEST_CHAT)).expect("chat").pop();
+
+        deleted_for_me::on_remote(SEND_TEST_CHAT, "DFM-P2", false);
+
+        assert_eq!(preview_id(SEND_TEST_CHAT).as_deref(), Some("DFM-P1"));
+    }
+
+    #[test]
+    fn a_message_deleted_before_it_arrived_stays_away_from_history_too() {
+        const CHAT: &str = "15550001111@s.whatsapp.net";
+        let _state = SendTestState::new(None);
+        // Deleted on the phone while this PC was off: the delete comes first.
+        deleted_for_me::on_remote(CHAT, "DFM-H2", false);
+        assert!(deleted_for_me::contains("DFM-H2"), "on_message checks this before it stores a message");
+        assert!(!deleted_for_me::contains("DFM-H1"));
+
+        let history_message = |id: &str, ts: u64| wa::HistorySyncMsg {
+            message: MessageField::some(wa::WebMessageInfo {
+                key: MessageField::some(wa::MessageKey {
+                    id: Some(id.to_string()),
+                    from_me: Some(false),
+                    remote_jid: Some(CHAT.to_string()),
+                    ..Default::default()
+                }),
+                message: MessageField::some(wa::Message::text(id.to_string())),
+                message_timestamp: Some(ts),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let conv = wa::Conversation {
+            id: CHAT.to_string(),
+            messages: vec![history_message("DFM-H1", 10), history_message("DFM-H2", 20)],
+            ..Default::default()
+        };
+        let (mut chats, mut messages) = (HashMap::new(), HashMap::new());
+        let empty: HashMap<String, String> = HashMap::new();
+        let no_rev: HashMap<String, Vec<String>> = HashMap::new();
+        process_single_conversation(&conv, &mut chats, &mut messages, &empty, &empty, &empty, &empty, &no_rev);
+
+        assert_eq!(messages[CHAT].iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["DFM-H1"]);
+        assert_eq!(chats[CHAT].lastMessage.as_ref().map(|m| m.id.as_str()), Some("DFM-H1"));
+    }
+
+    /// Plan-09 A3: replays this PC's recordings (`native\fixtures-local`, never committed,
+    /// SEC-REL-03) as far as today's bridge allows. Every line parses, every message and history
+    /// chunk decodes with the library's decoder, and the recorded deletes run through the code the
+    /// app uses. The receive path itself sits inside the client's closure, so the messages are
+    /// stored here directly; the engine (phase B) replays them through its one ingest path.
+    /// Passes when there are no recordings.
+    #[test]
+    fn local_recordings_replay() {
+        let native = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("native folder");
+        let Ok(runs) = std::fs::read_dir(native.join("fixtures-local")) else { return };
+        let address = |jid: &serde_json::Value| {
+            format!("{}@{}", jid["user"].as_str().expect("user"), jid["server"].as_str().expect("server"))
+        };
+        for run in runs.flatten().filter(|r| r.path().join("events.jsonl").is_file()) {
+            let _state = SendTestState::new(None);
+            let text = std::fs::read_to_string(run.path().join("events.jsonl")).expect("recording");
+            let mut lines = text.lines().map(|l| serde_json::from_str::<serde_json::Value>(l).expect("a JSON line"));
+            let header = lines.next().expect("header");
+            assert_eq!(header["format"], 1);
+            assert_eq!(header["scrubbed"], true);
+
+            let (mut events, mut messages, mut stored, mut deletes, mut removed) = (0, 0, 0, 0, 0);
+            for line in lines {
+                events += 1;
+                let data = &line["data"];
+                assert_ne!(data["dropped"], true, "a record was dropped");
+                match line["kind"].as_str().expect("kind") {
+                    "Messages" => {
+                        for m in data["messages"].as_array().expect("messages") {
+                            messages += 1;
+                            let proto = base64::engine::general_purpose::STANDARD
+                                .decode(m["message"].as_str().expect("message"))
+                                .expect("base64");
+                            let message = whatsapp_rust::waproto::codec::message_decode(&proto).expect("decodes");
+                            let extracted = extract_full_media_info(&message);
+                            if message.protocol_message.is_set() || (extracted.text.is_empty() && extracted.media_type == "text") {
+                                continue;
+                            }
+                            let source = &m["info"]["source"];
+                            let chat = address(&source["chat"]);
+                            let mut native = test_outgoing(m["info"]["id"].as_str().expect("id"), 3, 1_000 + events);
+                            native.chatId = chat.clone();
+                            native.isOutgoing = source["is_from_me"].as_bool().expect("is_from_me");
+                            native.text = extracted.text;
+                            native.mediaType = extracted.media_type.to_string();
+                            MESSAGES.lock_or_recover().get_or_insert_with(HashMap::new).entry(chat).or_default().push(native);
+                            stored += 1;
+                        }
+                    }
+                    "HistorySync" => {
+                        let raw = std::fs::read(run.path().join(data["file"].as_str().expect("file"))).expect("chunk");
+                        whatsapp_rust::waproto::codec::history_sync_decode(&raw).expect("the chunk decodes");
+                    }
+                    "DeleteMessageForMeUpdate" => {
+                        deletes += 1;
+                        let (chat, id) = (address(&data["chat_jid"]), data["message_id"].as_str().expect("id"));
+                        let had = stored_ids(&chat).iter().any(|s| s == id);
+                        deleted_for_me::on_remote(&chat, id, data["from_me"].as_bool().expect("from_me"));
+                        assert!(!stored_ids(&chat).iter().any(|s| s == id), "a deleted message is still stored");
+                        assert!(deleted_for_me::contains(id));
+                        removed += usize::from(had);
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(deleted_events().len(), deletes);
+            println!(
+                "recording: {events} events, {messages} messages ({stored} stored), {deletes} deletes ({removed} of a stored message)"
+            );
+        }
     }
 }

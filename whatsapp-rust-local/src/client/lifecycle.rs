@@ -967,6 +967,8 @@ impl Client {
             // month climbs it forever. See `MAX_BACKOFF_ATTEMPTS` — the delay
             // stopped changing long before the ceiling, so nothing about the
             // schedule moves.
+            // People local patch: Rust 1.95 renamed `fetch_update` to `try_update`; this crate supports 1.94.
+            #[allow(deprecated)]
             let error_count = self
                 .auto_reconnect_errors
                 .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |previous| {
