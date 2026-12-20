@@ -1,0 +1,331 @@
+use super::sql::sql;
+use super::*;
+use crate::engine::testing::{ENTROPY, Folder, confirm, kill_folder, number, run_and_kill};
+use diesel::sql_query;
+use diesel::sql_types::Text;
+use std::time::{Duration, Instant};
+
+fn add_chats(c: &mut SqliteConnection, count: i64) -> Result<(), StoreError> {
+    for id in 1..=count {
+        c.batch_execute(&format!("INSERT INTO chat (chat_id, kind, jid) VALUES ({id}, 1, 'chat{id}')"))?;
+    }
+    Ok(())
+}
+
+/// One message, the way ingest will add it: a second delivery of the same message adds nothing.
+fn add_message(c: &mut SqliteConnection, chat: i64, sender: i64, id: &str, at: i64, text: &str) -> Result<usize, StoreError> {
+    let added = sql!(
+        c,
+        "INSERT INTO message (msg_id, chat_id, sender_key, wa_id, ts_ms, local_ts_ms, kind, text)
+         VALUES ((SELECT value FROM meta WHERE key = 'next_msg_id'), ?, ?, ?, ?, ?, 1, ?)
+         ON CONFLICT (chat_id, sender_key, wa_id) DO NOTHING",
+        chat,
+        sender,
+        id,
+        at,
+        at,
+        text,
+    )?;
+    if added > 0 {
+        sql!(c, "UPDATE meta SET value = value + 1 WHERE key = 'next_msg_id'")?;
+    }
+    Ok(added)
+}
+
+#[tokio::test]
+async fn nothing_readable_is_on_the_disk() {
+    let folder = Folder::new("unreadable");
+    let store = folder.open();
+    store
+        .write(|c| {
+            add_chats(c, 1)?;
+            add_message(c, 1, 0, "SECRETID", 5, "secret words in a message")
+        })
+        .await
+        .expect("written");
+    // While it is open the message is in the write-ahead log, afterwards in the database.
+    let readable = || {
+        std::fs::read_dir(&folder.0).expect("folder").flatten().filter(|f| f.path().is_file()).any(|file| {
+            let bytes = std::fs::read(file.path()).unwrap_or_default();
+            ["secret words", "SECRETID", "sender_key", "SQLite format"]
+                .iter()
+                .any(|text| bytes.windows(text.len()).any(|part| part == text.as_bytes()))
+        })
+    };
+    assert!(!readable());
+    store.close().await;
+    assert!(!readable());
+
+    let store = folder.open();
+    assert_eq!(store.read(|c| number(c, "SELECT count(*) FROM message")).await.expect("read"), 1);
+    store.close().await;
+}
+
+#[tokio::test]
+async fn a_lost_or_foreign_key_is_reported_and_changes_nothing() {
+    let folder = Folder::new("key");
+    folder.open().close().await;
+    let before = std::fs::read(folder.database()).expect("database");
+    let key_file = folder.0.join("keys").join("db.key.dpapi");
+    let wrapped = std::fs::read(&key_file).expect("key file");
+    let load = |entropy: &[u8]| Key::load_or_create(&key_file, &[&folder.database()], entropy).err();
+
+    assert!(matches!(load(b"another app"), Some(StoreError::KeyLost)));
+    let mut damaged = wrapped.clone();
+    let middle = damaged.len() / 2;
+    damaged[middle] ^= 1;
+    std::fs::write(&key_file, &damaged).expect("damage");
+    assert!(matches!(load(ENTROPY), Some(StoreError::KeyLost)));
+    std::fs::remove_file(&key_file).expect("remove");
+    assert!(matches!(load(ENTROPY), Some(StoreError::KeyLost)), "no new key over an existing database");
+    assert!(!key_file.exists());
+
+    let other = Folder::new("other-key");
+    let refused = Store::open(&folder.database(), other.key().expect("key")).err();
+    assert!(matches!(refused, Some(StoreError::CannotDecrypt)));
+    assert_eq!(std::fs::read(folder.database()).expect("database"), before);
+
+    std::fs::write(&key_file, &wrapped).expect("restore");
+    folder.open().close().await;
+}
+
+#[tokio::test]
+async fn a_failed_write_leaves_nothing_and_the_store_goes_on() {
+    let folder = Folder::new("rollback");
+    let store = folder.open();
+    let failed = store
+        .write(|c| {
+            add_chats(c, 1)?;
+            Ok(sql_query("INSERT INTO nowhere VALUES (1)").execute(c)?)
+        })
+        .await;
+    assert!(matches!(failed, Err(StoreError::Database(_))));
+    let panicked = store
+        .write(|c| {
+            add_chats(c, 1)?;
+            if number(c, "SELECT count(*) FROM chat")? == 1 { panic!("a bug in a handler (expected in this test)") }
+            Ok(())
+        })
+        .await;
+    assert!(matches!(panicked, Err(StoreError::Stopped)));
+    assert_eq!(store.read(|c| number(c, "SELECT count(*) FROM chat")).await.expect("read"), 0);
+
+    store.write(|c| add_chats(c, 1)).await.expect("the next write works");
+    assert!(store.read(|c| add_chats(c, 2)).await.is_err(), "readers can't write");
+    assert_eq!(store.read(|c| number(c, "SELECT count(*) FROM chat")).await.expect("read"), 1);
+    store.close().await;
+}
+
+#[tokio::test]
+async fn a_message_has_one_row_however_often_it_arrives() {
+    let folder = Folder::new("once");
+    let store = folder.open();
+    let added = store
+        .write(|c| {
+            add_chats(c, 2)?;
+            let mut added = Vec::new();
+            // Mine twice, then the same ID from someone else and in another chat.
+            for (chat, sender) in [(1, 0), (1, 0), (1, 7), (2, 0), (1, 7)] {
+                added.push(add_message(c, chat, sender, "SAME", 5, "hello")?);
+            }
+            Ok(added)
+        })
+        .await
+        .expect("written");
+    assert_eq!(added, [1, 0, 1, 1, 0]);
+    store.close().await;
+}
+
+#[derive(QueryableByName)]
+struct Plan {
+    #[diesel(sql_type = Text)]
+    detail: String,
+}
+
+#[tokio::test]
+async fn the_lists_read_from_their_index_without_sorting() {
+    let folder = Folder::new("plans");
+    let store = folder.open();
+    for (index, sql) in [
+        (
+            "chat_list",
+            "SELECT chat_id FROM chat WHERE archived = 0 AND (pinned_ts_ms, last_ts_ms, chat_id) < (9, 9, 9)
+             ORDER BY pinned_ts_ms DESC, last_ts_ms DESC, chat_id DESC LIMIT 50",
+        ),
+        (
+            "message_page",
+            "SELECT * FROM message WHERE chat_id = 1 AND (ts_ms, msg_id) < (9, 9) ORDER BY ts_ms DESC, msg_id DESC LIMIT 40",
+        ),
+        ("sqlite_autoindex_message_1", "SELECT * FROM message WHERE chat_id = 1 AND sender_key = 0 AND wa_id = 'A'"),
+        ("outbox_chat", "SELECT * FROM outbox WHERE chat_id = 1 ORDER BY outbox_id LIMIT 1"),
+    ] {
+        let plan = store
+            .read(move |c| Ok(sql_query(format!("EXPLAIN QUERY PLAN {sql}")).load::<Plan>(c)?))
+            .await
+            .expect("plan")
+            .into_iter()
+            .map(|step| step.detail)
+            .collect::<Vec<_>>()
+            .join("; ");
+        assert!(plan.contains(index) && !plan.contains("SCAN") && !plan.contains("TEMP"), "{index}: {plan}");
+    }
+    store.close().await;
+}
+
+#[tokio::test]
+async fn search_follows_every_change() {
+    let folder = Folder::new("search");
+    let store = folder.open();
+    let hits = |word: &'static str| {
+        store.read(move |c| number(c, &format!("SELECT count(*) FROM message_fts WHERE message_fts MATCH '{word}'")))
+    };
+    let run = |sql: &'static str| store.write(move |c| Ok(c.batch_execute(sql)?));
+    store
+        .write(|c| {
+            add_chats(c, 1)?;
+            add_message(c, 1, 0, "A", 5, "Café tomorrow")
+        })
+        .await
+        .expect("written");
+    assert_eq!(hits("cafe").await.expect("found"), 1, "accents don't matter");
+
+    run("INSERT INTO media (msg_id, file_name) VALUES (1, 'invoice.pdf')").await.expect("file");
+    assert_eq!((hits("invoice").await.expect("file"), hits("cafe").await.expect("text")), (1, 1));
+    run("UPDATE message SET text = 'Cinema tomorrow'").await.expect("edit");
+    assert_eq!((hits("cafe").await.expect("old"), hits("cinema").await.expect("new")), (0, 1));
+    assert_eq!(hits("invoice").await.expect("file"), 1);
+    run("DELETE FROM chat").await.expect("delete");
+    assert_eq!((hits("cinema").await.expect("text"), hits("invoice").await.expect("file")), (0, 0));
+    run("INSERT INTO message_fts (message_fts) VALUES ('integrity-check')").await.expect("the index is sound");
+    store.close().await;
+}
+
+#[test]
+fn a_failed_or_newer_schema_leaves_the_database_alone() {
+    let folder = Folder::new("schema");
+    let mut c = connect(&folder.database(), &folder.key().expect("key")).expect("open");
+    let one = "CREATE TABLE a (x); INSERT INTO a VALUES (1);";
+    let version = |c: &mut SqliteConnection| number(c, "PRAGMA user_version").expect("version");
+
+    migrate(&mut c, &[one]).expect("step 1");
+    assert!(migrate(&mut c, &[one, "CREATE TABLE b (x)", "not sql"]).is_err());
+    assert_eq!((version(&mut c), number(&mut c, "SELECT count(*) FROM sqlite_master").expect("tables")), (1, 1));
+
+    migrate(&mut c, &[one, "ALTER TABLE a ADD COLUMN y"]).expect("step 2 only");
+    migrate(&mut c, &[one, "ALTER TABLE a ADD COLUMN y"]).expect("nothing to do");
+    assert_eq!((version(&mut c), number(&mut c, "SELECT count(*) FROM a").expect("rows")), (2, 1));
+    assert!(matches!(migrate(&mut c, &[one]), Err(StoreError::TooNew)));
+    assert_eq!(version(&mut c), 2);
+}
+
+const BATCH: i64 = 25;
+
+/// Not a test of its own: the process that `a_killed_app_keeps_every_confirmed_message` kills.
+/// It stores batches for ever and prints each one once the store confirmed it.
+#[tokio::test]
+#[ignore = "started by a_killed_app_keeps_every_confirmed_message"]
+async fn kill_target() {
+    let Some(folder) = kill_folder() else { return };
+    let store = folder.open();
+    let mut batch = store
+        .write(|c| {
+            sql_query("INSERT OR IGNORE INTO chat (chat_id, kind, jid) VALUES (1, 1, 'chat1')").execute(c)?;
+            number(c, "SELECT count(*) FROM message")
+        })
+        .await
+        .expect("start")
+        / BATCH;
+    loop {
+        store
+            .write(move |c| {
+                // The batch before comes again, like a message whose confirmation got lost.
+                for n in ((batch - 1).max(0) * BATCH)..((batch + 1) * BATCH) {
+                    add_message(c, 1, 0, &format!("M{n}"), n, "a message")?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("stored");
+        confirm(batch);
+        batch += 1;
+    }
+}
+
+/// REL-TEST-01 for the store: 20 kills at different moments lose and double nothing.
+#[tokio::test]
+async fn a_killed_app_keeps_every_confirmed_message() {
+    let folder = Folder::new("kill");
+    let mut kept = 0;
+    for round in 0..20u64 {
+        let after = Duration::from_millis(round * 7 % 60);
+        let confirmed = run_and_kill("engine::store::tests::kill_target", &folder, after).expect("the app stored something");
+
+        let store = folder.open();
+        let (rows, highest, sound) = store
+            .read(|c| {
+                Ok((
+                    number(c, "SELECT count(DISTINCT wa_id) FROM message")?,
+                    number(c, "SELECT max(ts_ms) + 1 FROM message")?,
+                    number(c, "SELECT (SELECT count(*) FROM message) = (SELECT value - 1 FROM meta WHERE key = 'next_msg_id') AND (SELECT integrity_check = 'ok' FROM pragma_integrity_check)")?,
+                ))
+            })
+            .await
+            .expect("read");
+        store.close().await;
+        assert!(rows >= (confirmed + 1) * BATCH, "round {round}: {rows} rows, confirmed up to batch {confirmed}");
+        assert_eq!((rows, rows % BATCH, sound), (highest, 0, 1), "round {round}: whole batches, no holes, no doubles");
+        assert!(rows > kept, "round {round}");
+        kept = rows;
+    }
+}
+
+/// Run alone: cargo test --lib --profile recorder --features engine --target-dir target\engine
+/// store_speed -- --ignored --nocapture
+#[tokio::test]
+#[ignore = "a measurement"]
+async fn store_speed() {
+    const MESSAGES: i64 = 50_000;
+    const CHATS: i64 = 200;
+    let folder = Folder::new("speed");
+    let store = folder.open();
+    store.write(|c| add_chats(c, CHATS)).await.expect("chats");
+    let text = "Some words of an ordinary message, about as long as people write them";
+    // History comes chat by chat, newest message first. Batches spread over every chat are the
+    // worst case: each message touches other pages of the indexes.
+    for (history, size) in [(true, 500i64), (false, 1), (false, 50), (false, 500)] {
+        let total = if size == 1 { 300 } else { MESSAGES };
+        let start = Instant::now();
+        for first in (0..total).step_by(size as usize) {
+            store
+                .write(move |c| {
+                    for n in first..first + size {
+                        let (chat, at) = if history { (n * CHATS / MESSAGES + 1, -n) } else { (n % CHATS + 1, n) };
+                        add_message(c, chat, n % 7, &format!("{history}-{size}-{n}"), at * 1000, text)?;
+                    }
+                    Ok(())
+                })
+                .await
+                .expect("stored");
+        }
+        let took = start.elapsed();
+        let rate = total as f64 / took.as_secs_f64();
+        let shape = if history { "history" } else { "spread out" };
+        println!("{shape}, {size} per commit: {rate:.0} messages/s, {:?} per commit", took / (total / size) as u32);
+    }
+    store.close().await;
+
+    let start = Instant::now();
+    let store = folder.open();
+    println!("open: {:?}", start.elapsed());
+    for pass in ["first", "second"] {
+        let start = Instant::now();
+        for chat in 1..=CHATS {
+            let page = "SELECT count(length(text)) FROM (SELECT text FROM message WHERE chat_id = ";
+            let sql = format!("{page}{chat} ORDER BY ts_ms DESC, msg_id DESC LIMIT 40)");
+            assert_eq!(store.read(move |c| number(c, &sql)).await.expect("page"), 40);
+        }
+        println!("page of 40 messages, {pass} time: {:?}", start.elapsed() / CHATS as u32);
+    }
+    println!("file: {} bytes", std::fs::metadata(folder.database()).expect("file").len());
+    store.close().await;
+}

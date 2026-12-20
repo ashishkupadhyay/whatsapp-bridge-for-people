@@ -1,0 +1,351 @@
+//! The history the phone sends after linking, and older messages on request.
+//!
+//! The library tells the phone that a chunk arrived before we get it, and the phone never sends it
+//! again. So a chunk is saved as it came first, and leaves the store in the same commit as its last
+//! messages: an app that is killed halfway goes on with it at the next start.
+
+use super::app_state::{Action, set_from_history};
+use super::content::{self, Body, Content, Kind};
+use super::messages::{self, Arrival, notice};
+use super::receipts::{self, DELIVERED, PLAYED, READ, SENT};
+use crate::engine::batch::{self, Batch};
+use crate::engine::identity::{self, Ids, ME, Name};
+use crate::engine::store::sql::{row, sql};
+use crate::engine::store::{Store, StoreError};
+use diesel::sql_types::{BigInt, Binary};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use wa::conversation::EndOfHistoryTransferType as End;
+use wa::web_message_info::{Status, StubType};
+use whatsapp_rust::buffa::Enumeration;
+use whatsapp_rust::wacore::history_sync::HistorySyncStream;
+use whatsapp_rust::waproto::codec::conversation_merge_from_slice;
+use whatsapp_rust::waproto::whatsapp as wa;
+use whatsapp_rust::{Jid, types::events::LazyHistorySync};
+
+/// Messages per commit. One conversation is never split.
+const PER_COMMIT: usize = 500;
+/// A chunk that failed or brought the app down this often is left alone. It stays in the store, for a
+/// version that can read it.
+const MAX_TRIES: i64 = 3;
+
+pub(crate) fn save(b: &mut Batch, chunk: &LazyHistorySync) -> Result<(), StoreError> {
+    sql!(
+        b.c,
+        "INSERT INTO history_chunk (sync_type, size, packed) VALUES (?, ?, ?)",
+        i64::from(chunk.sync_type()),
+        i64::try_from(chunk.decompressed_size()).unwrap_or(i64::MAX),
+        Some(&chunk.compressed_bytes()[..]),
+    )?;
+    b.count("history_chunks");
+    Ok(())
+}
+
+/// Stores the oldest saved chunk. `false`: there was none.
+pub(crate) async fn store_next(
+    store: &Arc<Store>,
+    committed: impl Fn(i64) + Send + 'static,
+) -> Result<bool, StoreError> {
+    let next: Option<(i64, i64, i64, Vec<u8>)> = store
+        .write(|c| {
+            row!(
+                c,
+                (BigInt, BigInt, BigInt, Binary),
+                "UPDATE history_chunk SET tries = tries + 1
+                 WHERE chunk_id = (SELECT min(chunk_id) FROM history_chunk WHERE tries < ?)
+                 RETURNING chunk_id, size, done, packed",
+                MAX_TRIES,
+            )
+        })
+        .await?;
+    let Some((id, size, done, packed)) = next else { return Ok(false) };
+    let store = store.clone();
+    let runtime = tokio::runtime::Handle::current();
+    let write = move |work: Box<dyn FnOnce(&mut Batch) -> Result<(), StoreError> + Send>| {
+        let ((), rev) = runtime.block_on(batch::write(&store, super::now_ms(), work))?;
+        committed(rev);
+        Ok(())
+    };
+    let size = u64::try_from(size).unwrap_or_default();
+    let storing = tokio::task::spawn_blocking(move || store_chunk(id, &packed, size, done, write));
+    storing.await.map_err(|_| StoreError::Stopped)??;
+    Ok(true)
+}
+
+fn store_chunk(
+    id: i64,
+    packed: &[u8],
+    size: u64,
+    mut done: i64,
+    write: impl Fn(Box<dyn FnOnce(&mut Batch) -> Result<(), StoreError> + Send>) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    // Names, and which IDs belong together, come first although they are at the end: then no chat
+    // has to be joined with another one later.
+    let mut stream = HistorySyncStream::new(packed, size);
+    while done == 0 && matches!(stream.next_conversation_bytes(), Ok(Some(_))) {}
+    if done == 0
+        && let Ok(rest) = stream.remainder()
+    {
+        write(Box::new(move |b| people(b, &rest)))?;
+    }
+    let mut stream = HistorySyncStream::new(packed, size);
+    for _ in 0..done {
+        let _ = stream.next_conversation_bytes();
+    }
+    loop {
+        let mut conversations = Vec::new();
+        let (mut messages, mut damaged) = (0, 0);
+        while messages < PER_COMMIT {
+            // After an error the rest can't be read, now or later. It ends like a whole chunk.
+            let Ok(Some(bytes)) = stream.next_conversation_bytes() else { break };
+            let mut conversation = wa::Conversation::default();
+            let decoded = conversation_merge_from_slice(&mut conversation, bytes);
+            done += 1;
+            messages += conversation.messages.len().max(1);
+            match decoded {
+                Ok(()) => conversations.push(conversation),
+                Err(_) => damaged += 1,
+            }
+        }
+        let last = messages < PER_COMMIT;
+        write(Box::new(move |b| {
+            conversations.iter().try_for_each(|conversation| self::conversation(b, conversation))?;
+            (0..damaged).for_each(|_| b.count("history_damaged"));
+            if last {
+                sql!(b.c, "DELETE FROM history_chunk WHERE chunk_id = ?", id)?;
+            } else {
+                sql!(b.c, "UPDATE history_chunk SET done = ?, tries = 0 WHERE chunk_id = ?", done, id)?;
+            }
+            Ok(())
+        }))?;
+        if last {
+            return Ok(());
+        }
+    }
+}
+
+fn people(b: &mut Batch, rest: &wa::HistorySync) -> Result<(), StoreError> {
+    // A number can be there more than once, first with LIDs nobody uses any more. The last one counts.
+    let pairs = rest.phone_number_to_lid_mappings.iter();
+    let current: BTreeMap<_, _> = pairs.map(|pair| (pair.pn_jid.as_deref(), pair.lid_jid.as_deref())).collect();
+    for (pn, lid) in current {
+        identity::person(b, &Ids::parse([pn, lid]))?;
+    }
+    for name in &rest.pushnames {
+        // "-" stands for no name.
+        let Some(push) = name.pushname.as_deref().filter(|&name| name != "-") else { continue };
+        if let Some(person) = identity::person(b, &Ids::parse([name.id.as_deref()]))? {
+            identity::set_name(b, person, Name::Push, Some(push))?;
+        }
+    }
+    Ok(())
+}
+
+fn conversation(b: &mut Batch, conversation: &wa::Conversation) -> Result<(), StoreError> {
+    let Ok(jid) = conversation.id.parse::<Jid>() else { return Ok(()) };
+    let ids = [Some(conversation.id.as_str()), conversation.pn_jid.as_deref(), conversation.lid_jid.as_deref()];
+    let person = identity::person(b, &Ids::parse(ids))?;
+    let Some(chat) = identity::chat(b, &jid, None)? else { return Ok(()) };
+    b.touch(chat);
+
+    let name = conversation.name.as_deref().or(conversation.display_name.as_deref());
+    if let Some(person) = person {
+        // What the phone calls the chat. A name that came from the person is newer.
+        let named: Option<i64> =
+            row!(b.c, BigInt, "SELECT 1 FROM person WHERE person_id = ? AND push_name IS NOT NULL", person)?;
+        if named.is_none() {
+            identity::set_name(b, person, Name::Push, name)?;
+        }
+    } else {
+        super::groups::set_title(b, chat, name, true)?;
+    }
+    settings(b, chat, conversation)?;
+    if !conversation.participant.is_empty() {
+        super::groups::set_members(b, chat, conversation)?;
+    }
+
+    // The phone sends the newest first. Stored oldest first, messages of the same second keep
+    // their order.
+    let mut messages: Vec<_> = conversation.messages.iter().filter_map(|m| m.message.as_option()).collect();
+    if let [first, .., last] = &messages[..]
+        && first.message_timestamp >= last.message_timestamp
+    {
+        messages.reverse();
+    }
+    for message in &messages {
+        self::message(b, chat, person, message)?;
+    }
+    let newest = messages.iter().filter_map(|message| message.message_timestamp).max();
+    unread(b, chat, conversation.unread_count.unwrap_or_default(), millis(newest))?;
+
+    let phone = millis(conversation.conversation_timestamp.or(conversation.last_msg_timestamp).max(newest));
+    sql!(
+        b.c,
+        "UPDATE chat SET last_phone_ts_ms = max(last_phone_ts_ms, ?), history_complete = max(history_complete, ?)
+         WHERE chat_id = ? AND deleted_ms < ?",
+        phone,
+        conversation.end_of_history_transfer_type == Some(End::COMPLETE_AND_NO_MORE_MESSAGE_REMAIN_ON_PRIMARY),
+        chat,
+        phone.max(1),
+    )?;
+    Ok(())
+}
+
+/// The chat's settings when the history was made.
+fn settings(b: &mut Batch, chat: i64, conversation: &wa::Conversation) -> Result<(), StoreError> {
+    let muted = conversation.mute_end_time.unwrap_or_default();
+    for (action, value) in [
+        (Action::Pin, conversation.pinned.map(|at| i64::from(at) * 1000)),
+        // "For good" is a number that is no time.
+        (Action::Mute, Some(if i64::try_from(muted).is_ok() { millis(Some(muted)) } else { -1 })),
+        (Action::Archive, conversation.archived.map(i64::from)),
+        (Action::Lock, conversation.locked.map(i64::from)),
+        (Action::Read, conversation.marked_as_unread.map(i64::from)),
+    ] {
+        if let Some(value) = value {
+            set_from_history(b, chat, action, value)?;
+        }
+    }
+    if let Some(seconds) = conversation.ephemeral_expiration {
+        sql!(b.c, "UPDATE chat SET ephemeral_expiry_s = ? WHERE chat_id = ?", i64::from(seconds), chat)?;
+    }
+    Ok(())
+}
+
+/// The phone counted the unread messages up to its newest one; here only messages after that one
+/// are counted. A chunk that is no newer than what is known says nothing new.
+fn unread(b: &mut Batch, chat: i64, count: u32, newest_ms: i64) -> Result<(), StoreError> {
+    let newest: Option<(i64, i64)> = row!(
+        b.c,
+        (BigInt, BigInt),
+        "SELECT ts_ms, msg_id FROM message WHERE chat_id = ? AND ts_ms <= ? AND kind <> 0
+         ORDER BY ts_ms DESC, msg_id DESC LIMIT 1",
+        chat,
+        newest_ms,
+    )?;
+    let Some((ts_ms, message)) = newest else { return Ok(()) };
+    sql!(
+        b.c,
+        "UPDATE chat SET unread_older = ?, read_ts_ms = ?, read_msg_id = ?
+         WHERE chat_id = ? AND (read_ts_ms, read_msg_id) < (?, ?)",
+        i64::from(count),
+        ts_ms,
+        message,
+        chat,
+        ts_ms,
+        message,
+    )?;
+    Ok(())
+}
+
+fn message(b: &mut Batch, chat: i64, peer: Option<i64>, message: &wa::WebMessageInfo) -> Result<(), StoreError> {
+    let Some((key, wa_id)) = message.key.as_option().and_then(|key| Some((key, key.id.as_deref()?))) else {
+        return Ok(());
+    };
+    let from_me = key.from_me.unwrap_or_default();
+    let participant = message.participant.as_deref().or(key.participant.as_deref());
+    let sender = match person_of(b, peer, from_me, participant)? {
+        Some(sender) => sender,
+        // Notices in a group can be without one.
+        None if message.message_stub_type.is_some_and(|stub| stub != StubType::UNKNOWN) => ME,
+        None => {
+            b.count("skipped_without_sender");
+            return Ok(());
+        }
+    };
+    if sender != ME {
+        if let Some(name) = message.verified_biz_name.as_deref() {
+            identity::set_name(b, sender, Name::Verified, Some(name))?;
+        } else if let Some(name) = message.push_name.as_deref() {
+            identity::set_name(b, sender, Name::Push, Some(name))?;
+        }
+    }
+    let expires = message.ephemeral_start_timestamp.zip(message.ephemeral_duration);
+    let arrival = Arrival {
+        chat,
+        sender,
+        wa_id,
+        ts_ms: millis(message.message_timestamp),
+        ack: match message.status {
+            Some(Status::SERVER_ACK) if from_me => SENT,
+            Some(Status::DELIVERY_ACK) if from_me => DELIVERED,
+            Some(Status::READ) if from_me => READ,
+            Some(Status::PLAYED) if from_me => PLAYED,
+            _ => 0,
+        },
+        starred: message.starred.unwrap_or_default(),
+        expires_ms: expires.map_or(0, |(start, seconds)| millis(Some(start.saturating_add(u64::from(seconds))))),
+        by_admin: false,
+    };
+    b.count("history_messages");
+    let content = match message.message_stub_type {
+        Some(StubType::REVOKE) => {
+            messages::revoke(b, chat, sender, wa_id, arrival.ts_ms)?;
+            // Brings the message's own time.
+            Content::Message(Body::of(Kind::Text))
+        }
+        Some(StubType::CIPHERTEXT) => Content::Message(Body::of(Kind::Undecryptable)),
+        Some(stub) if stub != StubType::UNKNOWN => {
+            let details = notice(stub.proto_name(), &message.message_stub_parameters);
+            Content::Message(Body { details, ..Body::of(Kind::System) })
+        }
+        _ => message.message.as_option().map_or(Content::Nothing("skipped_empty"), content::read),
+    };
+    let shown = matches!(content, Content::Message(_));
+    messages::apply(b, &arrival, content)?;
+    if shown { extras(b, &arrival, peer, message) } else { Ok(()) }
+}
+
+/// The reactions to a message, and who has received and read it.
+fn extras(
+    b: &mut Batch,
+    arrival: &Arrival,
+    peer: Option<i64>,
+    message: &wa::WebMessageInfo,
+) -> Result<(), StoreError> {
+    for reaction in &message.reactions {
+        // The key is that of the reaction's own message.
+        let Some(key) = reaction.key.as_option() else { continue };
+        let from_me = key.from_me.unwrap_or_default();
+        if let Some(person) = person_of(b, peer, from_me, key.participant.as_deref())? {
+            let emoji = reaction.text.as_deref().unwrap_or_default();
+            let at = reaction.sender_timestamp_ms.unwrap_or(arrival.ts_ms);
+            messages::react(b, arrival.chat, (arrival.sender, arrival.wa_id), person, emoji, at)?;
+        }
+    }
+    if arrival.sender != ME {
+        return Ok(());
+    }
+    for receipt in &message.user_receipt {
+        let Some(reader) = identity::person(b, &Ids::parse([Some(receipt.user_jid.as_str())]))? else { continue };
+        for (kind, at) in [
+            (DELIVERED, receipt.receipt_timestamp),
+            (READ, receipt.read_timestamp),
+            (PLAYED, receipt.played_timestamp),
+        ] {
+            if let Some(at) = at.filter(|&at| at > 0 && reader != ME) {
+                receipts::received(b, arrival.chat, arrival.wa_id, reader, kind, at.saturating_mul(1000))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Who did something in a chat: the user, the other person, or in a group `participant`.
+fn person_of(
+    b: &mut Batch,
+    peer: Option<i64>,
+    from_me: bool,
+    participant: Option<&str>,
+) -> Result<Option<i64>, StoreError> {
+    match peer {
+        _ if from_me => Ok(Some(ME)),
+        Some(peer) => Ok(Some(peer)),
+        None => identity::person(b, &Ids::parse([participant])),
+    }
+}
+
+/// The history gives times in seconds. 0 when missing.
+fn millis(seconds: Option<u64>) -> i64 {
+    seconds.and_then(|seconds| i64::try_from(seconds).ok()?.checked_mul(1000)).unwrap_or_default()
+}

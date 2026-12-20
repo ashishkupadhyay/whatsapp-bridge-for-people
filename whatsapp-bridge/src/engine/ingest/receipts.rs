@@ -1,0 +1,188 @@
+//! Who received, read and played a message, and how far the user has read (REL-TIME-04).
+
+use super::messages::row_for;
+use crate::engine::batch::Batch;
+use crate::engine::identity::{self, Ids, ME};
+use crate::engine::store::StoreError;
+use crate::engine::store::sql::{row, sql};
+use diesel::sql_types::{BigInt, Bool};
+use whatsapp_rust::CompactString;
+use whatsapp_rust::types::events::{Receipt, ServerAck};
+use whatsapp_rust::types::presence::ReceiptType;
+
+// `receipt.type`, and what `message.ack` becomes.
+pub(crate) const SENT: i64 = 1;
+pub(crate) const DELIVERED: i64 = 2;
+pub(crate) const READ: i64 = 3;
+pub(crate) const PLAYED: i64 = 4;
+
+pub(crate) fn receipt(b: &mut Batch, receipt: &Receipt) -> Result<(), StoreError> {
+    let source = &receipt.source;
+    let (kind, own) = match &receipt.r#type {
+        ReceiptType::Delivered => (DELIVERED, false),
+        ReceiptType::Read => (READ, false),
+        ReceiptType::Played => (PLAYED, false),
+        ReceiptType::ReadSelf => (READ, true),
+        ReceiptType::PlayedSelf => (PLAYED, true),
+        // Between the devices and the server, handled by the library.
+        _ => return Ok(()),
+    };
+    let alt = source.sender_alt.as_ref().filter(|_| !source.is_group);
+    let Some(chat) = identity::chat(b, &source.chat, alt)? else { return Ok(()) };
+    let reader = identity::person(b, &Ids::of([&source.sender].into_iter().chain(&source.sender_alt)))?;
+    let ts_ms = receipt.timestamp.timestamp_millis();
+    if own || source.is_from_me || reader == Some(ME) {
+        return if kind == DELIVERED { Ok(()) } else { read_by_me(b, chat, kind, &receipt.message_ids, ts_ms) };
+    }
+    let Some(reader) = reader else { return Ok(()) };
+    for id in &receipt.message_ids {
+        received(b, chat, id, reader, kind, ts_ms)?;
+    }
+    Ok(())
+}
+
+/// `reader` got, read or played the user's own message.
+pub(crate) fn received(
+    b: &mut Batch,
+    chat: i64,
+    wa_id: &str,
+    reader: i64,
+    kind: i64,
+    ts_ms: i64,
+) -> Result<(), StoreError> {
+    let Some(message) = row_for(b, chat, ME, wa_id)? else { return Ok(()) };
+    let new = sql!(
+        b.c,
+        "INSERT OR IGNORE INTO receipt (msg_id, recipient_id, type, ts_ms) VALUES (?, ?, ?, ?)",
+        message,
+        reader,
+        kind,
+        ts_ms,
+    )?;
+    if new == 0 {
+        return Ok(());
+    }
+    b.count(if kind == DELIVERED { "delivered" } else { "read" });
+    // In a group a message counts as delivered or read once every other member has it. Without a
+    // member list that can't be known, so it stays at sent.
+    let ack = if identity::peer(b, chat)?.is_some() {
+        kind
+    } else {
+        let mut ack = kind;
+        while ack > SENT {
+            let reached: Option<bool> = row!(
+                b.c,
+                Bool,
+                "SELECT EXISTS (SELECT 1 FROM member WHERE chat_id = ? AND person_id <> 0) AND NOT EXISTS (
+                     SELECT 1 FROM member AS m WHERE m.chat_id = ? AND m.person_id <> 0 AND NOT EXISTS (
+                         SELECT 1 FROM receipt AS r WHERE r.msg_id = ? AND r.recipient_id = m.person_id AND r.type >= ?))",
+                chat,
+                chat,
+                message,
+                ack,
+            )?;
+            if reached == Some(true) {
+                break;
+            }
+            ack -= 1;
+        }
+        ack
+    };
+    sql!(b.c, "UPDATE message SET ack = max(ack, ?), rev = ? WHERE msg_id = ?", ack, b.rev, message)?;
+    b.touch(chat);
+    Ok(())
+}
+
+/// The user read or played these on another device. Everything before them is read too.
+fn read_by_me(b: &mut Batch, chat: i64, kind: i64, ids: &[CompactString], ts_ms: i64) -> Result<(), StoreError> {
+    let mut read = None;
+    for id in ids {
+        let found: Option<(i64, i64)> = row!(
+            b.c,
+            (BigInt, BigInt),
+            "SELECT ts_ms, msg_id FROM message WHERE chat_id = ? AND wa_id = ? AND sender_key <> 0
+                 AND kind <> 0 AND ts_source <> 3",
+            chat,
+            id.as_str(),
+        )?;
+        if let (Some((_, message)), PLAYED) = (found, kind) {
+            sql!(b.c, "UPDATE message SET ack = ?, rev = ? WHERE msg_id = ?", PLAYED, b.rev, message)?;
+            b.touch(chat);
+        }
+        read = read.max(found);
+    }
+    // Not here yet, or without its own time: the phone showed everything there was when it sent the receipt.
+    let (ts_ms, message) = read.unwrap_or((ts_ms, i64::MAX));
+    read_up_to(b, chat, ts_ms, message)
+}
+
+/// Moves the point up to which the chat is read. It never moves back.
+pub(crate) fn read_up_to(b: &mut Batch, chat: i64, ts_ms: i64, message: i64) -> Result<(), StoreError> {
+    let moved = sql!(
+        b.c,
+        "UPDATE chat SET unread_older = 0, read_ts_ms = ?, read_msg_id = ?
+         WHERE chat_id = ? AND (read_ts_ms, read_msg_id) < (?, ?)",
+        ts_ms,
+        message,
+        chat,
+        ts_ms,
+        message,
+    )?;
+    if moved == 0 {
+        // Read up to somewhere inside what the phone had counted as unread.
+        sql!(
+            b.c,
+            "UPDATE chat SET unread_older = min(unread_older, (
+                 SELECT count(*) FROM message AS m
+                 WHERE m.chat_id = chat.chat_id AND (m.ts_ms, m.msg_id) > (?, ?)
+                   AND (m.ts_ms, m.msg_id) <= (chat.read_ts_ms, chat.read_msg_id)
+                   AND m.sender_key <> 0 AND m.kind NOT IN (0, 16) AND m.deleted_for_me = 0))
+             WHERE chat_id = ? AND unread_older > 0",
+            ts_ms,
+            message,
+            chat,
+        )?;
+    }
+    sql!(b.c, "UPDATE chat SET marked_unread = 0 WHERE chat_id = ?", chat)?;
+    b.touch(chat);
+    Ok(())
+}
+
+/// WhatsApp has the user's message, and its time is the one that counts (REL-TIME-01).
+pub(crate) fn server_ack(b: &mut Batch, ack: &ServerAck) -> Result<(), StoreError> {
+    let (Some("message"), Some(to)) = (ack.class.as_deref(), &ack.from) else { return Ok(()) };
+    let Some(chat) = identity::chat(b, to, None)? else { return Ok(()) };
+    // A row that waits for its message (kind 0) gets its time from the message.
+    let message: Option<i64> = row!(
+        b.c,
+        BigInt,
+        "SELECT msg_id FROM message WHERE chat_id = ? AND sender_key = 0 AND wa_id = ? AND kind <> 0",
+        chat,
+        &ack.id,
+    )?;
+    let Some(message) = message else { return Ok(()) };
+    if let Some(error) = &ack.error {
+        sql!(
+            b.c,
+            "UPDATE message SET send_error = ?, rev = ? WHERE msg_id = ? AND ack = 0",
+            error.parse().unwrap_or(0),
+            b.rev,
+            message,
+        )?;
+        b.count("send_errors");
+    } else {
+        sql!(
+            b.c,
+            "UPDATE message SET ack = max(ack, ?), send_error = NULL, ts_ms = coalesce(?, ts_ms),
+                 ts_source = CASE WHEN ? THEN 0 ELSE ts_source END, rev = ? WHERE msg_id = ?",
+            SENT,
+            ack.timestamp.map(|at| at.timestamp_millis()),
+            ack.timestamp.is_some(),
+            b.rev,
+            message,
+        )?;
+        b.count("server_acks");
+    }
+    b.touch(chat);
+    Ok(())
+}

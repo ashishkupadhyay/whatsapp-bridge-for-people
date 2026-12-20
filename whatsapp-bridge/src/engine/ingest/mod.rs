@@ -1,0 +1,348 @@
+//! Everything WhatsApp tells us goes through here into the store, and only here (REL-INGEST-02).
+//!
+//! Messages come through the library's durability hook: WhatsApp hears that one arrived only after
+//! it is on the disk, and sends it again if it hears nothing (REL-INGEST-01). Everything else comes
+//! as events, many to a commit.
+
+pub(crate) mod app_state;
+mod content;
+#[cfg(test)]
+mod durability_tests;
+mod groups;
+mod history;
+pub(crate) mod messages;
+mod receipts;
+#[cfg(test)]
+mod replay_tests;
+#[cfg(test)]
+mod tests;
+
+use super::batch::{self, Batch};
+use super::identity::{self, Ids, ME, Name};
+use super::store::sql::sql;
+use super::store::{Store, StoreError};
+use content::{Body, Content, Kind};
+use messages::Arrival;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+use tokio::sync::{mpsc, watch};
+use whatsapp_rust::types::events::{
+    DecryptFailMode, Event, EventHandler, EventInterest, EventKind, InboundMessage, UnavailableType,
+    UndecryptableMessage,
+};
+use whatsapp_rust::types::message::{EditAttribute, MessageInfo};
+use whatsapp_rust::{Client, InboundDurabilityHook, Jid, async_trait};
+
+/// Events per commit, when that many wait.
+const PER_COMMIT: usize = 256;
+/// The wait after history couldn't be stored.
+const RETRY: Duration = Duration::from_secs(30);
+
+pub(crate) struct Ingest {
+    store: Arc<Store>,
+    /// The user's IDs, as far as the store knows them.
+    me: Mutex<Ids>,
+    /// The newest revision on the disk. Whoever shows data reads what changed since the revision
+    /// they have (REL-INGEST-06).
+    committed: watch::Sender<i64>,
+}
+
+/// Takes the library's events without making it wait.
+pub(crate) struct Inbox(mpsc::UnboundedSender<Arc<Event>>);
+
+impl EventHandler for Inbox {
+    fn handle_event(&self, event: Arc<Event>) {
+        // The hook has stored these already.
+        if !matches!(&*event, Event::Messages(batch) if batch.hook_committed) {
+            let _ = self.0.send(event);
+        }
+    }
+
+    fn interest(&self) -> EventInterest {
+        EventInterest::of(&[
+            EventKind::Messages,
+            EventKind::UndecryptableMessage,
+            EventKind::Receipt,
+            EventKind::ServerAck,
+            EventKind::HistorySync,
+            EventKind::PinUpdate,
+            EventKind::MuteUpdate,
+            EventKind::ArchiveUpdate,
+            EventKind::LockChatUpdate,
+            EventKind::StarUpdate,
+            EventKind::MarkChatAsReadUpdate,
+            EventKind::DeleteMessageForMeUpdate,
+            EventKind::ClearChatUpdate,
+            EventKind::DeleteChatUpdate,
+            EventKind::ContactUpdate,
+            EventKind::ContactRemoved,
+            EventKind::ContactNumberChanged,
+            EventKind::BusinessStatusUpdate,
+            EventKind::SelfPushNameUpdated,
+            EventKind::PictureUpdate,
+            EventKind::GroupUpdate,
+            EventKind::LabelEditUpdate,
+            EventKind::LabelAssociationUpdate,
+            EventKind::MessageLabelAssociationUpdate,
+            EventKind::UserStatusMuteUpdate,
+            EventKind::QuickReplyUpdate,
+            EventKind::FavoritesUpdate,
+            EventKind::CallLogSync,
+        ])
+    }
+}
+
+#[async_trait]
+impl InboundDurabilityHook for Ingest {
+    async fn on_messages(&self, client: Arc<Client>, messages: &[InboundMessage]) -> whatsapp_rust::anyhow::Result<()> {
+        let me = Ids::of([client.pn(), client.lid()].iter().flatten());
+        let mut messages = messages.to_vec();
+        for message in &mut messages {
+            name_recipient(&client, message).await;
+        }
+        Ok(self.messages(me, messages).await?)
+    }
+}
+
+/// The library gives the user's own message from another device with only one ID of the recipient,
+/// but its receipts come under the other one. Without both, the recipient would have two chats.
+async fn name_recipient(client: &Client, message: &mut InboundMessage) {
+    let source = &message.info.source;
+    if !source.is_from_me || source.is_group || source.recipient_alt.is_some() {
+        return;
+    }
+    if let Ok(Some(ids)) = client.get_lid_pn_entry(&source.chat).await {
+        let other = if source.chat.is_lid() { Jid::pn(&*ids.phone_number) } else { Jid::lid(&*ids.lid) };
+        Arc::make_mut(&mut message.info).source.recipient_alt = Some(other);
+    }
+}
+
+impl Ingest {
+    pub(crate) fn new(store: Arc<Store>) -> Self {
+        Self { store, me: Mutex::default(), committed: watch::Sender::new(0) }
+    }
+
+    pub(crate) fn committed(&self) -> watch::Receiver<i64> {
+        self.committed.subscribe()
+    }
+
+    /// Where the library's events go in, and where `run` takes them out.
+    pub(crate) fn inbox() -> (Inbox, mpsc::UnboundedReceiver<Arc<Event>>) {
+        let (send, receive) = mpsc::unbounded_channel();
+        (Inbox(send), receive)
+    }
+
+    /// Stores events, and the history beside them, until the inbox closes. Begins with the history
+    /// that the last run didn't finish.
+    pub(crate) async fn run(&self, inbox: mpsc::UnboundedReceiver<Arc<Event>>) {
+        let (came, history) = watch::channel(());
+        tokio::join!(self.take_events(inbox, came), self.take_history(history));
+    }
+
+    async fn take_events(&self, mut inbox: mpsc::UnboundedReceiver<Arc<Event>>, history: watch::Sender<()>) {
+        let mut events = Vec::new();
+        while inbox.recv_many(&mut events, PER_COMMIT).await > 0 {
+            let has_history = events.iter().any(|event| matches!(**event, Event::HistorySync(_)));
+            self.events(std::mem::take(&mut events)).await;
+            if has_history {
+                history.send_replace(());
+            }
+        }
+    }
+
+    async fn take_history(&self, mut came: watch::Receiver<()>) {
+        loop {
+            let committed = self.committed.clone();
+            let stored = history::store_next(&self.store, move |rev| tell(&committed, rev)).await;
+            let came = came.changed();
+            let closed = match stored {
+                Ok(true) => false,
+                Ok(false) => came.await.is_err(),
+                // The chunk is still there. Perhaps the disk was full.
+                Err(_) => matches!(tokio::time::timeout(RETRY, came).await, Ok(Err(_))),
+            };
+            if closed {
+                return;
+            }
+        }
+    }
+
+    /// Stores received messages. `Ok` means that every one of them is on the disk.
+    pub(crate) async fn messages(&self, me: Ids, messages: Vec<InboundMessage>) -> Result<(), StoreError> {
+        self.learn_me(me).await?;
+        let batch = messages.clone();
+        let stored = self.write(move |b| batch.iter().try_for_each(|message| received(b, message))).await;
+        if stored.is_ok() || messages.len() == 1 {
+            return stored;
+        }
+        // Perhaps only one of them can't be stored. This saves the others; WhatsApp sends the whole
+        // batch again, and finds them here.
+        let mut result = Ok(());
+        for message in messages {
+            result = self.write(move |b| received(b, &message)).await.and(result);
+        }
+        result
+    }
+
+    async fn events(&self, events: Vec<Arc<Event>>) {
+        let batch = events.clone();
+        if self.write(move |b| batch.iter().try_for_each(|event| happened(b, event))).await.is_ok() {
+            return;
+        }
+        for event in events {
+            if self.write(move |b| happened(b, &event)).await.is_err() {
+                let count = |b: &mut Batch| {
+                    b.count("events_failed");
+                    Ok(())
+                };
+                let _ = self.write(count).await;
+            }
+        }
+    }
+
+    async fn learn_me(&self, me: Ids) -> Result<(), StoreError> {
+        let known = || self.me.lock().unwrap_or_else(PoisonError::into_inner);
+        if me.is_empty() || *known() == me {
+            return Ok(());
+        }
+        let ids = me.clone();
+        self.write(move |b| identity::set_me(b, &ids)).await?;
+        *known() = me;
+        Ok(())
+    }
+
+    async fn write(
+        &self,
+        work: impl FnOnce(&mut Batch) -> Result<(), StoreError> + Send + 'static,
+    ) -> Result<(), StoreError> {
+        let ((), rev) = batch::write(&self.store, now_ms(), work).await?;
+        tell(&self.committed, rev);
+        Ok(())
+    }
+}
+
+fn tell(committed: &watch::Sender<i64>, rev: i64) {
+    committed.send_if_modified(|newest| {
+        let newer = rev > *newest;
+        *newest = rev.max(*newest);
+        newer
+    });
+}
+
+/// This PC's clock: when something happened here, never a message's time (REL-TIME-01).
+fn now_ms() -> i64 {
+    whatsapp_rust::chrono::Utc::now().timestamp_millis()
+}
+
+fn received(b: &mut Batch, message: &InboundMessage) -> Result<(), StoreError> {
+    let info = &message.info;
+    b.count(if info.is_offline { "received_offline" } else { "received_live" });
+    let content = content::read(&message.message);
+    if let Content::Nothing(name) = content {
+        b.count(name);
+        return Ok(());
+    }
+    let Some(mut arrival) = arrival(b, info)? else { return Ok(()) };
+    if let Some(seconds) = message.ephemeral_expiration.filter(|&seconds| seconds > 0) {
+        arrival.expires_ms = arrival.ts_ms + i64::from(seconds) * 1000;
+    }
+    messages::apply(b, &arrival, content)
+}
+
+/// A message's chat, sender and time. `None` for status updates and channels.
+fn arrival<'a>(b: &mut Batch, info: &'a MessageInfo) -> Result<Option<Arrival<'a>>, StoreError> {
+    let source = &info.source;
+    let alt = if source.is_from_me { &source.recipient_alt } else { &source.sender_alt };
+    let Some(chat) = identity::chat(b, &source.chat, alt.as_ref().filter(|_| !source.is_group))? else {
+        b.count("skipped_status_or_channel");
+        return Ok(None);
+    };
+    let sender = if source.is_from_me {
+        ME
+    } else {
+        let Some(sender) = identity::person(b, &Ids::of([&source.sender].into_iter().chain(&source.sender_alt)))? else {
+            b.count("skipped_without_sender");
+            return Ok(None);
+        };
+        sender
+    };
+    if sender != ME {
+        if let Some(name) = info.verified_name.as_ref().and_then(|verified| verified.name.as_deref()) {
+            identity::set_name(b, sender, Name::Verified, Some(name))?;
+        }
+        if !info.push_name.is_empty() {
+            identity::set_name(b, sender, Name::Push, Some(&info.push_name))?;
+        }
+    }
+    Ok(Some(Arrival {
+        chat,
+        sender,
+        wa_id: &info.id,
+        ts_ms: info.timestamp.timestamp_millis().max(0),
+        ack: if source.is_from_me { receipts::SENT } else { 0 },
+        starred: false,
+        expires_ms: 0,
+        by_admin: source.is_group && info.edit == EditAttribute::AdminRevoke,
+    }))
+}
+
+fn undecryptable(b: &mut Batch, message: &UndecryptableMessage) -> Result<(), StoreError> {
+    b.count("undecryptable");
+    // The sender's app said that nobody would miss it, for example a reaction.
+    if message.decrypt_fail_mode == DecryptFailMode::Hide {
+        return Ok(());
+    }
+    let Some(arrival) = arrival(b, &message.info)? else { return Ok(()) };
+    let kind = match message.unavailable_type {
+        UnavailableType::ViewOnce => Kind::ViewOnce,
+        _ => Kind::Undecryptable,
+    };
+    messages::apply(b, &arrival, Content::Message(Body::of(kind)))
+}
+
+fn happened(b: &mut Batch, event: &Event) -> Result<(), StoreError> {
+    if app_state::apply(b, event)? {
+        return Ok(());
+    }
+    match event {
+        // Those that don't come through the hook: messages the phone sent again.
+        Event::Messages(messages) => messages.iter().try_for_each(|message| received(b, message))?,
+        Event::UndecryptableMessage(message) => undecryptable(b, message)?,
+        Event::Receipt(receipt) => receipts::receipt(b, receipt)?,
+        Event::ServerAck(ack) => receipts::server_ack(b, ack)?,
+        Event::HistorySync(chunk) => history::save(b, chunk)?,
+        Event::GroupUpdate(update) => groups::update(b, update)?,
+        Event::ContactNumberChanged(e) => {
+            let old = Ids::of([&e.old_jid].into_iter().chain(&e.old_lid));
+            identity::number_changed(b, &old, &Ids::of([&e.new_jid].into_iter().chain(&e.new_lid)))?;
+        }
+        Event::BusinessStatusUpdate(e) => {
+            let person = identity::person(b, &Ids::of([e.target_jid.as_ref().unwrap_or(&e.jid)]))?;
+            if let (Some(person), Some(name)) = (person, &e.verified_name) {
+                identity::set_name(b, person, Name::Verified, Some(name))?;
+            }
+        }
+        Event::SelfPushNameUpdated(e) => identity::set_name(b, ME, Name::Push, Some(&e.new_name))?,
+        Event::PictureUpdate(e) => picture(b, &e.jid, e.picture_id.as_deref().filter(|_| !e.removed))?,
+        // Known and not kept yet. Counted, so that nothing is dropped unseen (REL-STATE-02).
+        Event::LabelEditUpdate(_) | Event::LabelAssociationUpdate(_) | Event::MessageLabelAssociationUpdate(_) => {
+            b.count("later_labels");
+        }
+        Event::CallLogSync(_) => b.count("later_calls"),
+        _ => b.count("later_others"),
+    }
+    Ok(())
+}
+
+fn picture(b: &mut Batch, jid: &Jid, picture: Option<&str>) -> Result<(), StoreError> {
+    if let Some(person) = identity::person(b, &Ids::of([jid]))? {
+        sql!(b.c, "UPDATE person SET avatar_id = ?, rev = ? WHERE person_id = ?", picture, b.rev, person)?;
+        if let Some(chat) = identity::chat_of(b, person)? {
+            b.touch(chat);
+        }
+    } else if let Some(chat) = identity::chat(b, jid, None)? {
+        sql!(b.c, "UPDATE chat SET avatar_id = ? WHERE chat_id = ?", picture, chat)?;
+        b.touch(chat);
+    }
+    Ok(())
+}

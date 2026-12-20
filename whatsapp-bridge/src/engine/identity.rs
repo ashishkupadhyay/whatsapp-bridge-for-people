@@ -1,0 +1,399 @@
+//! Who is who: people and chats under every ID WhatsApp uses for them (ARCH-DATA-02).
+//!
+//! WhatsApp knows a person by a phone number ID, by a LID, or by both. Two IDs belong to one person
+//! only when WhatsApp says so, never because they look alike (REL-INGEST-09). When that is learned
+//! late, the two people and their two chats become one.
+
+use super::batch::Batch;
+use super::store::StoreError;
+use super::store::sql::{row, sql};
+use diesel::sql_types::{BigInt, Nullable, Text};
+use whatsapp_rust::{Jid, Server};
+
+/// The user, as a person and as the sender of a message.
+pub(crate) const ME: i64 = 0;
+const MAX_NAME: usize = 512;
+
+/// The IDs WhatsApp gave for one person, without the device.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Ids {
+    lid: Option<String>,
+    pn: Option<String>,
+}
+
+impl Ids {
+    pub(crate) fn of<'a>(jids: impl IntoIterator<Item = &'a Jid>) -> Self {
+        let mut ids = Self::default();
+        jids.into_iter().for_each(|jid| ids.add(jid));
+        ids
+    }
+
+    pub(crate) fn add(&mut self, jid: &Jid) {
+        let user = jid.user_base();
+        match jid.server {
+            _ if user.is_empty() => {}
+            Server::Pn | Server::Hosted => self.pn = Some(Jid::pn(user).to_non_ad_string()),
+            Server::Lid | Server::HostedLid => self.lid = Some(Jid::lid(user).to_non_ad_string()),
+            // Not phone numbers, so they go where the LID goes.
+            Server::Bot | Server::Messenger | Server::Interop => self.lid = Some(jid.to_non_ad_string()),
+            Server::Group | Server::Broadcast | Server::Newsletter | Server::Call => {}
+        }
+    }
+
+    /// From text in a message or in the history. What isn't an ID is left out.
+    pub(crate) fn parse<'a>(jids: impl IntoIterator<Item = Option<&'a str>>) -> Self {
+        Self::of(&jids.into_iter().flatten().filter_map(|jid| jid.parse().ok()).collect::<Vec<Jid>>())
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.lid.is_none() && self.pn.is_none()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Name {
+    /// From the phone's contacts.
+    Saved,
+    /// A business name WhatsApp verified.
+    Verified,
+    /// What the person calls themself.
+    Push,
+}
+
+/// The user's own IDs.
+pub(crate) fn set_me(b: &mut Batch, ids: &Ids) -> Result<(), StoreError> {
+    for jid in [&ids.lid, &ids.pn].into_iter().flatten() {
+        match find(b, Some(jid))? {
+            Some(ME) => {}
+            Some(other) => drop(merge_people(b, ME, other)?),
+            None => add_jid(b, ME, jid)?,
+        }
+    }
+    sql!(
+        b.c,
+        "UPDATE person SET lid = coalesce(?, lid), pn = coalesce(?, pn) WHERE person_id = 0",
+        ids.lid.as_deref(),
+        ids.pn.as_deref(),
+    )?;
+    Ok(())
+}
+
+/// The person with these IDs, added if new. `None` without an ID.
+pub(crate) fn person(b: &mut Batch, ids: &Ids) -> Result<Option<i64>, StoreError> {
+    let by_lid = find(b, ids.lid.as_deref())?;
+    let by_pn = find(b, ids.pn.as_deref())?;
+    let person = match (by_lid, by_pn) {
+        _ if ids.is_empty() => return Ok(None),
+        (Some(a), Some(p)) if a == p => return Ok(Some(a)),
+        (Some(a), None) if ids.pn.is_none() => return Ok(Some(a)),
+        (None, Some(p)) if ids.lid.is_none() => return Ok(Some(p)),
+        (Some(a), None) => a,
+        (None, None) => add_person(b)?,
+        (by_lid, Some(p)) => {
+            let others: Option<Option<String>> = row!(b.c, Nullable<Text>, "SELECT lid FROM person WHERE person_id = ?", p)?;
+            if others.flatten().is_some_and(|lid| Some(&lid) != ids.lid.as_ref()) {
+                // Two LIDs are two accounts: the number moved from one to the other.
+                let person = by_lid.map_or_else(|| add_person(b), Ok)?;
+                move_number(b, p, person, ids.pn.as_deref())?;
+                person
+            } else if let Some(a) = by_lid {
+                merge_people(b, a, p)?
+            } else {
+                p
+            }
+        }
+    };
+    for (jid, known) in [(&ids.lid, by_lid), (&ids.pn, by_pn)] {
+        if let (Some(jid), None) = (jid, known) {
+            add_jid(b, person, jid)?;
+        }
+    }
+    sql!(
+        b.c,
+        "UPDATE person SET lid = coalesce(?, lid), pn = coalesce(?, pn), rev = ? WHERE person_id = ?",
+        ids.lid.as_deref(),
+        ids.pn.as_deref(),
+        b.rev,
+        person,
+    )?;
+    touch_chat_of(b, person)?;
+    Ok(Some(person))
+}
+
+/// The person kept the account and changed the number, or the LID, or both.
+pub(crate) fn number_changed(b: &mut Batch, old: &Ids, new: &Ids) -> Result<(), StoreError> {
+    let Some(person) = person(b, old)? else { return Ok(()) };
+    for (jid, column) in [
+        (&new.lid, "UPDATE person SET lid = ?, rev = ? WHERE person_id = ?"),
+        (&new.pn, "UPDATE person SET pn = ?, rev = ? WHERE person_id = ?"),
+    ] {
+        let Some(jid) = jid else { continue };
+        let person = match find(b, Some(jid))? {
+            Some(other) if other != person => merge_people(b, person, other)?,
+            Some(_) => person,
+            None => {
+                add_jid(b, person, jid)?;
+                person
+            }
+        };
+        sql!(b.c, column, jid, b.rev, person)?;
+        touch_chat_of(b, person)?;
+    }
+    Ok(())
+}
+
+/// `None` takes the name away. Each source has its own column, so none can overwrite another; which
+/// one is shown is decided when it is read (ADR-006).
+pub(crate) fn set_name(b: &mut Batch, person: i64, source: Name, name: Option<&str>) -> Result<(), StoreError> {
+    let name = name.map(|name| clip(name.trim(), MAX_NAME)).filter(|name| !name.is_empty());
+    let set = match source {
+        Name::Saved => "UPDATE person SET saved_name = ?, rev = ? WHERE person_id = ? AND saved_name IS NOT ?",
+        Name::Verified => "UPDATE person SET verified_name = ?, rev = ? WHERE person_id = ? AND verified_name IS NOT ?",
+        Name::Push => "UPDATE person SET push_name = ?, rev = ? WHERE person_id = ? AND push_name IS NOT ?",
+    };
+    if sql!(b.c, set, name, b.rev, person, name)? > 0 {
+        touch_chat_of(b, person)?;
+    }
+    Ok(())
+}
+
+/// The chat with this ID, added if new; `alt` is the same person's other ID. `None` for what isn't
+/// a chat here: status updates and channels.
+pub(crate) fn chat(b: &mut Batch, jid: &Jid, alt: Option<&Jid>) -> Result<Option<i64>, StoreError> {
+    let kind = match jid.server {
+        Server::Group => 1,
+        Server::Broadcast if jid.user != "status" => 2,
+        Server::Broadcast | Server::Newsletter | Server::Call => return Ok(None),
+        _ => {
+            let person = person(b, &Ids::of(std::iter::once(jid).chain(alt)))?;
+            return person.map(|person| chat_with(b, person)).transpose();
+        }
+    };
+    let jid = jid.to_non_ad_string();
+    if let Some(chat) = row!(b.c, BigInt, "SELECT chat_id FROM chat WHERE jid = ?", &jid)? {
+        return Ok(Some(chat));
+    }
+    let added = row!(b.c, BigInt, "INSERT INTO chat (kind, jid) VALUES (?, ?) RETURNING chat_id", kind, &jid)?;
+    Ok(added.inspect(|&chat| b.touch(chat)))
+}
+
+fn chat_with(b: &mut Batch, person: i64) -> Result<i64, StoreError> {
+    if let Some(chat) = chat_of(b, person)? {
+        return Ok(chat);
+    }
+    let added: Option<i64> =
+        row!(b.c, BigInt, "INSERT INTO chat (kind, person_id) VALUES (0, ?) RETURNING chat_id", person)?;
+    let chat = added.ok_or(StoreError::Database(diesel::result::Error::NotFound))?;
+    b.touch(chat);
+    Ok(chat)
+}
+
+pub(crate) fn chat_of(b: &mut Batch, person: i64) -> Result<Option<i64>, StoreError> {
+    row!(b.c, BigInt, "SELECT chat_id FROM chat WHERE person_id = ?", person)
+}
+
+/// The other person in a chat, `None` in a group.
+pub(crate) fn peer(b: &mut Batch, chat: i64) -> Result<Option<i64>, StoreError> {
+    let person: Option<Option<i64>> = row!(b.c, Nullable<BigInt>, "SELECT person_id FROM chat WHERE chat_id = ?", chat)?;
+    Ok(person.flatten())
+}
+
+/// Cuts `text` to at most `max` bytes: everything here was written by strangers (SEC-FFI-02).
+pub(crate) fn clip(text: &str, max: usize) -> &str {
+    &text[..text.floor_char_boundary(max)]
+}
+
+fn find(b: &mut Batch, jid: Option<&str>) -> Result<Option<i64>, StoreError> {
+    let Some(jid) = jid else { return Ok(None) };
+    row!(b.c, BigInt, "SELECT person_id FROM person_jid WHERE jid = ?", jid)
+}
+
+fn add_person(b: &mut Batch) -> Result<i64, StoreError> {
+    let added: Option<i64> = row!(b.c, BigInt, "INSERT INTO person (rev) VALUES (?) RETURNING person_id", b.rev)?;
+    added.ok_or(StoreError::Database(diesel::result::Error::NotFound))
+}
+
+fn add_jid(b: &mut Batch, person: i64, jid: &str) -> Result<(), StoreError> {
+    sql!(b.c, "INSERT INTO person_jid (jid, person_id) VALUES (?, ?)", jid, person)?;
+    Ok(())
+}
+
+fn touch_chat_of(b: &mut Batch, person: i64) -> Result<(), StoreError> {
+    if let Some(chat) = chat_of(b, person)? {
+        b.touch(chat);
+    }
+    Ok(())
+}
+
+/// The number belongs to `to` now. The name saved on the phone goes with the number.
+fn move_number(b: &mut Batch, from: i64, to: i64, pn: Option<&str>) -> Result<(), StoreError> {
+    sql!(b.c, "UPDATE person_jid SET person_id = ? WHERE jid = ?", to, pn)?;
+    sql!(
+        b.c,
+        "UPDATE person SET saved_name = coalesce((SELECT saved_name FROM person WHERE person_id = ?), saved_name)
+         WHERE person_id = ?",
+        from,
+        to,
+    )?;
+    sql!(b.c, "UPDATE person SET pn = NULL, saved_name = NULL, rev = ? WHERE person_id = ?", b.rev, from)?;
+    touch_chat_of(b, from)
+}
+
+/// Makes one person of two and returns the one that stays, the older one.
+fn merge_people(b: &mut Batch, a: i64, p: i64) -> Result<i64, StoreError> {
+    let (into, from) = (a.min(p), a.max(p));
+    let clashes = crate::engine::store::sql::rows::<(BigInt, BigInt), (i64, i64)>(
+        b.c,
+        "SELECT old.msg_id, kept.msg_id FROM message AS old
+         JOIN message AS kept ON kept.chat_id = old.chat_id AND kept.sender_key = ? AND kept.wa_id = old.wa_id
+         WHERE old.chat_id IN (SELECT chat_id FROM chat) AND old.sender_key = ?",
+        &[into.into(), from.into()],
+    )?;
+    for (one, other) in clashes {
+        merge_messages(b, one, other)?;
+    }
+    for rewrite in [
+        // Through the chats, because the index on messages starts with the chat.
+        "UPDATE message SET sender_key = ? WHERE chat_id IN (SELECT chat_id FROM chat) AND sender_key = ?",
+        "UPDATE message SET quoted_sender_key = ? WHERE quoted_sender_key = ?",
+        "DELETE FROM reaction WHERE sender_key = ? AND ts_ms < (
+             SELECT f.ts_ms FROM reaction AS f WHERE f.msg_id = reaction.msg_id AND f.sender_key = ?)",
+        "UPDATE OR IGNORE reaction SET sender_key = ? WHERE sender_key = ?",
+        "UPDATE OR IGNORE receipt SET recipient_id = ? WHERE recipient_id = ?",
+        "UPDATE OR IGNORE member SET person_id = ? WHERE person_id = ?",
+        "UPDATE person_jid SET person_id = ? WHERE person_id = ?",
+    ] {
+        sql!(b.c, rewrite, into, from)?;
+    }
+    match (chat_of(b, into)?, chat_of(b, from)?) {
+        (Some(one), Some(other)) => merge_chats(b, one, other, into)?,
+        (None, Some(chat)) => {
+            sql!(b.c, "UPDATE chat SET person_id = ? WHERE chat_id = ?", into, chat)?;
+            b.touch(chat);
+        }
+        (chat, None) => chat.into_iter().for_each(|chat| b.touch(chat)),
+    }
+    for leftover in [
+        "DELETE FROM reaction WHERE sender_key = ?",
+        "DELETE FROM receipt WHERE recipient_id = ?",
+        "DELETE FROM member WHERE person_id = ?",
+    ] {
+        sql!(b.c, leftover, from)?;
+    }
+    sql!(
+        b.c,
+        "UPDATE person SET (lid, pn, saved_name, verified_name, push_name, avatar_id) = (
+             SELECT coalesce(person.lid, f.lid), coalesce(person.pn, f.pn), coalesce(person.saved_name, f.saved_name),
+                    coalesce(person.verified_name, f.verified_name), coalesce(person.push_name, f.push_name),
+                    coalesce(person.avatar_id, f.avatar_id)
+             FROM person AS f WHERE f.person_id = ?), rev = ?
+         WHERE person_id = ?",
+        from,
+        b.rev,
+        into,
+    )?;
+    sql!(b.c, "DELETE FROM person WHERE person_id = ?", from)?;
+    b.count("people_merged");
+    Ok(into)
+}
+
+/// Makes one chat of two. The older one stays and takes the other one's messages.
+fn merge_chats(b: &mut Batch, one: i64, other: i64, person: i64) -> Result<(), StoreError> {
+    let (into, from) = (one.min(other), one.max(other));
+    let clashes = crate::engine::store::sql::rows::<(BigInt, BigInt), (i64, i64)>(
+        b.c,
+        "SELECT old.msg_id, kept.msg_id FROM message AS old
+         JOIN message AS kept ON kept.chat_id = ? AND kept.sender_key = old.sender_key AND kept.wa_id = old.wa_id
+         WHERE old.chat_id = ?",
+        &[into.into(), from.into()],
+    )?;
+    for (one, other) in clashes {
+        merge_messages(b, one, other)?;
+    }
+    // On the phone it was one chat all along, so it is read as far as either of them.
+    sql!(
+        b.c,
+        "UPDATE chat SET (unread_older, read_ts_ms, read_msg_id) = (
+             SELECT f.unread_older, f.read_ts_ms, f.read_msg_id FROM chat AS f WHERE f.chat_id IN (?, ?)
+             ORDER BY f.read_ts_ms DESC, f.read_msg_id DESC LIMIT 1)
+         WHERE chat_id = ?",
+        into,
+        from,
+        into,
+    )?;
+    super::ingest::app_state::merge_chat_settings(b, into, from)?;
+    sql!(
+        b.c,
+        "UPDATE chat SET (last_phone_ts_ms, ephemeral_expiry_s, cleared_before_ms, deleted_ms, history_complete) = (
+             SELECT max(chat.last_phone_ts_ms, f.last_phone_ts_ms),
+                    max(chat.ephemeral_expiry_s, f.ephemeral_expiry_s), max(chat.cleared_before_ms, f.cleared_before_ms),
+                    max(chat.deleted_ms, f.deleted_ms), min(chat.history_complete, f.history_complete)
+             FROM chat AS f WHERE f.chat_id = ?)
+         WHERE chat_id = ?",
+        from,
+        into,
+    )?;
+    sql!(b.c, "UPDATE message SET chat_id = ?, rev = ? WHERE chat_id = ?", into, b.rev, from)?;
+    sql!(b.c, "UPDATE outbox SET chat_id = ? WHERE chat_id = ?", into, from)?;
+    sql!(b.c, "DELETE FROM chat WHERE chat_id = ?", from)?;
+    sql!(b.c, "UPDATE chat SET person_id = ? WHERE chat_id = ?", person, into)?;
+    b.forget(from);
+    b.touch(into);
+    b.count("chats_merged");
+    Ok(())
+}
+
+/// Two rows turned out to be the same message. The one that has the message stays, or the older one
+/// if both do, and takes over what is known about the other.
+fn merge_messages(b: &mut Batch, one: i64, other: i64) -> Result<(), StoreError> {
+    let kept: Option<i64> = row!(
+        b.c,
+        BigInt,
+        "SELECT msg_id FROM message WHERE msg_id IN (?, ?) ORDER BY kind IN (0, 18), ts_source >= 2, msg_id LIMIT 1",
+        one,
+        other,
+    )?;
+    let into = kept.unwrap_or(one);
+    let from = if into == one { other } else { one };
+    sql!(
+        b.c,
+        "UPDATE message SET (ack, revoked, deleted_for_me, rev) = (
+             SELECT max(message.ack, f.ack), max(message.revoked, f.revoked), max(message.deleted_for_me, f.deleted_for_me), ?
+             FROM message AS f WHERE f.msg_id = ?)
+         WHERE msg_id = ?",
+        b.rev,
+        from,
+        into,
+    )?;
+    super::ingest::app_state::merge_star(b, into, from)?;
+    // An edit that waited for the message and didn't know whether its words are a text or a caption.
+    sql!(
+        b.c,
+        "UPDATE message SET (text, caption, edited_ts_ms) = (
+             SELECT CASE WHEN message.kind = 1 THEN coalesce(f.text, f.caption) END,
+                    CASE WHEN message.kind <> 1 THEN coalesce(f.caption, f.text) END, f.edited_ts_ms
+             FROM message AS f WHERE f.msg_id = ?)
+         WHERE msg_id = ? AND edited_ts_ms < (SELECT f.edited_ts_ms FROM message AS f WHERE f.msg_id = ?)",
+        from,
+        into,
+        from,
+    )?;
+    // Of two reactions by one person the newer one stays, and the HD copy of a file.
+    for outdated in [
+        "DELETE FROM reaction WHERE msg_id = ? AND ts_ms < (
+             SELECT f.ts_ms FROM reaction AS f WHERE f.msg_id = ? AND f.sender_key = reaction.sender_key)",
+        "DELETE FROM media WHERE msg_id = ? AND hd < (SELECT f.hd FROM media AS f WHERE f.msg_id = ?)",
+    ] {
+        sql!(b.c, outdated, into, from)?;
+    }
+    for rewrite in [
+        "UPDATE OR IGNORE reaction SET msg_id = ? WHERE msg_id = ?",
+        "UPDATE OR IGNORE receipt SET msg_id = ? WHERE msg_id = ?",
+        "UPDATE OR IGNORE media SET msg_id = ? WHERE msg_id = ?",
+        "UPDATE OR IGNORE thumbnail SET msg_id = ? WHERE msg_id = ?",
+    ] {
+        sql!(b.c, rewrite, into, from)?;
+    }
+    sql!(b.c, "DELETE FROM message WHERE msg_id = ?", from)?;
+    super::ingest::messages::clear_if_deleted(b, into)
+}

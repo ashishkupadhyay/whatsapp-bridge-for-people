@@ -45,6 +45,11 @@ mod sync_timing;
 #[cfg_attr(not(feature = "fixture-recorder"), allow(dead_code))]
 mod fixtures;
 
+// Plan-09 phase B: the new core. The app doesn't call it yet.
+#[cfg(feature = "engine")]
+#[cfg_attr(not(test), allow(dead_code))]
+mod engine;
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct StoredDownloadParams {
     pub direct_path: String,

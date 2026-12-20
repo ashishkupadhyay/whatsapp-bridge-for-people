@@ -6,3 +6,10 @@ rustflags = ["-C", "target-feature=+crt-static"]
 
 [target.aarch64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# For the `engine` feature only: SQLCipher uses Windows' own crypto (src/engine/store/cipher.rs).
+# The OpenSSL folders only satisfy libsqlite3-sys, which insists on them. See build.rs.
+[env]
+LIBSQLITE3_FLAGS = "-DSQLCIPHER_CRYPTO_CUSTOM=people_sqlcipher_setup"
+OPENSSL_LIB_DIR = { value = "build", relative = true }
+OPENSSL_INCLUDE_DIR = { value = "build", relative = true }

@@ -1848,11 +1848,15 @@ name = "whatsapp-bridge"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "cc",
+ "diesel",
  "libsqlite3-sys",
  "serde",
  "serde_json",
  "tokio",
  "whatsapp-rust",
+ "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
