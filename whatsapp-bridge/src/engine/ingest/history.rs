@@ -15,6 +15,7 @@ use crate::engine::store::{Store, StoreError};
 use diesel::sql_types::{BigInt, Binary};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use tokio::sync::watch;
 use wa::conversation::EndOfHistoryTransferType as End;
 use wa::web_message_info::{Status, StubType};
 use whatsapp_rust::buffa::Enumeration;
@@ -41,9 +42,11 @@ pub(crate) fn save(b: &mut Batch, chunk: &LazyHistorySync) -> Result<(), StoreEr
     Ok(())
 }
 
-/// Stores the oldest saved chunk. `false`: there was none.
+/// Stores the oldest saved chunk. `false`: there was none. After `stop` it ends with the next
+/// commit; the rest of the chunk waits for the next start.
 pub(crate) async fn store_next(
     store: &Arc<Store>,
+    stop: watch::Receiver<bool>,
     committed: impl Fn(i64) + Send + 'static,
 ) -> Result<bool, StoreError> {
     let next: Option<(i64, i64, i64, Vec<u8>)> = store
@@ -67,7 +70,7 @@ pub(crate) async fn store_next(
         Ok(())
     };
     let size = u64::try_from(size).unwrap_or_default();
-    let storing = tokio::task::spawn_blocking(move || store_chunk(id, &packed, size, done, write));
+    let storing = tokio::task::spawn_blocking(move || store_chunk(id, &packed, size, done, &stop, write));
     storing.await.map_err(|_| StoreError::Stopped)??;
     Ok(true)
 }
@@ -77,6 +80,7 @@ fn store_chunk(
     packed: &[u8],
     size: u64,
     mut done: i64,
+    stop: &watch::Receiver<bool>,
     write: impl Fn(Box<dyn FnOnce(&mut Batch) -> Result<(), StoreError> + Send>) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
     // Names, and which IDs belong together, come first although they are at the end: then no chat
@@ -118,7 +122,7 @@ fn store_chunk(
             }
             Ok(())
         }))?;
-        if last {
+        if last || *stop.borrow() {
             return Ok(());
         }
     }
@@ -160,9 +164,7 @@ fn conversation(b: &mut Batch, conversation: &wa::Conversation) -> Result<(), St
         super::groups::set_title(b, chat, name, true)?;
     }
     settings(b, chat, conversation)?;
-    if !conversation.participant.is_empty() {
-        super::groups::set_members(b, chat, conversation)?;
-    }
+    super::groups::members_from_history(b, chat, conversation)?;
 
     // The phone sends the newest first. Stored oldest first, messages of the same second keep
     // their order.

@@ -29,7 +29,7 @@ pub(super) fn packed(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-fn chunk(history: &wa::HistorySync) -> Arc<Event> {
+pub(super) fn chunk(history: &wa::HistorySync) -> Arc<Event> {
     let bytes = history.encode_to_vec();
     let lazy = LazyHistorySync::new(packed(&bytes).into(), bytes.len(), 0, Some(1), Some(100));
     Arc::new(Event::HistorySync(Box::new(lazy)))
@@ -59,7 +59,12 @@ fn conversation(id: &str, unread: u32, messages: Vec<wa::WebMessageInfo>) -> wa:
 }
 
 pub(super) async fn finish_history(ingest: &Ingest) {
-    while history::store_next(&ingest.store, |_| {}).await.expect("history") {}
+    while history::store_next(&ingest.store, never(), |_| {}).await.expect("history") {}
+}
+
+/// A stop that doesn't come.
+fn never() -> watch::Receiver<bool> {
+    watch::channel(false).1
 }
 
 async fn one(ingest: &Ingest, sql: &'static str) -> i64 {
@@ -198,7 +203,7 @@ async fn run_stores_events_and_waiting_history() {
         inbox.handle_event(chunk(&a_history()));
         drop(inbox);
     };
-    tokio::join!(ingest.run(events), feed);
+    tokio::join!(ingest.run(events, never()), feed);
     assert_eq!(one(&ingest, "SELECT count(*) FROM history_chunk").await, 0);
     assert_eq!(one(&ingest, "SELECT count(*) FROM message").await, 7);
 }
@@ -222,7 +227,7 @@ fn backlog() -> Vec<Vec<InboundMessage>> {
     messages.chunks(20).map(<[_]>::to_vec).collect()
 }
 
-fn long_history(conversations: usize, messages: usize) -> wa::HistorySync {
+pub(super) fn long_history(conversations: usize, messages: usize) -> wa::HistorySync {
     let of_chat = |chat: usize| {
         let message = |n: usize| old(&format!("H{n}"), n % 3 == 0, None, 1000 + n as u64, text("An old message of ordinary length"));
         conversation(&format!("49{chat:06}@s.whatsapp.net"), 4, (0..messages).rev().map(message).collect())
@@ -243,7 +248,7 @@ async fn kill_target() {
             confirm(n as i64);
         }
     };
-    let history = async { while history::store_next(&ingest.store, |_| {}).await.expect("history") {} };
+    let history = async { while history::store_next(&ingest.store, never(), |_| {}).await.expect("history") {} };
     tokio::join!(messages, history);
 }
 
@@ -253,7 +258,7 @@ async fn killed_again_and_again_nothing_is_lost_or_doubled() {
     let folder = Folder::new("ingest-kill");
     let ingest = start(&folder).await;
     ingest.events(vec![chunk(&long_history(CONVERSATIONS, 250))]).await;
-    Arc::into_inner(ingest.store).expect("the only one").close().await;
+    ingest.store.close().await;
     let sound = "SELECT (SELECT integrity_check = 'ok' FROM pragma_integrity_check)
                      AND NOT EXISTS (SELECT 1 FROM pragma_foreign_key_check)
                      AND (SELECT count(*) FROM message) = (SELECT count(DISTINCT chat_id || ' ' || sender_key || ' ' || wa_id) FROM message)";
@@ -270,7 +275,7 @@ async fn killed_again_and_again_nothing_is_lost_or_doubled() {
         assert_eq!(one(&ingest, sound).await, 1, "round {round}");
         let half_done = "SELECT count(*) FROM history_chunk WHERE done > 0";
         during_history += one(&ingest, half_done).await;
-        Arc::into_inner(ingest.store).expect("the only one").close().await;
+        ingest.store.close().await;
     }
     assert!(during_history >= 5, "only {during_history} kills came during the history");
     // Once without a kill.

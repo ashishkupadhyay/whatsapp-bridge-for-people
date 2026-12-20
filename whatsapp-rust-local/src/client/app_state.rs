@@ -1380,6 +1380,35 @@ impl Client {
         ));
     }
 
+    /// Tell consumers that every event of a page is out. Nothing is said about a
+    /// page that moved nothing. (People local patch.)
+    ///
+    /// `start` is the collection's version before the page.
+    fn announce_applied(
+        &self,
+        start: u64,
+        list: &wacore::appstate::patch_decode::PatchList,
+        version: u64,
+    ) {
+        // The processor discards a snapshot that isn't newer than what it holds.
+        let replaced = list.snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.version.as_option().and_then(|v| v.version) > Some(start)
+        });
+        if version > start {
+            self.dispatch_app_state_applied(list.name, if replaced { 0 } else { start }, version);
+        }
+    }
+
+    fn dispatch_app_state_applied(&self, name: WAPatchName, from: u64, version: u64) {
+        self.core.event_bus.dispatch(Event::AppStateApplied(
+            crate::types::events::AppStateApplied::builder()
+                .collection(name.as_str().to_string())
+                .from(from)
+                .version(version)
+                .build(),
+        ));
+    }
+
     /// Retry one consumer-issued sync task, preserving the mode it asked for.
     ///
     /// Separate from [`schedule_app_state_retry`](Self::schedule_app_state_retry)
@@ -2014,6 +2043,8 @@ impl Client {
 
             // Build multi-collection IQ, tracking which collections need a snapshot
             let mut collection_nodes = Vec::with_capacity(pending.len());
+            // People local patch: where each collection's page starts.
+            let mut starts = HashMap::with_capacity(pending.len());
             for &name in &pending {
                 if rebuild
                     && let StandDown::Declined(lost) =
@@ -2035,6 +2066,7 @@ impl Client {
                 // more, which is the safe direction.
                 let want_snapshot = !stored.as_ref().is_some_and(|s| s.has_baseline());
                 let state = stored.unwrap_or_default();
+                starts.insert(name, state.version);
                 if want_snapshot {
                     replaying_snapshot.insert(name);
                 }
@@ -2382,6 +2414,11 @@ impl Client {
                     )
                     .await;
                 }
+                self.announce_applied(
+                    starts.get(&name).copied().unwrap_or_default(),
+                    &list,
+                    new_state.version,
+                );
 
                 // No version write here. `process_one_patch_list` already
                 // persisted this exact state — alongside the mutation MACs it
@@ -2647,6 +2684,7 @@ impl Client {
                 )
                 .await;
             }
+            self.announce_applied(state.version, &list, new_state.version);
 
             // A collection the server refused advances nothing: the processor
             // returns the state untouched for a list carrying an error
@@ -3251,6 +3289,11 @@ impl Client {
                         )
                         .await;
                     }
+                    self.announce_applied(
+                        base_before.unwrap_or_default(),
+                        &list,
+                        new_state.version,
+                    );
                     if let Some(refused) = &list.error {
                         debug!(
                             target: "Client/AppState",
@@ -3545,6 +3588,7 @@ impl Client {
                     )
                     .await;
                 }
+                self.dispatch_app_state_applied(patch_name, 0, recovery_version);
             }
             Ok(wacore::appstate_sync::RecoveryOutcome::Retired) => {
                 debug!(
@@ -8741,5 +8785,160 @@ mod critical_bootstrap_tests {
             ),
             other => panic!("expected ArchiveUpdate, got {other:?}"),
         }
+    }
+}
+
+/// People local patch: [`Event::AppStateApplied`].
+#[cfg(test)]
+mod applied_event_tests {
+    use super::*;
+    use crate::test_utils::TestEventCollector;
+    use wacore::appstate::encode::encode_record;
+    use wacore::appstate::patch_decode::PatchList;
+    use wacore_binary::node::Node;
+
+    const COLLECTION: WAPatchName = WAPatchName::RegularLow;
+    const KEY_ID: &[u8] = b"applied-key";
+
+    /// What the server answers when the phone archived a chat since the version
+    /// this client has.
+    async fn page(client: &Client, request_id: &str, chat: &str) -> Node {
+        let proc = client.get_app_state_processor();
+        let keys = proc.get_app_state_key(KEY_ID).await.expect("the seeded key");
+        let value = wa::SyncActionValue {
+            archive_chat_action: buffa::MessageField::some(
+                wa::sync_action_value::ArchiveChatAction {
+                    archived: Some(true),
+                    ..Default::default()
+                },
+            ),
+            timestamp: Some(1_700_000_000_000),
+            ..Default::default()
+        };
+        let index = serde_json::to_vec(&["archive", chat]).expect("an index");
+        let set = wa::syncd_mutation::SyncdOperation::SET;
+        let (mutation, _) = encode_record(set, &index, &value, &keys, KEY_ID, &[7; 16], 3);
+        let (patch, base) = proc
+            .build_patch(COLLECTION.as_str(), vec![mutation])
+            .await
+            .expect("a patch");
+        // The server adds the version.
+        let mut patch = waproto::codec::syncd_patch_decode(&patch).expect("our own patch");
+        patch.version = buffa::MessageField::some(wa::SyncdVersion {
+            version: Some(base + 1),
+        });
+        let patch = waproto::codec::syncd_patch_to_vec(&patch);
+        let collection = NodeBuilder::new("collection")
+            .attr("name", COLLECTION.as_str())
+            .children([NodeBuilder::new("patches")
+                .children([NodeBuilder::new("patch").bytes(patch).build()])
+                .build()])
+            .build();
+        NodeBuilder::new("iq")
+            .attr("type", "result")
+            .attr("id", request_id)
+            .attr("from", "s.whatsapp.net")
+            .children([NodeBuilder::new("sync").children([collection]).build()])
+            .build()
+    }
+
+    /// Both ways a collection is synced say where a page ended, after its events.
+    #[tokio::test]
+    async fn a_page_is_announced_after_its_changes() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.is_logged_in.store(true, Ordering::Relaxed);
+        client.authenticated_generation.store(
+            client.connection_generation.load(Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
+        assert!(client.can_reach_server());
+        client
+            .persistence_manager
+            .backend()
+            .set_sync_key(
+                KEY_ID,
+                crate::store::traits::AppStateSyncKey {
+                    key_data: vec![5; 32],
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("test backend should accept a sync key");
+        let seen = Arc::new(TestEventCollector::default());
+        let _subscription = client.subscribe_handler(Arc::clone(&seen) as _);
+
+        for (frame, chat) in ["491111@s.whatsapp.net", "492222@s.whatsapp.net"]
+            .into_iter()
+            .enumerate()
+        {
+            let syncing = {
+                let client = Arc::clone(&client);
+                tokio::spawn(async move {
+                    if frame == 0 {
+                        let scope = client.sync_scope(None);
+                        let synced = client.sync_collections_batched(vec![COLLECTION], scope);
+                        assert!(synced.await.expect("a sync").all_synced());
+                    } else {
+                        let synced = client.process_app_state_sync_task(COLLECTION, false);
+                        assert_eq!(synced.await.expect("a sync"), SyncOutcome::Completed);
+                    }
+                })
+            };
+            let asked = crate::test_utils::decode_sent_iq(&transport, frame).await;
+            let id = asked.get().attrs().optional_string("id").expect("an id").into_owned();
+            let answer = page(&client, &id, chat).await;
+            crate::test_utils::answer_iq(&client, &id, &answer).await;
+            syncing.await.expect("the sync should not panic");
+        }
+
+        let said: Vec<_> = seen
+            .events()
+            .iter()
+            .filter_map(|event| match &**event {
+                Event::ArchiveUpdate(update) => Some(update.jid.to_string()),
+                Event::AppStateApplied(page) => {
+                    assert_eq!(page.collection, COLLECTION.as_str());
+                    Some(format!("{} to {}", page.from, page.version))
+                }
+                _ => None,
+            })
+            .collect();
+        let expected = ["491111@s.whatsapp.net", "0 to 1", "492222@s.whatsapp.net", "1 to 2"];
+        assert_eq!(said, expected);
+    }
+
+    /// Only a snapshot that was applied makes a page the whole collection.
+    #[tokio::test]
+    async fn a_page_says_where_it_started() {
+        let client = crate::test_utils::create_test_client_with_name("applied_pages").await;
+        let seen = Arc::new(TestEventCollector::default());
+        let _subscription = client.subscribe_handler(Arc::clone(&seen) as _);
+        let list = |snapshot: Option<u64>| PatchList {
+            name: COLLECTION,
+            has_more_patches: false,
+            patches: Vec::new(),
+            snapshot: snapshot.map(|version| wa::SyncdSnapshot {
+                version: buffa::MessageField::some(wa::SyncdVersion {
+                    version: Some(version),
+                }),
+                ..Default::default()
+            }),
+            snapshot_ref: None,
+            error: None,
+        };
+        client.announce_applied(5, &list(None), 5);
+        client.announce_applied(5, &list(None), 7);
+        client.announce_applied(5, &list(Some(4)), 7);
+        client.announce_applied(5, &list(Some(6)), 7);
+
+        let said: Vec<_> = seen
+            .events()
+            .iter()
+            .filter_map(|event| match &**event {
+                Event::AppStateApplied(page) => Some((page.from, page.version)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(said, [(5, 7), (5, 7), (0, 7)]);
     }
 }

@@ -1,5 +1,6 @@
 //! What the engine's tests share.
 
+use super::session::{DATABASE, DEVICE_DATABASE, KEY_FILE};
 use super::store::{Key, Store, StoreError};
 use diesel::prelude::*;
 use diesel::sql_types::BigInt;
@@ -22,11 +23,19 @@ impl Folder {
     }
 
     pub(crate) fn database(&self) -> PathBuf {
-        self.0.join("whatsapp_data.db")
+        self.0.join(DATABASE)
+    }
+
+    pub(crate) fn device_database(&self) -> PathBuf {
+        self.0.join(DEVICE_DATABASE)
+    }
+
+    pub(crate) fn key_file(&self) -> PathBuf {
+        self.0.join(KEY_FILE)
     }
 
     pub(crate) fn key(&self) -> Result<Key, StoreError> {
-        Key::load_or_create(&self.0.join("keys").join("db.key.dpapi"), &[&self.database()], ENTROPY)
+        Key::load_or_create(&self.key_file(), &[&self.database(), &self.device_database()], ENTROPY)
     }
 
     pub(crate) fn open(&self) -> Store {

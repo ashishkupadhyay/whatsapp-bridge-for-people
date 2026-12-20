@@ -31,13 +31,13 @@ fn time(seconds: i64) -> DateTime<Utc> {
 }
 
 #[derive(Clone)]
-enum Step {
+pub(super) enum Step {
     Message(InboundMessage),
     Event(Arc<Event>),
 }
 
 impl Step {
-    fn apply(&self, b: &mut Batch) -> Result<(), StoreError> {
+    pub(super) fn apply(&self, b: &mut Batch) -> Result<(), StoreError> {
         match self {
             Self::Message(message) => received(b, message),
             Self::Event(event) => happened(b, event),
@@ -75,7 +75,7 @@ pub(super) fn inbound(chat: &str, sender: &str, id: &str, at: i64, message: wa::
     InboundMessage::builder().message(Arc::new(message)).info(Arc::new(info)).build()
 }
 
-fn message(chat: &str, sender: &str, id: &str, at: i64, message: wa::Message) -> Step {
+pub(super) fn message(chat: &str, sender: &str, id: &str, at: i64, message: wa::Message) -> Step {
     Step::Message(inbound(chat, sender, id, at, message))
 }
 
@@ -154,7 +154,7 @@ fn reaction(id: &str, from_me: bool, participant: Option<&str>, emoji: &str, at:
     }
 }
 
-fn event(event: Event) -> Step {
+pub(super) fn event(event: Event) -> Step {
     Step::Event(Arc::new(event))
 }
 
@@ -212,7 +212,7 @@ fn mark_read(chat: &str, read: bool, last: i64, at: i64) -> Step {
     event(Event::MarkChatAsReadUpdate(mark.from_full_sync(false).build()))
 }
 
-fn contact(of: &str, name: &str, lid: Option<&str>) -> Step {
+pub(super) fn contact(of: &str, name: &str, lid: Option<&str>) -> Step {
     let action = wa::sync_action_value::ContactAction {
         full_name: Some(name.into()),
         lid_jid: lid.map(Into::into),
@@ -227,7 +227,7 @@ fn group_change(id: &str, action: GroupNotificationAction, at: i64) -> Step {
     event(Event::GroupUpdate(update.timestamp(time(at)).is_lid_addressing_mode(false).action(Box::new(action)).build()))
 }
 
-fn joins(id: &str, people: &[&str], at: i64) -> Step {
+pub(super) fn joins(id: &str, people: &[&str], at: i64) -> Step {
     let participants = people
         .iter()
         .map(|person| GroupParticipantInfo {
@@ -251,7 +251,7 @@ fn undecryptable_one(chat: &str, sender: &str, id: &str, at: i64) -> Step {
 }
 
 /// A store with the user's IDs in it.
-async fn start(name: &str) -> (Folder, Ingest) {
+pub(super) async fn start(name: &str) -> (Folder, Ingest) {
     let folder = Folder::new(name);
     let ingest = Ingest::new(Arc::new(folder.open()));
     ingest.learn_me(Ids::of([&jid(ME_PN), &jid("70000@lid")])).await.expect("me");
@@ -259,7 +259,7 @@ async fn start(name: &str) -> (Folder, Ingest) {
 }
 
 /// All steps in one commit.
-async fn play(ingest: &Ingest, steps: &[Step]) {
+pub(super) async fn play(ingest: &Ingest, steps: &[Step]) {
     let steps = steps.to_vec();
     ingest.write(move |b| steps.iter().try_for_each(|step| step.apply(b))).await.expect("stored");
 }

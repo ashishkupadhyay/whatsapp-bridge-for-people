@@ -295,6 +295,7 @@ pub enum EventKind {
     FavoriteStickerUpdate,
     RemoveRecentStickerUpdate,
     FavoritesUpdate,
+    AppStateApplied,
     // When adding a variant, mind the 128-kind ceiling below (EventInterest packs
     // each discriminant as a bit in a u128) and keep the guard pointing at the
     // last variant.
@@ -308,7 +309,7 @@ impl EventKind {
 
 // Build-time tripwire: a new variant that would overflow EventInterest's bitmask
 // fails compilation instead of silently corrupting the mask at runtime.
-const _: () = assert!((EventKind::FavoritesUpdate as u8) < EventKind::CAPACITY);
+const _: () = assert!((EventKind::AppStateApplied as u8) < EventKind::CAPACITY);
 
 /// A set of [`EventKind`]s a handler wants delivered. Producers can query the
 /// aggregate interest before building expensive payloads, and dispatch avoids
@@ -1219,10 +1220,14 @@ pub enum Event {
 
     /// The favorite chats list changed on a linked device (`favorites` syncd
     /// mutation, `FavoritesAction.favorites`).
+    FavoritesUpdate(FavoritesUpdate),
+
+    /// The events of one page of app-state changes are all out. (People local
+    /// patch.)
     ///
     /// Last, like every new variant: a binary `Serialize` format writes the
     /// variant index, so inserting in the middle renumbers everything after it.
-    FavoritesUpdate(FavoritesUpdate),
+    AppStateApplied(AppStateApplied),
 }
 
 /// Payload for [`Event::PairPasskeyRequest`].
@@ -1323,6 +1328,7 @@ impl Event {
             Event::FavoriteStickerUpdate(_) => EventKind::FavoriteStickerUpdate,
             Event::RemoveRecentStickerUpdate(_) => EventKind::RemoveRecentStickerUpdate,
             Event::FavoritesUpdate(_) => EventKind::FavoritesUpdate,
+            Event::AppStateApplied(_) => EventKind::AppStateApplied,
             Event::HistorySync(_) => EventKind::HistorySync,
             Event::OfflineSyncPreview(_) => EventKind::OfflineSyncPreview,
             Event::OfflineSyncCompleted(_) => EventKind::OfflineSyncCompleted,
@@ -2788,6 +2794,26 @@ pub struct FavoritesUpdate {
     pub from_full_sync: bool,
 }
 
+/// The client stored one page of a collection's changes and has dispatched the
+/// events for all of them. (People local patch.)
+///
+/// The client commits a page before it dispatches it, so an application that
+/// stops in between never hears of those changes: the next sync starts after
+/// them. One that commits `version` together with the page's changes can
+/// compare it with the client's own version after a restart, and have the
+/// collection sent again with
+/// `resync_app_state(.., AppStateResyncMode::Snapshot)` when it is behind.
+#[derive(Debug, Clone, Serialize, bon::Builder)]
+#[non_exhaustive]
+pub struct AppStateApplied {
+    pub collection: String,
+    /// The version the page started from. 0 when it held the whole collection.
+    /// When this is newer than the version the application has, it missed a page.
+    pub from: u64,
+    /// The version the collection has now.
+    pub version: u64,
+}
+
 /// The account-wide "disable link previews" privacy setting changed on a linked
 /// device (`setting_disableLinkPreviews`).
 #[derive(Debug, Clone, Serialize, bon::Builder)]
@@ -2898,6 +2924,7 @@ mod tests {
         assert_eq!(EventKind::FavoriteStickerUpdate as u8, 72);
         assert_eq!(EventKind::RemoveRecentStickerUpdate as u8, 73);
         assert_eq!(EventKind::FavoritesUpdate as u8, 74);
+        assert_eq!(EventKind::AppStateApplied as u8, 75);
     }
 
     /// Every rejection a consumer can be handed must survive being persisted

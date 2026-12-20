@@ -44,6 +44,7 @@ CREATE TABLE chat (
   cleared_before_ms   INTEGER NOT NULL DEFAULT 0,  -- cleared or deleted: messages up to here stay away
   deleted_ms          INTEGER NOT NULL DEFAULT 0,  -- tombstone: late history can't bring it back
   history_complete    INTEGER NOT NULL DEFAULT 0,  -- the phone has nothing older (REL-SYNC-06)
+  members_known       INTEGER NOT NULL DEFAULT 0,  -- groups: 1 WhatsApp's server gave the list, 2 it was asked
   rev                 INTEGER NOT NULL DEFAULT 0,  -- goes up on any change
   CHECK ((person_id IS NULL) <> (jid IS NULL))
 ) STRICT;
@@ -145,7 +146,7 @@ CREATE INDEX outbox_chat ON outbox (chat_id, outbox_id);
 
 CREATE TABLE app_state_version (                   -- how far the phone's changes are applied
   collection TEXT PRIMARY KEY,
-  version    INTEGER NOT NULL,
+  version    INTEGER NOT NULL,                     -- -1: some were missed, all have to come again
   applied_ms INTEGER NOT NULL
 ) STRICT, WITHOUT ROWID;
 

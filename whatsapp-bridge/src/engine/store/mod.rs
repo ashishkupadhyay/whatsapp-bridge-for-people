@@ -13,7 +13,7 @@ use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
 use diesel::sql_types::Integer;
 use diesel::sqlite::SqliteConnection;
-pub(crate) use key::Key;
+pub(crate) use key::{Key, is_plain};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -39,6 +39,16 @@ pub(crate) enum StoreError {
     TooNew,
     /// The store was closed, or the work panicked. Nothing was written.
     Stopped,
+}
+
+impl StoreError {
+    /// The same write can work later: the disk is full, or another program holds the file.
+    pub(crate) fn can_pass(&self) -> bool {
+        // SQLite's own words. diesel doesn't give the code.
+        const PASSING: [&str; 4] =
+            ["database or disk is full", "disk I/O error", "database is locked", "unable to open database file"];
+        matches!(self, Self::Database(diesel::result::Error::DatabaseError(_, info)) if PASSING.contains(&info.message()))
+    }
 }
 
 impl std::fmt::Display for StoreError {
@@ -70,8 +80,9 @@ impl From<std::io::Error> for StoreError {
 type Job = Box<dyn FnOnce(&mut SqliteConnection) + Send>;
 
 pub(crate) struct Store {
-    writes: mpsc::Sender<Job>,
-    writer: std::thread::JoinHandle<()>,
+    /// `None` ends the writer.
+    writes: mpsc::Sender<Option<Job>>,
+    writer: Mutex<Option<std::thread::JoinHandle<()>>>,
     readers: Arc<Readers>,
 }
 
@@ -94,16 +105,16 @@ impl Store {
         )?;
         migrate(&mut connection, MIGRATIONS)?;
 
-        let (writes, mut jobs) = mpsc::channel::<Job>(WAITING_WRITES);
+        let (writes, mut jobs) = mpsc::channel::<Option<Job>>(WAITING_WRITES);
         let writer = std::thread::Builder::new().name("store-writer".into()).spawn(move || {
-            while let Some(job) = jobs.blocking_recv() {
+            while let Some(Some(job)) = jobs.blocking_recv() {
                 job(&mut connection);
             }
             let _ = connection.batch_execute("PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);");
         })?;
         let readers =
             Readers { path: path.to_owned(), key, idle: Mutex::default(), free: Arc::new(Semaphore::new(READERS)) };
-        Ok(Self { writes, writer, readers: Arc::new(readers) })
+        Ok(Self { writes, writer: Mutex::new(Some(writer)), readers: Arc::new(readers) })
     }
 
     /// Runs `work` in one transaction. `Ok` means committed; after an error nothing was written.
@@ -113,9 +124,9 @@ impl Store {
     ) -> Result<T, StoreError> {
         let (done, result) = oneshot::channel();
         let job: Job = Box::new(move |connection| {
-            let _ = done.send(connection.immediate_transaction(|c| guarded(c, work)));
+            let _ = done.send(in_transaction(connection, "BEGIN IMMEDIATE", work));
         });
-        self.writes.send(job).await.map_err(|_| StoreError::Stopped)?;
+        self.writes.send(Some(job)).await.map_err(|_| StoreError::Stopped)?;
         result.await.map_err(|_| StoreError::Stopped)?
     }
 
@@ -138,42 +149,57 @@ impl Store {
                     connection
                 }
             };
-            let result = connection.transaction(|c| guarded(c, work));
+            let result = in_transaction(&mut connection, "BEGIN", work);
             readers.idle.lock().unwrap_or_else(PoisonError::into_inner).push(connection);
             result
         });
         reading.await.map_err(|_| StoreError::Stopped)?
     }
 
-    /// Finishes the writes and reads that were asked for, then closes the file.
-    pub(crate) async fn close(self) {
-        let Self { writes, writer, readers } = self;
-        let _ = readers.free.acquire_many(READERS as u32).await;
+    /// Finishes the writes and reads that were asked for, then closes the file. Whoever still holds
+    /// the store gets `Stopped` from now on.
+    pub(crate) async fn close(&self) {
+        let _ = self.readers.free.acquire_many(READERS as u32).await;
+        self.readers.free.close();
         // Without readers, the writer can empty the write-ahead log when it ends.
-        readers.idle.lock().unwrap_or_else(PoisonError::into_inner).clear();
-        drop(writes);
-        let _ = tokio::task::spawn_blocking(move || writer.join()).await;
+        self.readers.idle.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        let _ = self.writes.send(None).await;
+        let writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(writer) = writer {
+            let _ = tokio::task::spawn_blocking(move || writer.join()).await;
+        }
     }
 }
 
-/// A panic in `work` becomes an error, so the transaction around it is rolled back.
-fn guarded<T>(
+/// Commits what `work` did, or nothing after an error or a panic. Not with diesel's transactions:
+/// when the disk is full SQLite rolls back on its own, and after that diesel refuses everything on
+/// this connection.
+fn in_transaction<T>(
     connection: &mut SqliteConnection,
+    begin: &str,
     work: impl FnOnce(&mut SqliteConnection) -> Result<T, StoreError>,
 ) -> Result<T, StoreError> {
-    catch_unwind(AssertUnwindSafe(|| work(connection))).unwrap_or(Err(StoreError::Stopped))
+    connection.batch_execute(begin)?;
+    let result = catch_unwind(AssertUnwindSafe(|| work(connection))).unwrap_or(Err(StoreError::Stopped));
+    let result = result.and_then(|value| {
+        connection.batch_execute("COMMIT")?;
+        Ok(value)
+    });
+    if result.is_err() {
+        // Fails if SQLite has done it already.
+        let _ = connection.batch_execute("ROLLBACK");
+    }
+    result
 }
 
 fn connect(path: &Path, key: &Key) -> Result<SqliteConnection, StoreError> {
     let path = path.to_str().ok_or(StoreError::File(std::io::ErrorKind::InvalidInput))?;
     let mut connection =
         SqliteConnection::establish(path).map_err(|_| StoreError::File(std::io::ErrorKind::Other))?;
-    // The key has to come first. Without the log level SQLCipher writes messages to stderr.
-    connection.batch_execute(&key.pragma())?;
-    connection.batch_execute("PRAGMA cipher_log_level = NONE; PRAGMA busy_timeout = 5000;")?;
-    // The first read: a wrong key shows here.
-    connection.batch_execute("SELECT count(*) FROM sqlite_master;").map_err(|_| StoreError::CannotDecrypt)?;
-    connection.batch_execute("PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -4096;")?;
+    key.unlock(&mut connection)?;
+    connection.batch_execute(
+        "PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -4096;",
+    )?;
     Ok(connection)
 }
 

@@ -3,6 +3,7 @@
 mod batch;
 mod identity;
 pub(crate) mod ingest;
+pub(crate) mod session;
 pub(crate) mod store;
 #[cfg(test)]
 mod testing;

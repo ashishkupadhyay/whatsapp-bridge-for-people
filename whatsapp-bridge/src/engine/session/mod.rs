@@ -1,0 +1,215 @@
+//! One linked WhatsApp account: the library's client, the store, and what runs between them. It has
+//! no globals, so a second account is a second `Session` (plan-09).
+
+mod device_store;
+mod reconnect;
+mod recover;
+mod status;
+#[cfg(test)]
+mod tests;
+
+use super::ingest::{Hook, Ingest};
+use super::store::{Key, Store, StoreError};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+pub(crate) use status::Status;
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+use tokio::time::timeout;
+use whatsapp_rust::bot::{Bot, BotHandle};
+use whatsapp_rust::http::{HttpClient, UreqHttpClient};
+use whatsapp_rust::transport::{TokioWebSocketTransportFactory, TransportFactory};
+use whatsapp_rust::types::events::{Event, EventHandler, EventInterest, EventKind};
+use whatsapp_rust::wacore::iq::abprops::web::{
+    DEFAULT_AUDIO_LIMIT_MB, DEFAULT_MEDIA_LIMIT_MB, DEFAULT_VIDEO_LIMIT_MB,
+};
+use whatsapp_rust::wacore::store::device::{DevicePropsOverride, default_history_sync_config};
+use whatsapp_rust::waproto::whatsapp::device_props::{HistorySyncConfig, PlatformType};
+
+/// The files of an account, in its folder.
+pub(crate) const DATABASE: &str = "whatsapp_data.db";
+/// The library's. The old core has the same one, so a change of the core needs no new linking.
+pub(crate) const DEVICE_DATABASE: &str = "whatsapp_session.db";
+pub(crate) const KEY_FILE: &str = "keys/db.key.dpapi";
+
+/// How long the app waits for each step when it closes. Whatever isn't done then comes again after
+/// the next start, as after a crash.
+const CLOSING: Duration = Duration::from_secs(10);
+
+#[derive(Debug)]
+pub(crate) enum SessionError {
+    Store(StoreError),
+    /// The library couldn't open its database or start. Its own text can have content (SEC-LOG-01).
+    Library,
+}
+
+impl std::fmt::Display for SessionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Store(error) => error.fmt(f),
+            Self::Library => f.write_str("the WhatsApp library couldn't start"),
+        }
+    }
+}
+
+impl std::error::Error for SessionError {}
+
+impl From<StoreError> for SessionError {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+/// The way to WhatsApp. The tests have one that leads nowhere.
+pub(crate) struct Network<T, H> {
+    sockets: T,
+    http: H,
+}
+
+impl Network<TokioWebSocketTransportFactory, UreqHttpClient> {
+    pub(crate) fn real() -> Self {
+        Self { sockets: TokioWebSocketTransportFactory::new(), http: UreqHttpClient::new() }
+    }
+}
+
+pub(crate) struct Session {
+    store: Arc<Store>,
+    ingest: Arc<Ingest>,
+    bot: BotHandle,
+    status: watch::Receiver<Status>,
+    signals: Arc<reconnect::Signals>,
+    /// Puts what the library brings into the store.
+    storing: Task,
+    /// Reconnecting, and asking for what is missing.
+    helping: Task,
+}
+
+impl Session {
+    /// Opens the account in `folder`, or makes a new one, and connects. `entropy` binds the key to
+    /// this app (SEC-DATA-07).
+    pub(crate) async fn start(
+        folder: &Path,
+        entropy: &[u8],
+        network: Network<impl TransportFactory + 'static, impl HttpClient + 'static>,
+    ) -> Result<Self, SessionError> {
+        let device_database = folder.join(DEVICE_DATABASE);
+        let (key_file, database, entropy) = (folder.join(KEY_FILE), folder.join(DATABASE), entropy.to_vec());
+        let device = device_database.clone();
+        let opening = tokio::task::spawn_blocking(move || {
+            let key = Key::load_or_create(&key_file, &[&database, &device], &entropy)?;
+            Ok::<_, StoreError>((Store::open(&database, key.clone())?, key))
+        });
+        let (store, key) = opening.await.map_err(|_| StoreError::Stopped)??;
+        let store = Arc::new(store);
+        let library = Arc::new(device_store::open(&device_database, key).await?);
+        let ingest = Arc::new(Ingest::new(store.clone()));
+        recover::compare(&ingest, &*library).await?;
+
+        let (inbox, events) = Ingest::inbox();
+        let (send_status, status) = watch::channel(Status::START);
+        let signals = Arc::new(reconnect::Signals::default());
+        let bot = Bot::builder()
+            .with_backend_arc(library)
+            .with_transport_factory(network.sockets)
+            .with_http_client(network.http)
+            .with_device_props(device_props())
+            .with_watched_ab_props([DEFAULT_MEDIA_LIMIT_MB, DEFAULT_VIDEO_LIMIT_MB, DEFAULT_AUDIO_LIMIT_MB])
+            .with_inbound_durability_hook(Hook(ingest.clone()))
+            .with_event_handler(inbox)
+            .with_event_handler(ConnectionEvents { status: send_status, signals: signals.clone() })
+            .build()
+            .await
+            .map_err(|_| SessionError::Library)?;
+
+        let mut storing = Task::default();
+        let (to, stop) = (ingest.clone(), storing.stop.subscribe());
+        storing.running.spawn(async move { to.run(events, stop).await });
+        let mut helping = Task::default();
+        let (client, stop) = (Arc::downgrade(&bot.client()), helping.stop.subscribe());
+        helping.running.spawn(reconnect::keep_connected(client, signals.clone(), stop));
+        let (to, client) = (ingest.clone(), bot.client());
+        let (connected, stop) = (status.clone(), helping.stop.subscribe());
+        helping.running.spawn(async move { recover::keep_complete(&to, &*client, connected, stop).await });
+        Ok(Self { store, ingest, bot: bot.spawn(), status, signals, storing, helping })
+    }
+
+    pub(crate) fn status(&self) -> watch::Receiver<Status> {
+        self.status.clone()
+    }
+
+    /// The store's newest revision, whenever it changes.
+    pub(crate) fn committed(&self) -> watch::Receiver<i64> {
+        self.ingest.committed()
+    }
+
+    /// Don't wait for the next try: there is a network again, or the PC woke up.
+    pub(crate) fn reconnect_now(&self) {
+        self.signals.ask();
+    }
+
+    /// Disconnects, stores what has come, and closes the files.
+    pub(crate) async fn shut_down(self) {
+        let _ = self.helping.stop.send(true);
+        // The library still hands over the messages it holds, and confirms them to WhatsApp.
+        let _ = timeout(CLOSING, self.bot.shutdown()).await;
+        self.helping.end().await;
+        self.storing.end().await;
+        self.store.close().await;
+    }
+}
+
+/// Work beside the library's. It ends with the session.
+struct Task {
+    stop: watch::Sender<bool>,
+    running: JoinSet<()>,
+}
+
+impl Default for Task {
+    fn default() -> Self {
+        Self { stop: watch::Sender::new(false), running: JoinSet::new() }
+    }
+}
+
+impl Task {
+    async fn end(mut self) {
+        let _ = self.stop.send(true);
+        let all = async { while self.running.join_next().await.is_some() {} };
+        if timeout(CLOSING, all).await.is_err() {
+            self.running.shutdown().await;
+        }
+    }
+}
+
+/// Keeps the status right and wakes the reconnect task.
+struct ConnectionEvents {
+    status: watch::Sender<Status>,
+    signals: Arc<reconnect::Signals>,
+}
+
+impl EventHandler for ConnectionEvents {
+    fn handle_event(&self, event: Arc<Event>) {
+        self.status.send_if_modified(|status| status.update(&event));
+        self.signals.event(&event);
+    }
+
+    fn interest(&self) -> EventInterest {
+        Status::interest().union(EventInterest::of(&[EventKind::StreamError]))
+    }
+}
+
+/// How this PC introduces itself when it is linked, and how much history it asks for.
+fn device_props() -> DevicePropsOverride {
+    DevicePropsOverride::new()
+        .with_os("Windows")
+        .with_platform_type(PlatformType::UWP)
+        .with_require_full_sync(true)
+        .with_history_sync_config(HistorySyncConfig {
+            full_sync_days_limit: Some(365),
+            thumbnail_sync_days_limit: Some(365),
+            on_demand_ready: Some(true),
+            complete_on_demand_ready: Some(true),
+            support_inline_contacts: Some(true),
+            ..default_history_sync_config()
+        })
+}

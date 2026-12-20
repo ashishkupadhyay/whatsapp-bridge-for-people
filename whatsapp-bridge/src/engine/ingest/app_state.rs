@@ -1,18 +1,24 @@
 //! What the user changed on the phone: pin, mute, archive, star, delete and the rest
 //! (REL-STATE-02). Each change has its time, and the newest one wins, so repeats and a snapshot
 //! that arrives late do no harm.
+//!
+//! WhatsApp keeps the changes in a few collections, each with a version. The library moves its own
+//! version on before we hear of the changes, so an app that stops in between would never get them.
+//! So the store keeps a version too, which moves on after the changes or with them. Where it is
+//! behind the library's, some were missed, and `Session` has the whole collection sent again.
 
 use super::messages::{delete_for_me, row_for};
 use super::receipts::read_up_to;
 use crate::engine::batch::Batch;
 use crate::engine::identity::{self, Ids, ME, Name};
 use crate::engine::store::StoreError;
-use crate::engine::store::sql::{row, sql};
-use diesel::sql_types::{BigInt, Nullable};
+use crate::engine::store::sql::{row, rows, sql};
+use diesel::sql_types::{BigInt, Nullable, Text};
+use diesel::sqlite::SqliteConnection;
 use wa::sync_action_value::SyncActionMessageRange;
 use whatsapp_rust::Jid;
 use whatsapp_rust::chrono::{DateTime, Utc};
-use whatsapp_rust::types::events::Event;
+use whatsapp_rust::types::events::{AppStateApplied, Event};
 use whatsapp_rust::waproto::whatsapp as wa;
 
 /// `applied_change.action`.
@@ -25,6 +31,9 @@ pub(crate) enum Action {
     Read = 5,
     Star = 6,
 }
+
+/// `app_state_version.version` of a collection that has to come again as a whole.
+const BEHIND: i64 = -1;
 
 /// The settings that belong to a chat, with their column.
 const CHAT_SETTINGS: [(Action, &str); 5] = [
@@ -108,6 +117,52 @@ pub(crate) fn apply(b: &mut Batch, event: &Event) -> Result<bool, StoreError> {
     }
     b.count("phone_changes");
     Ok(true)
+}
+
+/// A page of a collection's changes is stored, up to here.
+pub(crate) fn page_applied(b: &mut Batch, page: &AppStateApplied) -> Result<(), StoreError> {
+    let [from, version] = [page.from, page.version].map(|version| i64::try_from(version).unwrap_or(i64::MAX));
+    let known = version_of(b.c, &page.collection)?;
+    // A page from 0 is the whole collection.
+    let missed = from > 0 && from > known;
+    if missed && known != BEHIND {
+        b.count("phone_changes_missed");
+    }
+    set_version(b, &page.collection, if missed { BEHIND } else { version })
+}
+
+/// Compares with the versions the library has, which must be at rest: a page it has stored and not
+/// told us about yet would look missed.
+pub(crate) fn compare(b: &mut Batch, theirs: &[(String, u64)]) -> Result<(), StoreError> {
+    for (collection, version) in theirs {
+        let known = version_of(b.c, collection)?;
+        if known != BEHIND && i64::try_from(*version).unwrap_or(i64::MAX) > known {
+            b.count("phone_changes_missed");
+            set_version(b, collection, BEHIND)?;
+        }
+    }
+    Ok(())
+}
+
+/// The collections that have to come again.
+pub(crate) fn behind(c: &mut SqliteConnection) -> Result<Vec<String>, StoreError> {
+    rows::<Text, _>(c, "SELECT collection FROM app_state_version WHERE version = ?", &[BEHIND.into()])
+}
+
+fn version_of(c: &mut SqliteConnection, collection: &str) -> Result<i64, StoreError> {
+    Ok(row!(c, BigInt, "SELECT version FROM app_state_version WHERE collection = ?", collection)?.unwrap_or_default())
+}
+
+fn set_version(b: &mut Batch, collection: &str, version: i64) -> Result<(), StoreError> {
+    sql!(
+        b.c,
+        "INSERT INTO app_state_version (collection, version, applied_ms) VALUES (?, ?, ?)
+         ON CONFLICT (collection) DO UPDATE SET version = excluded.version, applied_ms = excluded.applied_ms",
+        collection,
+        version,
+        b.now_ms,
+    )?;
+    Ok(())
 }
 
 /// For two chats that turned out to be one: of each setting, the one that was changed last.

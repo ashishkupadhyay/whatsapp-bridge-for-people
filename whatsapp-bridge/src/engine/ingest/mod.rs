@@ -5,10 +5,12 @@
 //! as events, many to a commit.
 
 pub(crate) mod app_state;
+#[cfg(test)]
+mod complete_tests;
 mod content;
 #[cfg(test)]
 mod durability_tests;
-mod groups;
+pub(crate) mod groups;
 mod history;
 pub(crate) mod messages;
 mod receipts;
@@ -35,7 +37,7 @@ use whatsapp_rust::{Client, InboundDurabilityHook, Jid, async_trait};
 
 /// Events per commit, when that many wait.
 const PER_COMMIT: usize = 256;
-/// The wait after history couldn't be stored.
+/// The wait after something couldn't be stored, perhaps because the disk is full.
 const RETRY: Duration = Duration::from_secs(30);
 
 pub(crate) struct Ingest {
@@ -46,6 +48,9 @@ pub(crate) struct Ingest {
     /// they have (REL-INGEST-06).
     committed: watch::Sender<i64>,
 }
+
+/// What the library calls before it confirms a message to WhatsApp.
+pub(crate) struct Hook(pub(crate) Arc<Ingest>);
 
 /// Takes the library's events without making it wait.
 pub(crate) struct Inbox(mpsc::UnboundedSender<Arc<Event>>);
@@ -88,19 +93,20 @@ impl EventHandler for Inbox {
             EventKind::QuickReplyUpdate,
             EventKind::FavoritesUpdate,
             EventKind::CallLogSync,
+            EventKind::AppStateApplied,
         ])
     }
 }
 
 #[async_trait]
-impl InboundDurabilityHook for Ingest {
+impl InboundDurabilityHook for Hook {
     async fn on_messages(&self, client: Arc<Client>, messages: &[InboundMessage]) -> whatsapp_rust::anyhow::Result<()> {
         let me = Ids::of([client.pn(), client.lid()].iter().flatten());
         let mut messages = messages.to_vec();
         for message in &mut messages {
             name_recipient(&client, message).await;
         }
-        Ok(self.messages(me, messages).await?)
+        Ok(self.0.messages(me, messages).await?)
     }
 }
 
@@ -132,16 +138,31 @@ impl Ingest {
         (Inbox(send), receive)
     }
 
-    /// Stores events, and the history beside them, until the inbox closes. Begins with the history
-    /// that the last run didn't finish.
-    pub(crate) async fn run(&self, inbox: mpsc::UnboundedReceiver<Arc<Event>>) {
+    /// Stores events, and the history beside them, until the inbox closes or `stop`. Begins with the
+    /// history that the last run didn't finish. What is in the inbox at `stop` is still stored.
+    pub(crate) async fn run(&self, inbox: mpsc::UnboundedReceiver<Arc<Event>>, stop: watch::Receiver<bool>) {
         let (came, history) = watch::channel(());
-        tokio::join!(self.take_events(inbox, came), self.take_history(history));
+        tokio::join!(self.take_events(inbox, came, stop.clone()), self.take_history(history, stop));
     }
 
-    async fn take_events(&self, mut inbox: mpsc::UnboundedReceiver<Arc<Event>>, history: watch::Sender<()>) {
+    async fn take_events(
+        &self,
+        mut inbox: mpsc::UnboundedReceiver<Arc<Event>>,
+        history: watch::Sender<()>,
+        stop: watch::Receiver<bool>,
+    ) {
         let mut events = Vec::new();
-        while inbox.recv_many(&mut events, PER_COMMIT).await > 0 {
+        loop {
+            let count = tokio::select! {
+                count = inbox.recv_many(&mut events, PER_COMMIT) => count,
+                () = stopped(stop.clone()), if !inbox.is_closed() => {
+                    inbox.close();
+                    continue;
+                }
+            };
+            if count == 0 {
+                return;
+            }
             let has_history = events.iter().any(|event| matches!(**event, Event::HistorySync(_)));
             self.events(std::mem::take(&mut events)).await;
             if has_history {
@@ -150,10 +171,10 @@ impl Ingest {
         }
     }
 
-    async fn take_history(&self, mut came: watch::Receiver<()>) {
-        loop {
+    async fn take_history(&self, mut came: watch::Receiver<()>, stop: watch::Receiver<bool>) {
+        while !*stop.borrow() {
             let committed = self.committed.clone();
-            let stored = history::store_next(&self.store, move |rev| tell(&committed, rev)).await;
+            let stored = history::store_next(&self.store, stop.clone(), move |rev| tell(&committed, rev)).await;
             let came = came.changed();
             let closed = match stored {
                 Ok(true) => false,
@@ -190,12 +211,22 @@ impl Ingest {
             return;
         }
         for event in events {
-            if self.write(move |b| happened(b, &event)).await.is_err() {
-                let count = |b: &mut Batch| {
-                    b.count("events_failed");
-                    Ok(())
-                };
-                let _ = self.write(count).await;
+            loop {
+                let event = event.clone();
+                match self.write(move |b| happened(b, &event)).await {
+                    Ok(()) => break,
+                    // Nobody sends an event again, history least of all. It waits here, and the
+                    // ones behind it in the inbox.
+                    Err(error) if error.can_pass() => tokio::time::sleep(RETRY).await,
+                    Err(_) => {
+                        let count = |b: &mut Batch| {
+                            b.count("events_failed");
+                            Ok(())
+                        };
+                        let _ = self.write(count).await;
+                        break;
+                    }
+                }
             }
         }
     }
@@ -211,13 +242,25 @@ impl Ingest {
         Ok(())
     }
 
-    async fn write(
+    /// Runs `work` as one batch, and tells those who wait for changes.
+    pub(crate) async fn write<T: Send + 'static>(
         &self,
-        work: impl FnOnce(&mut Batch) -> Result<(), StoreError> + Send + 'static,
-    ) -> Result<(), StoreError> {
-        let ((), rev) = batch::write(&self.store, now_ms(), work).await?;
+        work: impl FnOnce(&mut Batch) -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, StoreError> {
+        let (result, rev) = batch::write(&self.store, now_ms(), work).await?;
         tell(&self.committed, rev);
-        Ok(())
+        Ok(result)
+    }
+
+    pub(crate) fn store(&self) -> &Arc<Store> {
+        &self.store
+    }
+}
+
+/// Waits until `stop` is true. Never ends if nobody can say it any more.
+pub(crate) async fn stopped(mut stop: watch::Receiver<bool>) {
+    if stop.wait_for(|stop| *stop).await.is_err() {
+        std::future::pending::<()>().await;
     }
 }
 
@@ -230,7 +273,7 @@ fn tell(committed: &watch::Sender<i64>, rev: i64) {
 }
 
 /// This PC's clock: when something happened here, never a message's time (REL-TIME-01).
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     whatsapp_rust::chrono::Utc::now().timestamp_millis()
 }
 
@@ -311,6 +354,7 @@ fn happened(b: &mut Batch, event: &Event) -> Result<(), StoreError> {
         Event::Receipt(receipt) => receipts::receipt(b, receipt)?,
         Event::ServerAck(ack) => receipts::server_ack(b, ack)?,
         Event::HistorySync(chunk) => history::save(b, chunk)?,
+        Event::AppStateApplied(page) => app_state::page_applied(b, page)?,
         Event::GroupUpdate(update) => groups::update(b, update)?,
         Event::ContactNumberChanged(e) => {
             let old = Ids::of([&e.old_jid].into_iter().chain(&e.old_lid));

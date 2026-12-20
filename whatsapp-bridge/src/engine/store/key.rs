@@ -2,8 +2,10 @@
 //! SEC-DATA-05 to SEC-DATA-07). It never reaches C#.
 
 use super::StoreError;
+use diesel::connection::SimpleConnection;
+use diesel::sqlite::SqliteConnection;
 use std::fmt::Write as _;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::LocalFree;
@@ -25,14 +27,14 @@ impl Key {
 
     /// The key from `key_file`, or a new one on first use.
     ///
-    /// `databases` are the files it encrypts. If one exists and the key is missing or can't be
-    /// unwrapped (a new Windows profile, a copied folder), this returns `KeyLost` and changes
-    /// nothing: the app then asks to link the device again (SEC-DATA-11).
+    /// `databases` are the files it encrypts. If one of them is encrypted and the key is missing or
+    /// can't be unwrapped (a new Windows profile, a copied folder), this returns `KeyLost` and
+    /// changes nothing: the app then asks to link the device again (SEC-DATA-11).
     pub(crate) fn load_or_create(key_file: &Path, databases: &[&Path], entropy: &[u8]) -> Result<Self, StoreError> {
         match std::fs::read(key_file) {
             Ok(wrapped) => Self::unwrap(&wrapped, entropy),
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
-            Err(_) if databases.iter().any(|path| path.exists()) => Err(StoreError::KeyLost),
+            Err(_) if databases.iter().any(|path| !is_plain(path)) => Err(StoreError::KeyLost),
             Err(_) => {
                 let key = Self::random()?;
                 write_whole_file(key_file, &key.wrap(entropy)?)?;
@@ -68,16 +70,37 @@ impl Key {
         Ok(Self(key))
     }
 
-    /// The statement that gives SQLCipher the key as it is, so that it skips its slow password
-    /// derivation. That is safe because the key is random.
-    pub(super) fn pragma(&self) -> Zeroizing<String> {
-        let mut sql = Zeroizing::new(String::with_capacity(96)); // never grows, so leaves no copy
-        sql.push_str("PRAGMA key = \"x'");
+    /// The key as SQLCipher reads it. Written like this it is used as it is, without the slow
+    /// password derivation. That is safe because the key is random.
+    pub(crate) fn text(&self) -> Zeroizing<String> {
+        let mut text = Zeroizing::new(String::with_capacity(67)); // never grows, so leaves no copy
+        text.push_str("x'");
         for byte in self.0.iter() {
-            let _ = write!(*sql, "{byte:02x}");
+            let _ = write!(*text, "{byte:02x}");
         }
-        sql.push_str("'\"");
-        sql
+        text.push('\'');
+        text
+    }
+
+    /// Gives a new connection the key, and checks it. Has to come before anything else.
+    pub(crate) fn unlock(&self, connection: &mut SqliteConnection) -> Result<(), StoreError> {
+        let mut pragma = Zeroizing::new(String::with_capacity(96));
+        let _ = write!(*pragma, "PRAGMA key = \"{}\"", *self.text());
+        connection.batch_execute(&pragma)?;
+        // Without the log level SQLCipher writes messages to stderr.
+        connection.batch_execute("PRAGMA cipher_log_level = NONE;")?;
+        // The first read: a wrong key shows here.
+        connection.batch_execute("SELECT count(*) FROM sqlite_master;").map_err(|_| StoreError::CannotDecrypt)
+    }
+}
+
+/// True for a database that isn't encrypted, and for none at all. A file that can't be read counts
+/// as encrypted, so that no new key is made for it.
+pub(crate) fn is_plain(database: &Path) -> bool {
+    let mut start = Vec::new();
+    match std::fs::File::open(database).and_then(|file| file.take(16).read_to_end(&mut start)) {
+        Ok(_) => start.is_empty() || start == b"SQLite format 3\0",
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
     }
 }
 

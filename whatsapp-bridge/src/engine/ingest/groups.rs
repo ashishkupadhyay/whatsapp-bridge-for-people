@@ -1,12 +1,19 @@
 //! Groups: their name, members and settings.
+//!
+//! The history has member lists that are older than what came live, and for many groups none. So
+//! every group's list is asked for once from WhatsApp's server (`Session` does that), and from then
+//! on the live changes keep it right.
 
 use super::content::{Body, Content, Kind};
 use super::messages::{self, Arrival, notice};
 use crate::engine::batch::Batch;
 use crate::engine::identity::{self, Ids, ME, clip};
 use crate::engine::store::StoreError;
-use crate::engine::store::sql::sql;
+use crate::engine::store::sql::{row, rows, sql};
+use diesel::sql_types::{BigInt, Text};
+use diesel::sqlite::SqliteConnection;
 use wa::group_participant::Rank;
+use whatsapp_rust::features::GroupMetadata;
 use whatsapp_rust::types::events::GroupUpdate;
 use whatsapp_rust::wacore::stanza::groups::{GroupNotificationAction as Change, GroupParticipantInfo};
 use whatsapp_rust::waproto::whatsapp as wa;
@@ -16,6 +23,9 @@ const MAX_TITLE: usize = 1024;
 const MEMBER: i64 = 0;
 const ADMIN: i64 = 1;
 const CREATOR: i64 = 2;
+// `chat.members_known`. 0: not asked for yet.
+const KNOWN: i64 = 1;
+const ASKED: i64 = 2;
 
 /// `from_history`: the history is older than what came live, so it only fills an empty title.
 pub(crate) fn set_title(b: &mut Batch, chat: i64, title: Option<&str>, from_history: bool) -> Result<(), StoreError> {
@@ -29,19 +39,69 @@ pub(crate) fn set_title(b: &mut Batch, chat: i64, title: Option<&str>, from_hist
     Ok(())
 }
 
-/// The whole list, as the phone sends it with the history.
-pub(crate) fn set_members(b: &mut Batch, chat: i64, conversation: &wa::Conversation) -> Result<(), StoreError> {
-    sql!(b.c, "DELETE FROM member WHERE chat_id = ?", chat)?;
-    for member in &conversation.participant {
+/// The list the phone sends with the history. Good enough until the server gave the current one.
+pub(crate) fn members_from_history(
+    b: &mut Batch,
+    chat: i64,
+    conversation: &wa::Conversation,
+) -> Result<(), StoreError> {
+    let known = row!(b.c, BigInt, "SELECT members_known FROM chat WHERE chat_id = ?", chat)?;
+    if conversation.participant.is_empty() || known == Some(KNOWN) {
+        return Ok(());
+    }
+    let members = conversation.participant.iter().map(|member| {
         let role = match member.rank {
             Some(Rank::ADMIN) => ADMIN,
             Some(Rank::SUPERADMIN) => CREATOR,
             Some(Rank::REGULAR) | None => MEMBER,
         };
-        if let Some(person) = identity::person(b, &Ids::parse([Some(member.user_jid.as_str())]))? {
+        (Ids::parse([Some(member.user_jid.as_str())]), role)
+    });
+    set_members(b, chat, members)
+}
+
+fn set_members(b: &mut Batch, chat: i64, members: impl Iterator<Item = (Ids, i64)>) -> Result<(), StoreError> {
+    sql!(b.c, "DELETE FROM member WHERE chat_id = ?", chat)?;
+    for (ids, role) in members {
+        if let Some(person) = identity::person(b, &ids)? {
             set_role(b, chat, person, role)?;
         }
     }
+    Ok(())
+}
+
+/// Groups whose members WhatsApp's server hasn't told yet. Also those it was asked about: only one
+/// request runs at a time, so that one failed.
+pub(crate) fn unknown(c: &mut SqliteConnection, at_most: i64) -> Result<Vec<String>, StoreError> {
+    let groups = "SELECT jid FROM chat WHERE kind = 1 AND members_known <> ? ORDER BY last_ts_ms DESC LIMIT ?";
+    rows::<Text, _>(c, groups, &[KNOWN.into(), at_most.into()])
+}
+
+/// Before the request, so that `answered` sees whether a change came in between.
+pub(crate) fn asked(b: &mut Batch, group: &str) -> Result<(), StoreError> {
+    sql!(b.c, "UPDATE chat SET members_known = ? WHERE jid = ?", ASKED, group)?;
+    Ok(())
+}
+
+/// What the server said about a group. `None`: nothing, because the user isn't in it any more.
+pub(crate) fn answered(b: &mut Batch, group: &str, answer: Option<&GroupMetadata>) -> Result<(), StoreError> {
+    let chat = "UPDATE chat SET members_known = ? WHERE jid = ? AND members_known = ? RETURNING chat_id";
+    // A change that came after the request may be missing in the answer. Then it is asked again.
+    let Some(chat) = row!(b.c, BigInt, chat, KNOWN, group, ASKED)? else { return Ok(()) };
+    let Some(answer) = answer else { return Ok(()) };
+    set_title(b, chat, answer.subject.as_deref(), false)?;
+    let expiry = answer.ephemeral.and_then(|ephemeral| ephemeral.expiration).unwrap_or_default();
+    sql!(b.c, "UPDATE chat SET ephemeral_expiry_s = ? WHERE chat_id = ?", i64::from(expiry), chat)?;
+    let members = answer.participants.iter().map(|member| {
+        let role = match (member.is_super_admin(), member.is_admin()) {
+            (true, _) => CREATOR,
+            (_, true) => ADMIN,
+            _ => MEMBER,
+        };
+        (Ids::of([Some(&member.jid), member.phone_number.as_ref(), member.lid.as_ref()].into_iter().flatten()), role)
+    });
+    set_members(b, chat, members)?;
+    b.touch(chat);
     Ok(())
 }
 
@@ -90,6 +150,15 @@ fn change_members(
     for info in people {
         let ids = Ids::of([Some(&info.jid), info.phone_number.as_ref(), info.lid.as_ref()].into_iter().flatten());
         let Some(person) = identity::person(b, &ids)? else { continue };
+        // The user was added, perhaps again: whatever is known about the others is old.
+        let from_now = person == ME && role == Some(MEMBER);
+        sql!(
+            b.c,
+            "UPDATE chat SET members_known = 0 WHERE chat_id = ? AND (? OR members_known = ?)",
+            chat,
+            from_now,
+            ASKED,
+        )?;
         if let Some(role) = role {
             set_role(b, chat, person, role)?;
         } else {
