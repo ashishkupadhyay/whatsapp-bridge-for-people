@@ -676,10 +676,14 @@ impl Client {
             // pins its instantiation: off the runtime's async workers either
             // way.
             let decoded = wacore::runtime::blocking(&*client.runtime, move || {
+                // People local patch: the phone's wrapper is read, not assumed
+                // to be zlib (see `DeflateWrapper`), and named when it fails.
+                let wrapper = wacore_binary::zlib_pool::DeflateWrapper::sniff(&payload);
                 let bytes = if compressed {
-                    let mut reader = wacore_binary::zlib_pool::InflateReader::new(
+                    let mut reader = wacore_binary::zlib_pool::InflateReader::with_wrapper(
                         &payload,
                         wacore::history_sync::MAX_DECOMPRESSED,
+                        wrapper,
                     );
                     let mut plain = Vec::new();
                     loop {
@@ -687,7 +691,9 @@ impl Client {
                             Ok(true) => {}
                             // `ensure(1)` answers false only with nothing left.
                             Ok(false) => break,
-                            Err(e) => return Err(format!("failed to decompress: {e}")),
+                            Err(e) => {
+                                return Err(format!("failed to decompress ({wrapper:?}): {e}"));
+                            }
                         }
                         let taken = {
                             let chunk = reader.available();

@@ -124,6 +124,39 @@ fn inflate_into_spare(
     Ok(status)
 }
 
+/// What wraps a deflate stream. (People local patch.)
+///
+/// WhatsApp's own blobs are zlib, and everything here assumed it. The primary's
+/// snapshot recovery is not: on a real account every reply marked compressed
+/// failed with a data error (2026-12-21), so a reader for a payload of unknown
+/// origin reads the wrapper off its first bytes instead of assuming one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeflateWrapper {
+    /// A two-byte zlib header and an Adler-32 trailer.
+    Zlib,
+    /// A gzip header and a CRC-32 trailer.
+    Gzip,
+    /// The deflate stream alone.
+    Raw,
+}
+
+impl DeflateWrapper {
+    /// gzip by its magic, zlib by a header that passes zlib's own check
+    /// (deflate, a window zlib allows, and the two bytes a multiple of 31);
+    /// anything else is taken as raw deflate, which has no header to check.
+    pub fn sniff(input: &[u8]) -> Self {
+        match input {
+            [0x1f, 0x8b, ..] => Self::Gzip,
+            [cmf, flg, ..]
+                if cmf & 0x0f == 8 && cmf >> 4 <= 7 && (u16::from(*cmf) << 8 | u16::from(*flg)) % 31 == 0 =>
+            {
+                Self::Zlib
+            }
+            _ => Self::Raw,
+        }
+    }
+}
+
 /// Streaming zlib reader: decompresses `input` incrementally into a small
 /// accumulation buffer, so a caller can parse length-delimited records as they
 /// become available and discard consumed bytes — peak memory stays ~the largest
@@ -168,11 +201,32 @@ impl<'a> InflateReader<'a> {
     /// keeps a stream of small records inside 4 KB however long the stream
     /// is. A record larger than the chunk still grows the window to fit it.
     pub fn with_chunk(input: &'a [u8], max: u64, chunk: usize) -> Self {
+        Self::with_state(input, max, chunk, checkout())
+    }
+
+    /// A reader for a stream wrapped as `wrapper` says, rather than as zlib.
+    /// (People local patch.) The state still goes back to the pool when the
+    /// reader is dropped: checking one out resets it to zlib.
+    pub fn with_wrapper(input: &'a [u8], max: u64, wrapper: DeflateWrapper) -> Self {
+        let decomp = match wrapper {
+            DeflateWrapper::Zlib => checkout(),
+            DeflateWrapper::Raw => {
+                let mut decomp = checkout();
+                decomp.reset(false);
+                decomp
+            }
+            // 16 + window bits is zlib's way of asking for a gzip header.
+            DeflateWrapper::Gzip => Inflate::new(true, 16 + WINDOW_BITS),
+        };
+        Self::with_state(input, max, Self::CHUNK, decomp)
+    }
+
+    fn with_state(input: &'a [u8], max: u64, chunk: usize, decomp: Inflate) -> Self {
         let chunk = chunk.max(1);
         Self {
             input,
             in_pos: 0,
-            decomp: Some(checkout()),
+            decomp: Some(decomp),
             buf: Vec::with_capacity(chunk),
             cursor: 0,
             chunk,
@@ -474,6 +528,95 @@ fn decompress_with(
     }
 
     Ok(scratch)
+}
+
+/// People local patch: [`DeflateWrapper`]. Hand-built stored blocks, as
+/// [`test_support::stored_zlib`] does, so these need no compressor.
+#[cfg(test)]
+mod wrapper_tests {
+    use super::*;
+
+    /// Stored deflate blocks of at most 64 KB, the last one marked final.
+    fn stored(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let blocks: Vec<&[u8]> = if data.is_empty() { vec![&[]] } else { data.chunks(u16::MAX as usize).collect() };
+        for (i, block) in blocks.iter().enumerate() {
+            let len = block.len() as u16;
+            out.push(u8::from(i + 1 == blocks.len()));
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(!len).to_le_bytes());
+            out.extend_from_slice(block);
+        }
+        out
+    }
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            }
+        }
+        !crc
+    }
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+        out.extend(stored(data));
+        out.extend_from_slice(&crc32(data).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out
+    }
+
+    fn read(input: &[u8]) -> io::Result<Vec<u8>> {
+        let reader = InflateReader::with_wrapper(input, 1 << 20, DeflateWrapper::sniff(input));
+        let plain = reader.read_to_end()?;
+        Ok(plain)
+    }
+
+    const MADE_UP: &[u8] = b"a made-up collection that is not anyone's";
+
+    #[test]
+    fn each_wrapper_is_told_apart() {
+        assert_eq!(DeflateWrapper::sniff(&test_support::stored_zlib(MADE_UP)), DeflateWrapper::Zlib);
+        assert_eq!(DeflateWrapper::sniff(&gzip(MADE_UP)), DeflateWrapper::Gzip);
+        assert_eq!(DeflateWrapper::sniff(&stored(MADE_UP)), DeflateWrapper::Raw);
+        assert_eq!(DeflateWrapper::sniff(&[]), DeflateWrapper::Raw);
+    }
+
+    #[test]
+    fn each_wrapper_is_read() {
+        assert_eq!(read(&test_support::stored_zlib(MADE_UP)).unwrap(), MADE_UP);
+        assert_eq!(read(&gzip(MADE_UP)).unwrap(), MADE_UP);
+        assert_eq!(read(&stored(MADE_UP)).unwrap(), MADE_UP);
+        let long: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        assert_eq!(read(&gzip(&long)).unwrap(), long, "over several blocks");
+    }
+
+    #[test]
+    fn a_damaged_gzip_is_refused() {
+        let mut damaged = gzip(MADE_UP);
+        let crc = damaged.len() - 8;
+        damaged[crc] ^= 1;
+        assert!(read(&damaged).is_err(), "a wrong checksum");
+        let whole = gzip(MADE_UP);
+        let mut reader = InflateReader::with_wrapper(&whole[..whole.len() - 4], 1 << 20, DeflateWrapper::Gzip);
+        while reader.ensure(1).unwrap_or(false) {
+            let n = reader.available().len();
+            reader.consume(n);
+        }
+        assert!(!reader.stream_ended(), "a cut-off one does not end");
+    }
+
+    #[test]
+    fn a_state_used_for_gzip_reads_zlib_again() {
+        set_pool_retention(1);
+        drop(read(&gzip(MADE_UP)).unwrap());
+        assert_eq!(decompress_zlib_pooled(&test_support::stored_zlib(MADE_UP), 1 << 20).unwrap(), MADE_UP);
+        drop(read(&stored(MADE_UP)).unwrap());
+        assert_eq!(decompress_zlib_pooled(&test_support::stored_zlib(MADE_UP), 1 << 20).unwrap(), MADE_UP);
+    }
 }
 
 /// Fixture support shared by this crate's test modules.

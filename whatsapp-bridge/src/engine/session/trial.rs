@@ -215,6 +215,9 @@ fn say_status(status: &Status, say: &mut impl FnMut(String)) {
         // Not what the code is.
         Phase::Linking { valid, .. } => format!("STATUS a code to scan, valid for {} s", valid.as_secs()),
         Phase::Connected => format!("STATUS connected, {} waiting on the server", status.catching_up),
+        Phase::Ended(super::status::End::LoggedOut) => {
+            "STATUS ended: this device was removed on the phone. Delete this folder with -Remove, then start again.".into()
+        }
         Phase::Ended(end) => format!("STATUS ended: {end:?}"),
     });
 }
@@ -225,18 +228,26 @@ fn tell(kind: &str, text: &str) {
     let _ = writeln!(std::io::stdout(), "\n{kind} {text}");
 }
 
-/// The library's messages about the phone's change lists, which tell why one doesn't come. Every
-/// number and ID in them is replaced (SEC-LOG-01).
+/// The library's messages about the phone's change lists, which tell why one doesn't come. IDs, keys
+/// and long numbers in them are replaced (SEC-LOG-01). Of the detailed ones only those about a
+/// snapshot that doesn't validate (they say whether the key or the count is wrong) and about the copy
+/// the phone is asked for.
 struct LibraryLines;
 
 impl log::Log for LibraryLines {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
-        metadata.level() <= log::Level::Info && metadata.target().contains("AppState")
+        // "pdo": the phone's answer when it is asked to send a list back.
+        let ours = ["AppState", "pdo"].iter().any(|part| metadata.target().contains(part));
+        metadata.level() <= log::Level::Debug && ours
     }
 
     fn log(&self, record: &log::Record) {
         if self.enabled(record.metadata()) {
-            let text = scrub(&record.args().to_string());
+            let text = record.args().to_string();
+            if record.level() == log::Level::Debug && !text.contains("MAC mismatch:") && !text.contains("recover") {
+                return;
+            }
+            let text = scrub(&text);
             tell("say", &format!("LIBRARY {}: {}", record.level(), text.chars().take(240).collect::<String>()));
         }
     }
@@ -244,11 +255,13 @@ impl log::Log for LibraryLines {
     fn flush(&self) {}
 }
 
-/// Keeps words; a word with a digit, an @ or anything but letters and a few signs becomes #.
+/// Keeps words, and short ones such as counts; a long one with a digit (a phone number, a key, a MAC)
+/// and any with an @ becomes #.
 fn scrub(text: &str) -> String {
     let word = |word: &str| {
         let plain = word.chars().all(|c| c.is_ascii_alphabetic() || "_-:=,.()[]{}\"'/".contains(c));
-        if plain { word.to_owned() } else { "#".to_owned() }
+        let short = word.chars().filter(char::is_ascii_alphanumeric).count() <= 6 && !word.contains('@');
+        if plain || short { word.to_owned() } else { "#".to_owned() }
     };
     text.split_whitespace().map(word).collect::<Vec<_>>().join(" ")
 }
@@ -260,7 +273,7 @@ async fn first_connection() {
     let Some(folder) = std::env::var_os(FOLDER).map(PathBuf::from) else { return };
     let offline = std::env::var_os(OFFLINE).is_some();
     if log::set_logger(&LibraryLines).is_ok() {
-        log::set_max_level(log::LevelFilter::Info);
+        log::set_max_level(log::LevelFilter::Debug);
     }
     let started = if offline {
         let nowhere = Nowhere::default();
@@ -300,8 +313,10 @@ async fn first_connection() {
 
 #[test]
 fn library_lines_keep_words_only() {
-    let line = "non-critical app state sync: incomplete (fatal=[] retryable=[RegularLow] skipped=[]) for 491234567890@s.whatsapp.net key 0a1b";
-    assert_eq!(scrub(line), "non-critical app state sync: incomplete (fatal=[] retryable=[RegularLow] skipped=[]) for # key #");
+    let line = "Snapshot regular_low v1234 MAC mismatch: computed=3f9a0b1c2d3e4f5a6b7c, the fold folded 412 of 415 records, \
+                for 491234567890 and 4912@lid, key 0a1b2c3d";
+    let kept = "Snapshot regular_low v1234 MAC mismatch: # the fold folded 412 of 415 records, for # and # key #";
+    assert_eq!(scrub(line), kept);
 }
 
 #[tokio::test]
