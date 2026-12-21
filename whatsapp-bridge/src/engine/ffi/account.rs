@@ -1,0 +1,158 @@
+//! The account an engine runs: opening it, telling the app what happens, and deleting its files.
+//! The exports in `mod.rs` only check their arguments and hand over to this.
+
+use super::rows;
+use crate::engine::session::{DATABASE, DEVICE_DATABASE, KEY_FILE, Network, Session, SessionError, Status};
+use crate::engine::store::{Store, StoreError};
+use crate::{
+    Completion, LockOrRecover, TaskResult, WA_ERR_IO, WA_ERR_KEY_LOST, WA_ERR_NO_CLIENT, WA_ERR_TOO_NEW, WA_OK, events,
+    owned_str, spawn_request,
+};
+use std::ffi::{c_char, c_int};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tokio::runtime::Runtime;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use whatsapp_rust::http::HttpClient;
+use whatsapp_rust::transport::TransportFactory;
+
+/// Binds the store's key to this app (SEC-DATA-07). Never change it: the key couldn't be read.
+const ENTROPY: &[u8] = b"People.v1 engine";
+
+pub(crate) struct Engine {
+    pub(super) runtime: Runtime,
+    pub(super) slot: Arc<Mutex<Slot>>,
+}
+
+#[derive(Default)]
+pub(super) enum Slot {
+    #[default]
+    Idle,
+    /// `pe_start` is opening the store. Nothing else can start or stop meanwhile.
+    Starting,
+    Running(Running),
+}
+
+impl Slot {
+    pub(super) fn running(&self) -> Option<&Running> {
+        match self {
+            Self::Running(running) => Some(running),
+            _ => None,
+        }
+    }
+}
+
+pub(super) struct Running {
+    pub(super) session: Session,
+    pub(super) store: Arc<Store>,
+    pub(super) telling: JoinHandle<()>,
+}
+
+impl Engine {
+    fn store(&self) -> Result<Arc<Store>, c_int> {
+        self.slot.lock_or_recover().running().map(|running| running.store.clone()).ok_or(WA_ERR_NO_CLIENT)
+    }
+
+    /// Answers `request_id` with what `work` reads from the store.
+    pub(super) fn read(
+        &self,
+        request_id: u64,
+        work: impl FnOnce(&mut diesel::SqliteConnection) -> Result<String, StoreError> + Send + 'static,
+    ) -> c_int {
+        let store = match self.store() {
+            Ok(store) => store,
+            Err(status) => return status,
+        };
+        let completion = match Completion::try_new(request_id) {
+            Ok(completion) => completion,
+            Err(status) => return status,
+        };
+        spawn_request(&self.runtime, completion, async move { store.read(work).await.map_err(failed) });
+        WA_OK
+    }
+}
+
+/// A store error as a status code. Its text stays here: it can hold a value (SEC-LOG-01).
+fn failed(error: StoreError) -> c_int {
+    match error {
+        StoreError::KeyLost | StoreError::CannotDecrypt => WA_ERR_KEY_LOST,
+        StoreError::TooNew => WA_ERR_TOO_NEW,
+        _ => WA_ERR_IO,
+    }
+}
+
+/// Opens the account and tells the app about it until it is stopped. The slot is `Starting`.
+pub(super) async fn start(
+    folder: PathBuf,
+    network: Network<impl TransportFactory + 'static, impl HttpClient + 'static>,
+    slot: Arc<Mutex<Slot>>,
+) -> TaskResult {
+    let started = Session::start(&folder, ENTROPY, network).await;
+    let mut slot = slot.lock_or_recover();
+    let session = match started {
+        Ok(session) => session,
+        Err(error) => {
+            *slot = Slot::Idle;
+            // Kinds only: the store's and the library's texts can hold values (SEC-LOG-01).
+            crate::bridge_log(crate::BRIDGE_LOG_WARNING, &format!("pe_start: the account didn't open: {error}"));
+            return Err(match error {
+                SessionError::Store(error) => failed(error),
+                SessionError::Library => WA_ERR_IO,
+            });
+        }
+    };
+    let store = session.store();
+    let telling = tokio::spawn(tell(session.status(), session.committed()));
+    *slot = Slot::Running(Running { session, store, telling });
+    Ok(String::new())
+}
+
+/// Hands every change of the connection and of the store's revision to the event stream.
+async fn tell(mut status: watch::Receiver<Status>, mut committed: watch::Receiver<i64>) {
+    events::push_encoded(rows::status(&status.borrow_and_update()));
+    events::push_progress("engineRev".into(), rows::committed(*committed.borrow_and_update()));
+    loop {
+        tokio::select! {
+            changed = status.changed() => {
+                if changed.is_err() { return; }
+                events::push_encoded(rows::status(&status.borrow_and_update()));
+            }
+            changed = committed.changed() => {
+                if changed.is_err() { return; }
+                events::push_progress("engineRev".into(), rows::committed(*committed.borrow_and_update()));
+            }
+        }
+    }
+}
+
+/// An absolute folder from the app, or `None`.
+///
+/// SAFETY: `folder` is null or a NUL-terminated string.
+pub(super) unsafe fn folder_path(folder: *const c_char) -> Option<PathBuf> {
+    (unsafe { owned_str(folder) }).map(PathBuf::from).filter(|folder| folder.is_absolute())
+}
+
+/// Deletes the account's files in `folder`, and nothing else there: the folder came from the app.
+pub(super) fn forget(folder: &Path) -> TaskResult {
+    let mut files = Vec::new();
+    for database in [DATABASE, DEVICE_DATABASE] {
+        for end in ["", "-wal", "-shm", "-journal"] {
+            files.push(folder.join(format!("{database}{end}")));
+        }
+    }
+    let key = folder.join(KEY_FILE);
+    files.push(key.clone());
+    for file in files {
+        match std::fs::remove_file(&file) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(WA_ERR_IO),
+        }
+    }
+    // The key's folder, if nothing else is in it.
+    if let Some(keys) = key.parent() {
+        let _ = std::fs::remove_dir(keys);
+    }
+    Ok(String::new())
+}

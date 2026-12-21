@@ -6,7 +6,7 @@ mod reconnect;
 mod recover;
 mod status;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 #[cfg(test)]
 mod trial;
 
@@ -15,7 +15,7 @@ use super::store::{Key, Store, StoreError};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-pub(crate) use status::Status;
+pub(crate) use status::{End, Phase, Status};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
@@ -142,6 +142,16 @@ impl Session {
 
     pub(crate) fn status(&self) -> watch::Receiver<Status> {
         self.status.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ingest(&self) -> &Arc<Ingest> {
+        &self.ingest
+    }
+
+    /// What the app reads from.
+    pub(crate) fn store(&self) -> Arc<Store> {
+        self.store.clone()
     }
 
     /// The store's newest revision, whenever it changes.

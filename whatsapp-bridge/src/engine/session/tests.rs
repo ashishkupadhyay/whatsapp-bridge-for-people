@@ -21,7 +21,7 @@ use whatsapp_rust::{Jid, WAPatchName, anyhow, async_channel, async_trait, chrono
 
 /// No network. Counts how often someone tried.
 #[derive(Clone, Default)]
-pub(super) struct Nowhere(Arc<AtomicUsize>);
+pub(crate) struct Nowhere(pub(crate) Arc<AtomicUsize>);
 
 #[async_trait]
 impl TransportFactory for Nowhere {
@@ -40,8 +40,12 @@ impl HttpClient for Nowhere {
     }
 }
 
+pub(crate) fn nowhere(network: &Nowhere) -> Network<Nowhere, Nowhere> {
+    Network { sockets: network.clone(), http: network.clone() }
+}
+
 pub(super) async fn start(folder: &Folder, network: &Nowhere) -> Session {
-    let network = Network { sockets: network.clone(), http: network.clone() };
+    let network = nowhere(network);
     Session::start(&folder.0, ENTROPY, network).await.expect("starts")
 }
 

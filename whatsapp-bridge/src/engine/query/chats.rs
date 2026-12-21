@@ -170,6 +170,24 @@ pub(crate) fn rev(c: &mut SqliteConnection) -> Result<i64, StoreError> {
     Ok(row!(c, BigInt, "SELECT value - 1 FROM meta WHERE key = 'next_rev'")?.unwrap_or_default())
 }
 
+/// How many chats `folder` has, for the Archived row.
+pub(crate) fn count(c: &mut SqliteConnection, folder: Folder) -> Result<i64, StoreError> {
+    Ok(row!(c, BigInt, "SELECT count(*) FROM chat WHERE folder = ?", folder as i64)?.unwrap_or_default())
+}
+
+/// How many chats in `folder` have unread messages or are marked unread, muted ones too. The
+/// Archived row shows this number, as the phone does (UX-CHAT-48).
+pub(crate) fn count_unread(c: &mut SqliteConnection, folder: Folder) -> Result<i64, StoreError> {
+    let sql = "SELECT count(*) FROM chat WHERE folder = ? AND (unread > 0 OR marked_unread = 1)";
+    Ok(row!(c, BigInt, sql, folder as i64)?.unwrap_or_default())
+}
+
+/// Pieces of history the phone sent that aren't stored yet. More can come, but while there are
+/// some the app knows that older messages are on their way.
+pub(crate) fn history_waiting(c: &mut SqliteConnection) -> Result<i64, StoreError> {
+    Ok(row!(c, BigInt, "SELECT count(*) FROM history_chunk")?.unwrap_or_default())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Queryable)]
 #[cfg_attr(test, derive(Debug))]
 pub(crate) struct Unread {

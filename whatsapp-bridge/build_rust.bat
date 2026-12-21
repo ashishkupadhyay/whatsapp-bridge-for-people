@@ -1,6 +1,8 @@
 @echo off
 rem Builds the release bridge that People.Interop copies into the app:
 rem   target\release\whatsapp_bridge.dll
+rem It has the new core (the cargo feature "engine", plan-09 C1), which the app uses
+rem only when "Use the new engine (preview)" is on in Settings.
 rem The Rust version comes from rust-toolchain.toml in this folder. The MSVC
 rem linker and libraries come from the newest Visual Studio (or Build Tools)
 rem install that has the C++ x64 tools, found with vswhere (-prerelease so
@@ -39,7 +41,7 @@ call "%VCVARS%" >nul || exit /b 1
 :build
 if /i "%~1"=="recorder" goto recorder
 if /i "%~1"=="first-connection" goto first_connection
-cargo build --release %*
+cargo build --release --features engine %*
 exit /b %errorlevel%
 
 :recorder

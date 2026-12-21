@@ -1,0 +1,240 @@
+//! The new core's exports to the app (plan-09 stage C1). They follow the bridge's conventions
+//! (plan-02): every export runs inside `ffi_guard`, checks and copies its arguments on the calling
+//! thread, and answers a request through the completion callback, exactly once. Events (the
+//! connection and the store's revision) go through the bridge's batched event stream.
+//!
+//! One engine runs one account. `pe_create` makes it, `pe_start` opens the account in a folder and
+//! connects, the queries read the store, `pe_shut_down` closes it, and `pe_destroy` frees it.
+//! `pe_forget` deletes the account's files after the phone removed this device.
+
+mod account;
+mod rows;
+#[cfg(test)]
+mod tests;
+
+use super::query::chats::{self, Folder, Place};
+use super::session::Network;
+use crate::{
+    Completion, LockOrRecover, WA_ERR_BUSY, WA_ERR_INVALID_ARGUMENT, WA_ERR_IO, WA_ERR_NO_CLIENT, WA_ERR_PANIC, WA_OK,
+    ffi_guard, spawn_request,
+};
+use account::{Engine, Running, Slot, folder_path, forget, start};
+use std::ffi::{c_char, c_int, c_void};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The version of the `pe_` exports and their JSON. The app refuses another one (ARCH-FFI-13).
+pub const PE_ABI_VERSION: u32 = 2; // 2: `archivedUnread` in `pe_unread` (C1 retest, 2026-12-21)
+
+/// Chats one page may ask for.
+const MAX_PAGE: c_int = 500;
+
+/// How long `pe_destroy` waits for the engine's threads.
+const STOPPING: Duration = Duration::from_secs(2);
+
+/// SAFETY: `engine` must be null or a pointer from `pe_create` that `pe_destroy` hasn't freed. C#
+/// guarantees it with a SafeHandle that holds a reference during every call.
+unsafe fn engine<'a>(engine: *mut c_void) -> Option<&'a Engine> {
+    (!engine.is_null()).then(|| unsafe { &*(engine as *const Engine) })
+}
+
+fn folder_of(value: c_int) -> Option<Folder> {
+    match value {
+        1 => Some(Folder::Chats),
+        2 => Some(Folder::Archived),
+        3 => Some(Folder::Locked),
+        _ => None,
+    }
+}
+
+/// Returns `PE_ABI_VERSION`. Safe to call before any other export.
+#[unsafe(no_mangle)]
+pub extern "C" fn pe_abi_version() -> u32 {
+    PE_ABI_VERSION
+}
+
+/// Makes an engine, with its own threads. Null if they can't be made.
+#[unsafe(no_mangle)]
+pub extern "C" fn pe_create() -> *mut c_void {
+    ffi_guard("pe_create", std::ptr::null_mut(), || {
+        let Ok(runtime) = tokio::runtime::Builder::new_multi_thread().thread_name("people-engine").enable_all().build()
+        else {
+            return std::ptr::null_mut();
+        };
+        let engine = Engine { runtime, slot: Arc::default() };
+        Box::into_raw(Box::new(engine)) as *mut c_void
+    })
+}
+
+/// Opens the account in `folder` (an absolute path; made if it isn't there) and connects. The
+/// completion says whether the store opened: `WA_ERR_KEY_LOST` means this PC has to be linked
+/// again, `WA_ERR_TOO_NEW` that a newer People made it. After that, events tell the rest.
+///
+/// SAFETY: see `engine`; `folder` is null or a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_start(engine: *mut c_void, folder: *const c_char, request_id: u64) -> c_int {
+    ffi_guard("pe_start", WA_ERR_PANIC, || {
+        let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
+        let Some(folder) = (unsafe { folder_path(folder) }) else { return WA_ERR_INVALID_ARGUMENT };
+        if std::fs::create_dir_all(&folder).is_err() {
+            return WA_ERR_IO;
+        }
+        let mut slot = engine.slot.lock_or_recover();
+        if !matches!(*slot, Slot::Idle) {
+            return WA_ERR_BUSY;
+        }
+        let completion = match Completion::try_new(request_id) {
+            Ok(completion) => completion,
+            Err(status) => return status,
+        };
+        *slot = Slot::Starting;
+        drop(slot);
+        spawn_request(&engine.runtime, completion, start(folder, Network::real(), engine.slot.clone()));
+        WA_OK
+    })
+}
+
+/// A page of chats in `folder` (1 chat list, 2 archived, 3 locked): pinned first, then the newest.
+/// With `has_after`, the chats after the one at (`pinned_ts_ms`, `last_ts_ms`, `chat_id`).
+///
+/// SAFETY: see `engine`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_chat_page(
+    engine: *mut c_void,
+    folder: c_int,
+    has_after: c_int,
+    pinned_ts_ms: i64,
+    last_ts_ms: i64,
+    chat_id: i64,
+    count: c_int,
+    request_id: u64,
+) -> c_int {
+    ffi_guard("pe_chat_page", WA_ERR_PANIC, || {
+        let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
+        let (Some(folder), 1..=MAX_PAGE) = (folder_of(folder), count) else { return WA_ERR_INVALID_ARGUMENT };
+        let after = (has_after != 0).then_some(Place { pinned_ts_ms, last_ts_ms, id: chat_id });
+        engine.read(request_id, move |c| {
+            let rev = chats::rev(c)?;
+            Ok(rows::page(rev, &chats::page(c, folder, after, i64::from(count))?))
+        })
+    })
+}
+
+/// Everything that changed after `rev`, and the revision to ask from next time.
+///
+/// SAFETY: see `engine`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_changes(engine: *mut c_void, rev: i64, request_id: u64) -> c_int {
+    ffi_guard("pe_changes", WA_ERR_PANIC, || {
+        let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
+        if rev < 0 {
+            return WA_ERR_INVALID_ARGUMENT;
+        }
+        engine.read(request_id, move |c| {
+            let changes = chats::changes(c, rev)?;
+            Ok(rows::changes(&changes, chats::history_waiting(c)?))
+        })
+    })
+}
+
+/// What is unread in the chat list, for the badges (UX-NOTIF-12), how many chats are archived, and
+/// how many of those have something unread (the Archived row's number).
+///
+/// SAFETY: see `engine`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_unread(engine: *mut c_void, request_id: u64) -> c_int {
+    ffi_guard("pe_unread", WA_ERR_PANIC, || {
+        let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
+        let now_ms = super::ingest::now_ms();
+        engine.read(request_id, move |c| {
+            let archived = (chats::count(c, Folder::Archived)?, chats::count_unread(c, Folder::Archived)?);
+            Ok(rows::unread(chats::unread(c, now_ms)?, archived.0, archived.1))
+        })
+    })
+}
+
+/// Tries to connect now instead of at the next try: the network is back, or the PC woke up.
+///
+/// SAFETY: see `engine`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_reconnect_now(engine: *mut c_void) -> c_int {
+    ffi_guard("pe_reconnect_now", WA_ERR_PANIC, || {
+        let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
+        match engine.slot.lock_or_recover().running() {
+            Some(running) => {
+                running.session.reconnect_now();
+                WA_OK
+            }
+            None => WA_ERR_NO_CLIENT,
+        }
+    })
+}
+
+/// Disconnects, stores what has come and closes the files. Completes also when nothing ran.
+///
+/// SAFETY: see `engine`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_shut_down(engine: *mut c_void, request_id: u64) -> c_int {
+    ffi_guard("pe_shut_down", WA_ERR_PANIC, || {
+        let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
+        let mut slot = engine.slot.lock_or_recover();
+        if matches!(*slot, Slot::Starting) {
+            return WA_ERR_BUSY;
+        }
+        let completion = match Completion::try_new(request_id) {
+            Ok(completion) => completion,
+            Err(status) => return status,
+        };
+        let running = std::mem::take(&mut *slot);
+        drop(slot);
+        spawn_request(&engine.runtime, completion, async move {
+            if let Slot::Running(Running { session, telling, .. }) = running {
+                session.shut_down().await;
+                telling.abort();
+            }
+            Ok(String::new())
+        });
+        WA_OK
+    })
+}
+
+/// Deletes the account's files in `folder`, after the phone removed this device (`SEC-DATA-04`).
+/// Only while nothing runs: `WA_ERR_BUSY` otherwise. The next `pe_start` shows a new code.
+///
+/// SAFETY: see `engine`; `folder` is null or a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_forget(engine: *mut c_void, folder: *const c_char, request_id: u64) -> c_int {
+    ffi_guard("pe_forget", WA_ERR_PANIC, || {
+        let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
+        let Some(folder) = (unsafe { folder_path(folder) }) else { return WA_ERR_INVALID_ARGUMENT };
+        // Held until the files are gone, so that no start opens them meanwhile.
+        let slot = engine.slot.lock_or_recover();
+        if !matches!(*slot, Slot::Idle) {
+            return WA_ERR_BUSY;
+        }
+        let completion = match Completion::try_new(request_id) {
+            Ok(completion) => completion,
+            Err(status) => return status,
+        };
+        let result = forget(&folder);
+        drop(slot);
+        spawn_request(&engine.runtime, completion, async move { result });
+        WA_OK
+    })
+}
+
+/// Frees the engine. Call `pe_shut_down` first and wait for it: whatever still runs is ended here.
+///
+/// SAFETY: `engine` is null or a pointer from `pe_create`, passed here once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_destroy(engine: *mut c_void) {
+    ffi_guard("pe_destroy", (), || {
+        if engine.is_null() {
+            return;
+        }
+        let engine = unsafe { Box::from_raw(engine as *mut Engine) };
+        let Engine { runtime, slot } = *engine;
+        drop(std::mem::take(&mut *slot.lock_or_recover()));
+        runtime.shutdown_timeout(STOPPING);
+    })
+}

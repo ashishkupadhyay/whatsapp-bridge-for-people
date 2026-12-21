@@ -434,7 +434,7 @@ pub extern "C" fn wa_register_log_callback(callback: extern "C" fn(c_int, *const
 /// Version of the C ABI. C# refuses to start with a bridge that reports a
 /// different value (ARCH-FFI-13). Bump it whenever an export's signature, a
 /// status code or a payload format changes.
-pub const WA_ABI_VERSION: u32 = 10;
+pub const WA_ABI_VERSION: u32 = 11;
 
 /// Status codes shared by command exports and completions. They mirror
 /// `People.Interop.BridgeStatus`; keep the two lists in step.
@@ -457,6 +457,11 @@ pub const WA_ERR_TOO_LARGE: c_int = 13;
 /// connection, or the message couldn't be written after the upload. Like `WA_ERR_TIMEOUT` (no
 /// data moved for 30 s), the message keeps the clock and the app sends it again (ADR-P11).
 pub const WA_ERR_NETWORK: c_int = 14;
+/// The new core's store can't be opened without linking again: its key is gone, or it is damaged
+/// (plan-09 C1, ABI 11).
+pub const WA_ERR_KEY_LOST: c_int = 15;
+/// A newer People made the new core's store (ABI 11).
+pub const WA_ERR_TOO_NEW: c_int = 16;
 
 /// Largest string the bridge accepts from C# (SEC-FFI-06). WhatsApp caps a
 /// text message at 65,536 characters, so 1 MiB leaves ample room.
@@ -10531,17 +10536,17 @@ mod tests {
     static COMPLETION_TEST_LOCK: Mutex<()> = Mutex::new(());
     static NEXT_TEST_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1_000_000);
 
-    extern "C" fn record_completion(request_id: u64, status: c_int, payload: *const u8, len: usize) {
+    pub(crate) extern "C" fn record_completion(request_id: u64, status: c_int, payload: *const u8, len: usize) {
         // SAFETY: the bridge passes a buffer of `len` bytes that is valid during this call.
         let bytes = unsafe { std::slice::from_raw_parts(payload, len) }.to_vec();
         COMPLETIONS_SEEN.lock_or_recover().push((request_id, status, bytes));
     }
 
-    fn next_request_id() -> u64 {
+    pub(crate) fn next_request_id() -> u64 {
         NEXT_TEST_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
-    fn completions_for(request_id: u64) -> Vec<(c_int, Vec<u8>)> {
+    pub(crate) fn completions_for(request_id: u64) -> Vec<(c_int, Vec<u8>)> {
         COMPLETIONS_SEEN
             .lock_or_recover()
             .iter()
@@ -10550,13 +10555,13 @@ mod tests {
             .collect()
     }
 
-    fn setup_completions() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn setup_completions() -> std::sync::MutexGuard<'static, ()> {
         let guard = COMPLETION_TEST_LOCK.lock_or_recover();
         assert_eq!(wa_register_completion_callback(record_completion), WA_OK);
         guard
     }
 
-    fn wait_for_completion(request_id: u64) -> Vec<(c_int, Vec<u8>)> {
+    pub(crate) fn wait_for_completion(request_id: u64) -> Vec<(c_int, Vec<u8>)> {
         for _ in 0..200 {
             let seen = completions_for(request_id);
             if !seen.is_empty() {

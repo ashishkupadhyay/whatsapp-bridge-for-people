@@ -1,0 +1,107 @@
+//! What the `pe_` exports hand to the app, as JSON (decided for the bridge on 2026-12-09, measured
+//! since). Only this file knows the format, so a binary one can take its place later.
+//! `People.Interop/Engine/EngineRows.cs` reads it; keep the two in step.
+
+use crate::engine::query::Person;
+use crate::engine::query::chats::{Chat, Changes, Preview, Unread};
+use crate::engine::session::{End, Phase, Status};
+use serde_json::{Value, json};
+
+fn person(person: &Person) -> Value {
+    json!({ "id": person.id, "jid": person.jid, "name": person.name, "saved": person.saved })
+}
+
+fn preview(preview: &Preview) -> Value {
+    json!({
+        "msgId": preview.msg_id,
+        "kind": preview.kind,
+        "text": preview.text,
+        "fileName": preview.file_name,
+        "durationMs": preview.duration_ms,
+        "revoked": preview.revoked,
+        "ack": preview.ack,
+        "sendError": preview.send_error,
+        "sender": person(&preview.sender),
+    })
+}
+
+pub(super) fn chat(chat: &Chat) -> Value {
+    json!({
+        "id": chat.id,
+        "kind": chat.kind,
+        "folder": chat.folder,
+        "pinnedTsMs": chat.pinned_ts_ms,
+        "lastTsMs": chat.last_ts_ms,
+        "jid": chat.jid,
+        "title": chat.title,
+        "avatarId": chat.avatar_id,
+        "unread": chat.unread,
+        "markedUnread": chat.marked_unread,
+        "mutedUntilMs": chat.muted_until_ms,
+        "ephemeralExpiryS": chat.ephemeral_expiry_s,
+        "historyComplete": chat.history_complete,
+        "person": chat.person.as_ref().map(person),
+        "preview": chat.preview.as_ref().map(preview),
+    })
+}
+
+/// A page of chats, and the revision it was read at: changes are asked for from there.
+pub(super) fn page(rev: i64, chats: &[Chat]) -> String {
+    json!({ "rev": rev, "chats": chats.iter().map(chat).collect::<Vec<_>>() }).to_string()
+}
+
+/// `history_waiting`: pieces of history the phone sent that aren't stored yet.
+pub(super) fn changes(changes: &Changes, history_waiting: i64) -> String {
+    json!({
+        "rev": changes.rev,
+        "chats": changes.chats.iter().map(chat).collect::<Vec<_>>(),
+        "merged": changes.merged.iter().map(|(gone, into)| json!({ "gone": gone, "into": into })).collect::<Vec<_>>(),
+        "people": changes.people,
+        "historyWaiting": history_waiting,
+    })
+    .to_string()
+}
+
+/// `archived`: how many chats are archived, unread or not.
+/// `archived`: chats in the archive; `archived_unread`: those with something unread.
+pub(super) fn unread(unread: Unread, archived: i64, archived_unread: i64) -> String {
+    json!({ "chats": unread.chats, "messages": unread.messages, "archived": archived, "archivedUnread": archived_unread })
+        .to_string()
+}
+
+/// An event of the bridge's stream. The code to scan goes to the screen and nowhere else.
+pub(super) fn status(status: &Status) -> String {
+    let mut event = json!({ "type": "engineStatus", "catchingUp": status.catching_up });
+    let (phase, more) = match &status.phase {
+        Phase::Connecting => ("connecting", json!({})),
+        Phase::Linking { code, valid } => {
+            ("linking", json!({ "code": code, "validMs": u64::try_from(valid.as_millis()).unwrap_or(u64::MAX) }))
+        }
+        Phase::Connected => ("connected", json!({})),
+        Phase::Ended(end) => ("ended", ended(end)),
+    };
+    event["phase"] = phase.into();
+    if let (Some(event), Value::Object(more)) = (event.as_object_mut(), more) {
+        event.extend(more);
+    }
+    event.to_string()
+}
+
+fn ended(end: &End) -> Value {
+    match end {
+        End::NotLinked => json!({ "end": "notLinked" }),
+        End::LoggedOut => json!({ "end": "loggedOut" }),
+        End::Replaced => json!({ "end": "replaced" }),
+        End::Banned(left) => {
+            json!({ "end": "banned", "bannedForMs": u64::try_from(left.as_millis()).unwrap_or(u64::MAX) })
+        }
+        End::Outdated => json!({ "end": "outdated" }),
+        End::Refused => json!({ "end": "refused" }),
+    }
+}
+
+/// Also an event: the store has something newer than `rev`. Only the newest one matters.
+pub(super) fn committed(rev: i64) -> String {
+    json!({ "type": "engineRev", "rev": rev }).to_string()
+}
+

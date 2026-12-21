@@ -1,6 +1,8 @@
-//! The new WhatsApp core (plan-09 phase B). Nothing in the app uses it yet.
+//! The new WhatsApp core (plan-09). The app uses it when "Use the new engine (preview)" is on
+//! (stage C1), through the `pe_` exports in `ffi`.
 
 mod batch;
+mod ffi;
 mod identity;
 pub(crate) mod ingest;
 pub(crate) mod query;

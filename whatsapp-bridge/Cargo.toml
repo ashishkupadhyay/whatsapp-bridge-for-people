@@ -10,8 +10,9 @@ crate-type = ["cdylib"]
 # Plan-09 A3: the fixture recorder (src/fixtures.rs). Never on in a DLL that ships (SEC-REL-01).
 # People\tools\fixtures\Record-Fixtures.ps1 builds it, with the `recorder` profile below.
 fixture-recorder = []
-# Plan-09 phase B: the new core (src/engine) on an encrypted SQLite. Off until the app uses it, so
-# the DLL that ships keeps plain SQLite and stays as it is.
+# Plan-09: the new core (src/engine) on an encrypted SQLite. build_rust.bat turns it on for the app's
+# DLL since stage C1; the app runs it only with the preview setting on. The old core's files stay plain
+# SQLite: SQLCipher reads a file without a key as SQLite does.
 engine = ["dep:cc", "dep:diesel", "dep:windows-sys", "dep:zeroize", "libsqlite3-sys/bundled-sqlcipher"]
 
 [dependencies]
