@@ -15,7 +15,7 @@ mod durability_tests;
 pub(crate) mod groups;
 mod history;
 pub(crate) mod messages;
-mod receipts;
+pub(crate) mod receipts;
 #[cfg(test)]
 mod replay_tests;
 #[cfg(test)]

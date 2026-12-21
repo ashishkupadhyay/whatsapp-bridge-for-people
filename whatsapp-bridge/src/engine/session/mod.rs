@@ -2,6 +2,9 @@
 //! no globals, so a second account is a second `Session` (plan-09).
 
 mod device_store;
+mod reading;
+#[cfg(test)]
+mod reading_tests;
 mod reconnect;
 mod recover;
 mod status;
@@ -11,6 +14,7 @@ pub(crate) mod tests;
 mod trial;
 
 use super::ingest::{Hook, Ingest};
+use super::query::messages::Place;
 use super::store::{Key, Store, StoreError};
 use std::path::Path;
 use std::sync::Arc;
@@ -137,6 +141,9 @@ impl Session {
         let (to, client) = (ingest.clone(), bot.client());
         let (connected, stop) = (status.clone(), helping.stop.subscribe());
         helping.running.spawn(async move { recover::keep_complete(&to, &*client, connected, stop).await });
+        let (to, client) = (ingest.clone(), bot.client());
+        let (connected, stop) = (status.clone(), helping.stop.subscribe());
+        helping.running.spawn(async move { reading::keep_sending(&to, &*client, connected, stop).await });
         Ok(Self { store, ingest, bot: bot.spawn(), status, signals, storing, helping })
     }
 
@@ -157,6 +164,17 @@ impl Session {
     /// The store's newest revision, whenever it changes.
     pub(crate) fn committed(&self) -> watch::Receiver<i64> {
         self.ingest.committed()
+    }
+
+    /// The user read `chat` up to `to` on this PC. The receipts go when the connection is up.
+    /// `false`: it was read that far already.
+    pub(crate) fn mark_read(
+        &self,
+        chat: i64,
+        to: Place,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send + 'static {
+        let ingest = self.ingest.clone();
+        async move { ingest.write(move |b| super::outbox::mark_read(b, chat, to)).await }
     }
 
     /// Don't wait for the next try: there is a network again, or the PC woke up.

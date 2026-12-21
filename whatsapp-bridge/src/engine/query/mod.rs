@@ -27,13 +27,15 @@ pub(crate) struct Person {
     pub(crate) name: Option<String>,
     /// The name is from the phone's contacts. Another one was chosen by the person (ADR-006).
     pub(crate) saved: bool,
+    /// The first name from the phone's contacts, for group previews.
+    pub(crate) first_name: Option<String>,
 }
-type PersonColumns = (BigInt, Nullable<Text>, Nullable<Text>, Bool);
+type PersonColumns = (BigInt, Nullable<Text>, Nullable<Text>, Bool, Nullable<Text>);
 
 /// The columns of a `Person`: `id` is where the ID comes from, `p` the joined `person` row.
 fn person(id: &str, p: &str) -> String {
     format!(
         "{id}, coalesce({p}.pn, {p}.lid), coalesce({p}.saved_name, {p}.verified_name, {p}.push_name),
-         {p}.saved_name IS NOT NULL"
+         {p}.saved_name IS NOT NULL, CASE WHEN {p}.saved_name IS NOT NULL THEN {p}.first_name END"
     )
 }

@@ -134,7 +134,7 @@ fn protocol(kind: wa::message::protocol_message::Type, key: MessageField<wa::Mes
     }
 }
 
-fn edit(id: &str, words: &str) -> wa::Message {
+pub(in crate::engine) fn edit(id: &str, words: &str) -> wa::Message {
     protocol(wa::message::protocol_message::Type::MESSAGE_EDIT, key(id, true, None), Some(words))
 }
 
@@ -142,7 +142,7 @@ fn delete(id: &str, from_me: bool, participant: Option<&str>) -> wa::Message {
     protocol(wa::message::protocol_message::Type::REVOKE, key(id, from_me, participant), None)
 }
 
-fn reaction(id: &str, from_me: bool, participant: Option<&str>, emoji: &str, at: i64) -> wa::Message {
+pub(in crate::engine) fn reaction(id: &str, from_me: bool, participant: Option<&str>, emoji: &str, at: i64) -> wa::Message {
     wa::Message {
         reaction_message: MessageField::some(wa::message::ReactionMessage {
             key: key(id, from_me, participant),
@@ -158,7 +158,7 @@ pub(in crate::engine) fn event(event: Event) -> Step {
     Step::Event(Arc::new(event))
 }
 
-fn receipt(chat: &str, sender: &str, ids: &[&str], kind: ReceiptType, at: i64) -> Step {
+pub(in crate::engine) fn receipt(chat: &str, sender: &str, ids: &[&str], kind: ReceiptType, at: i64) -> Step {
     let source = MessageSource {
         chat: jid(chat),
         sender: jid(sender),
@@ -181,7 +181,7 @@ fn star(chat: &str, id: &str, from_me: bool, starred: bool, at: i64) -> Step {
     event(Event::StarUpdate(star.timestamp(time(at)).action(action).from_full_sync(false).build()))
 }
 
-fn delete_for_me(chat: &str, sender: &str, id: &str, at: i64) -> Step {
+pub(in crate::engine) fn delete_for_me(chat: &str, sender: &str, id: &str, at: i64) -> Step {
     let delete = DeleteMessageForMeUpdate::builder().chat_jid(jid(chat)).participant_jid(jid(sender)).message_id(id.into());
     let delete = delete.from_me(sender == ME_PN).timestamp(time(at)).action(Box::default()).from_full_sync(false);
     event(Event::DeleteMessageForMeUpdate(delete.build()))
@@ -229,6 +229,7 @@ pub(in crate::engine) fn mark_read(chat: &str, read: bool, last: i64, at: i64) -
 pub(in crate::engine) fn contact(of: &str, name: &str, lid: Option<&str>) -> Step {
     let action = wa::sync_action_value::ContactAction {
         full_name: Some(name.into()),
+        first_name: name.split(' ').next().map(Into::into),
         lid_jid: lid.map(Into::into),
         ..Default::default()
     };

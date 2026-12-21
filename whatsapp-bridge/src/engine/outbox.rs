@@ -1,0 +1,138 @@
+//! What has to reach WhatsApp, kept in the store until it did, so that a restart or a lost
+//! connection loses nothing (REL-SEND-01). Stage C2 has one kind: how far the user has read a chat
+//! on this PC. Phase D adds the sends.
+
+use super::batch::Batch;
+use super::ingest::receipts::read_up_to;
+use super::query::messages::Place;
+use super::store::StoreError;
+use super::store::sql::{row, rows, sql};
+use diesel::sql_types::{BigInt, Binary, Nullable, Text};
+use diesel::sqlite::SqliteConnection;
+use serde::{Deserialize, Serialize};
+
+/// `outbox.kind` of read receipts. One row per chat: a newer read widens it.
+const READ: i64 = 1;
+/// Receipts for one chat at most, the newest: older ones are no use to anybody.
+const MOST: i64 = 1000;
+/// After a failure, then doubled each time.
+const FIRST_RETRY_MS: i64 = 30_000;
+const LAST_RETRY_MS: i64 = 15 * 60_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Range {
+    /// Read before: receipts go for the messages after it.
+    from: (i64, i64),
+    /// Read up to here, this one too.
+    to: (i64, i64),
+}
+
+/// The user read `chat` up to `to` on this PC: the counts change at once, and the receipts wait in
+/// the outbox. `false`: it was read that far already.
+pub(crate) fn mark_read(b: &mut Batch, chat: i64, to: Place) -> Result<bool, StoreError> {
+    let Some((ts_ms, msg_id)) = row!(b.c, (BigInt, BigInt), "SELECT read_ts_ms, read_msg_id FROM chat WHERE chat_id = ?", chat)?
+    else {
+        return Ok(false);
+    };
+    if (to.ts_ms, to.id) <= (ts_ms, msg_id) {
+        return Ok(false);
+    }
+    read_up_to(b, chat, to.ts_ms, to.id)?;
+    b.touch(chat);
+    let key = format!("read:{chat}");
+    let waiting: Option<Vec<u8>> = row!(b.c, Binary, "SELECT payload FROM outbox WHERE wa_id = ?", &key)?;
+    let from = waiting.and_then(|payload| serde_json::from_slice::<Range>(&payload).ok()).map_or((ts_ms, msg_id), |range| range.from);
+    let payload = serde_json::to_vec(&Range { from, to: (to.ts_ms, to.id) }).unwrap_or_default();
+    sql!(
+        b.c,
+        "INSERT INTO outbox (wa_id, chat_id, kind, payload, created_ms) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (wa_id) DO UPDATE SET payload = excluded.payload, attempts = 0, next_attempt_ms = 0, last_error = NULL",
+        &key,
+        chat,
+        READ,
+        Some(payload.as_slice()),
+        b.now_ms,
+    )?;
+    b.count("read_on_pc");
+    Ok(true)
+}
+
+/// Read receipts for one chat, as the library sends them.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Reads {
+    pub(crate) outbox_id: i64,
+    /// The chat's ID: the group's, or the person's, the LID first.
+    pub(crate) chat: String,
+    /// Receipts in a group name the sender.
+    pub(crate) group: bool,
+    /// In a group, per sender; in a chat of two, one entry without a sender.
+    pub(crate) messages: Vec<(Option<String>, Vec<String>)>,
+}
+
+/// The read receipts that are due now, the oldest first.
+pub(crate) fn due_reads(c: &mut SqliteConnection, now_ms: i64) -> Result<Vec<Reads>, StoreError> {
+    let waiting = rows::<(BigInt, BigInt, Binary), (i64, i64, Vec<u8>)>(
+        c,
+        "SELECT outbox_id, chat_id, payload FROM outbox WHERE kind = ? AND next_attempt_ms <= ? ORDER BY outbox_id",
+        &[READ.into(), now_ms.into()],
+    )?;
+    let mut due = Vec::new();
+    for (outbox_id, chat, payload) in waiting {
+        let Ok(range) = serde_json::from_slice::<Range>(&payload) else { continue };
+        let found: Option<(i64, Option<String>)> = row!(
+            c,
+            (BigInt, Nullable<Text>),
+            "SELECT c.kind, coalesce(c.jid, p.lid, p.pn) FROM chat AS c LEFT JOIN person AS p ON p.person_id = c.person_id
+             WHERE c.chat_id = ?",
+            chat,
+        )?;
+        let Some((kind, Some(jid))) = found else { continue };
+        let read = rows::<(Text, Nullable<Text>), (String, Option<String>)>(
+            c,
+            "SELECT m.wa_id, coalesce(p.lid, p.pn) FROM message AS m LEFT JOIN person AS p ON p.person_id = m.sender_key
+             WHERE m.chat_id = ? AND (m.ts_ms, m.msg_id) > (?, ?) AND (m.ts_ms, m.msg_id) <= (?, ?)
+               AND m.sender_key <> 0 AND m.kind NOT IN (0, 16) AND m.ts_source <> 3
+             ORDER BY m.ts_ms DESC, m.msg_id DESC LIMIT ?",
+            &[chat, range.from.0, range.from.1, range.to.0, range.to.1, MOST].map(Into::into),
+        )?;
+        let mut messages: Vec<(Option<String>, Vec<String>)> = Vec::new();
+        for (wa_id, sender) in read.into_iter().rev() {
+            let sender = if kind == 0 { None } else { sender };
+            match messages.iter_mut().find(|(who, _)| *who == sender) {
+                Some((_, ids)) => ids.push(wa_id),
+                None => messages.push((sender, vec![wa_id])),
+            }
+        }
+        due.push(Reads { outbox_id, chat: jid, group: kind != 0, messages });
+    }
+    Ok(due)
+}
+
+/// WhatsApp has them.
+pub(crate) fn sent(b: &mut Batch, outbox_id: i64) -> Result<(), StoreError> {
+    sql!(b.c, "DELETE FROM outbox WHERE outbox_id = ?", outbox_id)?;
+    b.count("read_receipts_sent");
+    Ok(())
+}
+
+/// They didn't go: later, each time later, without an end. Reads never get old enough to drop,
+/// and a newer read starts the wait again.
+pub(crate) fn later(b: &mut Batch, outbox_id: i64) -> Result<(), StoreError> {
+    sql!(
+        b.c,
+        "UPDATE outbox SET attempts = attempts + 1,
+             next_attempt_ms = ? + min(?, ? << min(attempts, 10))
+         WHERE outbox_id = ?",
+        b.now_ms,
+        LAST_RETRY_MS,
+        FIRST_RETRY_MS,
+        outbox_id,
+    )?;
+    b.count("read_receipts_failed");
+    Ok(())
+}
+
+/// When the next one is due, if any is waiting.
+pub(crate) fn next_due(c: &mut SqliteConnection) -> Result<Option<i64>, StoreError> {
+    row!(c, Nullable<BigInt>, "SELECT min(next_attempt_ms) FROM outbox WHERE kind = ?", READ).map(Option::flatten)
+}

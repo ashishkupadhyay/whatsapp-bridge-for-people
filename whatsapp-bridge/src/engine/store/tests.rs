@@ -218,6 +218,32 @@ fn a_failed_or_newer_schema_leaves_the_database_alone() {
     assert_eq!(version(&mut c), 2);
 }
 
+/// Stage C2's version 2, on a store that stage C1 made.
+#[tokio::test]
+async fn version_2_keeps_what_was_there_and_asks_for_the_contacts_again() {
+    let folder = Folder::new("schema-v2");
+    let mut c = connect(&folder.database(), &folder.key().expect("key")).expect("open");
+    migrate(&mut c, &MIGRATIONS[..1]).expect("version 1");
+    let filled = "INSERT INTO person (lid, saved_name) VALUES ('71111@lid', 'Ana');
+        INSERT INTO app_state_version VALUES ('critical_unblock_low', 7, 1), ('regular', 9, 1);";
+    c.batch_execute(filled).expect("filled");
+    drop(c);
+
+    let store = folder.open();
+    let checks = store.read(|c| {
+        Ok([
+            "PRAGMA user_version",
+            "SELECT count(*) FROM sqlite_master WHERE name IN ('chat_changes', 'person_changes')",
+            "SELECT count(*) FROM person WHERE saved_name = 'Ana' AND first_name IS NULL",
+            "SELECT version FROM app_state_version WHERE collection = 'critical_unblock_low'",
+            "SELECT version FROM app_state_version WHERE collection = 'regular'",
+        ]
+        .map(|sql| number(c, sql).expect(sql)))
+    });
+    assert_eq!(checks.await.expect("read"), [2, 2, 1, -1, 9], "the contacts come again, the rest stays");
+    store.close().await;
+}
+
 const BATCH: i64 = 25;
 
 /// Not a test of its own: the process that `a_killed_app_keeps_every_confirmed_message` kills.

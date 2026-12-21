@@ -74,7 +74,7 @@ impl Engine {
 }
 
 /// A store error as a status code. Its text stays here: it can hold a value (SEC-LOG-01).
-fn failed(error: StoreError) -> c_int {
+pub(super) fn failed(error: StoreError) -> c_int {
     match error {
         StoreError::KeyLost | StoreError::CannotDecrypt => WA_ERR_KEY_LOST,
         StoreError::TooNew => WA_ERR_TOO_NEW,

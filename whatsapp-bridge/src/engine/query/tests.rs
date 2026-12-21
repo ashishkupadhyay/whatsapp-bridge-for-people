@@ -4,14 +4,16 @@ use super::chats::{self, Chat, Folder};
 use super::messages::{self, Message, Part, Place};
 use crate::engine::ingest::Ingest;
 use crate::engine::ingest::tests::{
-    ANA, ANA_LID, BEN, GROUP, ME_PN, Step, a_day, archive, clear, contact, delete_chat, joins, mark_read, message, mute,
-    one, pin, play, shuffled, start, text,
+    ANA, ANA_LID, BEN, GROUP, ME_PN, Step, a_day, archive, clear, contact, delete_chat, delete_for_me, edit, joins, mark_read,
+    message, mute, one, pin, play, reaction, receipt, shuffled, start, text,
 };
+use crate::engine::store::sql::sql;
 use crate::engine::store::StoreError;
 use diesel::QueryableByName;
 use diesel::prelude::*;
 use diesel::sql_types::Text;
 use std::collections::BTreeMap;
+use whatsapp_rust::types::presence::ReceiptType;
 
 async fn read<T: Send + 'static>(
     ingest: &Ingest,
@@ -274,6 +276,104 @@ async fn a_chat_that_became_part_of_another_is_still_found() {
     }
     assert_eq!(newest(&ingest, after[0].id).await.len(), 2);
     assert_eq!(one(&ingest, "SELECT count(*) FROM merged_chat").await, 1);
+    // A chat that is open when it goes: the app opens the other one.
+    let gone = one(&ingest, "SELECT chat_id FROM merged_chat").await;
+    let opening = read(&ingest, move |c| messages::opening(c, gone)).await.expect("found");
+    let changes = read(&ingest, move |c| messages::changes(c, gone, Place { ts_ms: 0, id: 0 }, 0)).await;
+    assert_eq!((opening.moved_to, changes.moved_to, changes.count), (Some(after[0].id), Some(after[0].id), 0));
+}
+
+/// Shows a person changed since: whatever shows them is read again.
+fn shows_any(messages: &[Message], people: &[i64]) -> bool {
+    messages.iter().any(|message| {
+        let quoted = message.quote.iter().filter_map(|quote| quote.sender.as_ref());
+        let reacted = message.reactions.iter().map(|reaction| &reaction.sender);
+        [&message.sender].into_iter().chain(quoted).chain(reacted).any(|one| people.contains(&one.id))
+    })
+}
+
+/// An open chat as the app keeps it (stage C2): a part from one message on, read once, then only
+/// what `messages::changes` names.
+#[tokio::test]
+async fn an_open_chat_that_reads_only_changes_shows_the_same_as_a_new_one() {
+    for round in 0..30 {
+        let (_folder, ingest) = start(&format!("open-chat-{round}")).await;
+        // Every fifth one is the user's.
+        let many = (0..30).map(|n| message(ANA, if n % 5 == 0 { ME_PN } else { ANA }, &format!("A{n}"), 100 + n, text("hi")));
+        play(&ingest, &many.collect::<Vec<_>>()).await;
+        let chat = folder(&ingest, Folder::Chats).await[0].id;
+        let mut rev = read(&ingest, chats::rev).await;
+        let page = read(&ingest, move |c| messages::page(c, chat, Part::Newest, 10)).await;
+        let from = Place::from(&page.messages[0]);
+        let mut shown = page.messages;
+        let steps = vec![
+            message(ANA, ANA, "N1", 200, text("new")),
+            message(ANA, ME_PN, "N2", 201, text("mine")),
+            message(ANA, ME_PN, "E1", 202, edit("A25", "changed")),
+            message(ANA, ME_PN, "E2", 202, edit("A5", "before the part")),
+            delete_for_me(ANA, ANA, "A27", 203),
+            message(ANA, ANA, "R1", 204, reaction("A25", false, None, "👍", 204)),
+            receipt(ANA, ANA, &["A25"], ReceiptType::Read, 205),
+            contact(ANA, "Ana Lima", None),
+            message(ANA, ANA, "O1", 105, text("late, before the part")),
+            message(BEN, BEN, "B1", 206, text("another chat")),
+            clear(ANA, 121, true, 207),
+        ];
+        let steps = if round == 0 { steps } else { shuffled(steps, round) };
+        let mut read_again = 0;
+        for some in steps.chunks(1 + round as usize % 4) {
+            play(&ingest, some).await;
+            let since = rev;
+            let changes = read(&ingest, move |c| messages::changes(c, chat, from, since)).await;
+            assert!(changes.rev > rev && changes.moved_to.is_none());
+            rev = changes.rev;
+            shown.retain(|message| !changes.gone.contains(&message.row.id));
+            for message in changes.messages {
+                match shown.binary_search_by_key(&Place::from(&message), |shown| shown.into()) {
+                    Ok(at) => shown[at] = message,
+                    Err(at) => shown.insert(at, message),
+                }
+            }
+            if shown.len() as i64 != changes.count || shows_any(&shown, &changes.people) {
+                read_again += 1;
+                shown = read(&ingest, move |c| messages::page(c, chat, Part::From(from), 500)).await.messages;
+            }
+            let fresh = read(&ingest, move |c| messages::page(c, chat, Part::From(from), 500)).await.messages;
+            assert_eq!(shown, fresh, "round {round}");
+        }
+        let mut ids: Vec<_> = shown.iter().map(|message| message.row.wa_id.as_str()).collect();
+        // An edit that comes after its message was cleared shows at its own time (the ingest's rule).
+        ids.retain(|&id| id != "A5");
+        assert_eq!(ids, ["A22", "A23", "A24", "A25", "A26", "A28", "A29", "N1", "N2"], "round {round}");
+        assert!(read_again <= 2, "only for the new name and the cleared messages: {read_again}");
+    }
+}
+
+#[tokio::test]
+async fn a_chat_opens_with_where_it_was_read_and_who_is_in_it() {
+    let (_folder, ingest) = start("opening").await;
+    play(&ingest, &a_day()).await;
+    play(&ingest, &[joins("N1", &[ME_PN, ANA, BEN], 290), contact(BEN, "Ben Ito", None)]).await;
+    let chats = folder(&ingest, Folder::Chats).await;
+    let find = |jid: &str| chats.iter().find(|chat| who(chat) == jid).expect("the chat").id;
+    let (group, ana) = (find(GROUP), find(ANA));
+    let members = |opening: messages::Opening| -> Vec<(Option<String>, Option<String>)> {
+        opening.members.into_iter().map(|person| (person.name, person.first_name)).collect()
+    };
+    let opening = read(&ingest, move |c| messages::opening(c, group)).await.expect("opens");
+    assert_eq!((opening.unread, opening.read, opening.moved_to), (2, Place { ts_ms: 0, id: 0 }, None));
+    let first = |name: &str| (Some(name.to_owned()), name.split(' ').next().map(str::to_owned));
+    assert_eq!(members(opening), [first("Ana from work"), first("Ben Ito")], "saved names first, without the user");
+
+    // The phone read Ana's chat up to A4: the line goes after it.
+    let opening = read(&ingest, move |c| messages::opening(c, ana)).await.expect("opens");
+    let a4 = newest(&ingest, ana).await.into_iter().find(|message| message.row.wa_id == "A4").expect("A4");
+    assert_eq!((opening.unread, opening.read), (1, Place::from(&a4)));
+
+    // A first name shows only beside a saved name: else the name is the one the person chose.
+    ingest.write(|b| sql!(b.c, "UPDATE person SET saved_name = NULL, push_name = 'Ben' WHERE pn = ?", BEN)).await.expect("written");
+    let opening = read(&ingest, move |c| messages::opening(c, group)).await.expect("opens");
+    assert_eq!(members(opening)[1], (Some("Ben".to_owned()), None));
 }
 
 /// The message came under both IDs of its sender, and the copy that goes away was the preview.
@@ -303,8 +403,11 @@ async fn pages_come_from_their_index_without_sorting() {
     for (index, sql) in [
         ("chat_list", chats::page_sql()),
         ("chat_list", chats::UNREAD_SQL.to_owned()),
+        ("chat_changes", chats::changed_sql()),
+        ("person_changes", chats::CHANGED_PEOPLE_SQL.to_owned()),
         ("message_page", messages::page_sql(true)),
         ("message_page", messages::page_sql(false)),
+        ("message_page", messages::changed_sql()),
         ("sqlite_autoindex_reaction_1", messages::reactions_sql()),
     ] {
         // A `?` without a value is NULL, which doesn't change the plan.

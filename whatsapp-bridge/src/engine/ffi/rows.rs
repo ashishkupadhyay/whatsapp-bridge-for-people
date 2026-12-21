@@ -7,8 +7,8 @@ use crate::engine::query::chats::{Chat, Changes, Preview, Unread};
 use crate::engine::session::{End, Phase, Status};
 use serde_json::{Value, json};
 
-fn person(person: &Person) -> Value {
-    json!({ "id": person.id, "jid": person.jid, "name": person.name, "saved": person.saved })
+pub(super) fn person(person: &Person) -> Value {
+    json!({ "id": person.id, "jid": person.jid, "name": person.name, "saved": person.saved, "firstName": person.first_name })
 }
 
 fn preview(preview: &Preview) -> Value {
@@ -62,7 +62,6 @@ pub(super) fn changes(changes: &Changes, history_waiting: i64) -> String {
     .to_string()
 }
 
-/// `archived`: how many chats are archived, unread or not.
 /// `archived`: chats in the archive; `archived_unread`: those with something unread.
 pub(super) fn unread(unread: Unread, archived: i64, archived_unread: i64) -> String {
     json!({ "chats": unread.chats, "messages": unread.messages, "archived": archived, "archivedUnread": archived_unread })

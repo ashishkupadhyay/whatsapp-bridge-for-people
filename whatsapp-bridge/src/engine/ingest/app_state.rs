@@ -108,6 +108,7 @@ pub(crate) fn apply(b: &mut Batch, event: &Event) -> Result<bool, StoreError> {
             if let Some(person) = identity::person(b, &ids)? {
                 let name = e.action.full_name.as_deref().or(e.action.first_name.as_deref());
                 identity::set_name(b, person, Name::Saved, name)?;
+                identity::set_name(b, person, Name::First, e.action.first_name.as_deref())?;
             }
         }
         // What follows from it isn't done yet: whether the phone tells about each chat itself has to
@@ -122,6 +123,7 @@ pub(crate) fn apply(b: &mut Batch, event: &Event) -> Result<bool, StoreError> {
         Event::ContactRemoved(e) => {
             if let Some(person) = identity::person(b, &Ids::of([&e.jid]))? {
                 identity::set_name(b, person, Name::Saved, None)?;
+                identity::set_name(b, person, Name::First, None)?;
             }
         }
         _ => return Ok(false),

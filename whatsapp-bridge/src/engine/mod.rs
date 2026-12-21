@@ -4,6 +4,9 @@
 mod batch;
 mod ffi;
 mod identity;
+mod outbox;
+#[cfg(test)]
+mod outbox_tests;
 pub(crate) mod ingest;
 pub(crate) mod query;
 pub(crate) mod session;

@@ -1,4 +1,4 @@
-//! The new core's exports to the app (plan-09 stage C1). They follow the bridge's conventions
+//! The new core's exports to the app (plan-09 stages C1 and C2; the open chat's are in `messages.rs`). They follow the bridge's conventions
 //! (plan-02): every export runs inside `ffi_guard`, checks and copies its arguments on the calling
 //! thread, and answers a request through the completion callback, exactly once. Events (the
 //! connection and the store's revision) go through the bridge's batched event stream.
@@ -8,6 +8,8 @@
 //! `pe_forget` deletes the account's files after the phone removed this device.
 
 mod account;
+mod message_rows;
+mod messages;
 mod rows;
 #[cfg(test)]
 mod tests;
@@ -24,9 +26,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// The version of the `pe_` exports and their JSON. The app refuses another one (ARCH-FFI-13).
-pub const PE_ABI_VERSION: u32 = 2; // 2: `archivedUnread` in `pe_unread` (C1 retest, 2026-12-21)
+// 2: `archivedUnread` in `pe_unread` (C1 retest). 3: the open chat's exports and `firstName` (C2).
+pub const PE_ABI_VERSION: u32 = 3;
 
-/// Chats one page may ask for.
+/// Chats or messages one page may ask for.
 const MAX_PAGE: c_int = 500;
 
 /// How long `pe_destroy` waits for the engine's threads.

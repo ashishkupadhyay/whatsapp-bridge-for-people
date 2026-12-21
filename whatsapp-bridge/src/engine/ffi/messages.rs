@@ -1,0 +1,131 @@
+//! An open chat's exports (plan-09 stage C2): the chat as it opens, older pages, what changed in
+//! the part on the screen, the small pictures, and marking it read. The same conventions as the
+//! chat list's in `mod.rs`.
+
+use super::account::failed;
+use super::message_rows as rows;
+use super::{MAX_PAGE, engine};
+use crate::engine::query::chats;
+use crate::engine::query::messages::{self, Part, Place};
+use crate::{Completion, LockOrRecover, WA_ERR_INVALID_ARGUMENT, WA_ERR_NO_CLIENT, WA_ERR_PANIC, WA_OK, ffi_guard, spawn_request};
+use std::ffi::{c_int, c_void};
+
+fn place(ts_ms: i64, id: i64) -> Option<Place> {
+    (ts_ms >= 0 && id >= 0).then_some(Place { ts_ms, id })
+}
+
+/// The chat `chat` as it opens: where it was read up to, how much is unread, a group's members,
+/// and its newest `count` messages. `movedTo`: the chat became part of that one; open it instead.
+/// Ask for changes from the returned `rev`.
+///
+/// SAFETY: see `engine` in `mod.rs`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_open_chat(engine: *mut c_void, chat: i64, count: c_int, request_id: u64) -> c_int {
+    ffi_guard("pe_open_chat", WA_ERR_PANIC, || {
+        let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
+        if chat <= 0 || !(1..=MAX_PAGE).contains(&count) {
+            return WA_ERR_INVALID_ARGUMENT;
+        }
+        engine.read(request_id, move |c| {
+            let rev = chats::rev(c)?;
+            let Some(opening) = messages::opening(c, chat)? else { return Ok(String::new()) };
+            let page = messages::page(c, chat, Part::Newest, i64::from(count))?;
+            let named = messages::notice_people(c, &page.messages)?;
+            Ok(rows::opened(rev, &opening, &page, &named))
+        })
+    })
+}
+
+/// `count` messages of `chat` before the one at (`ts_ms`, `id`) with `part` 1, or from it on, that
+/// one too, with `part` 2 (to read again what is on the screen).
+///
+/// SAFETY: see `engine` in `mod.rs`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_message_page(
+    engine: *mut c_void,
+    chat: i64,
+    part: c_int,
+    ts_ms: i64,
+    id: i64,
+    count: c_int,
+    request_id: u64,
+) -> c_int {
+    ffi_guard("pe_message_page", WA_ERR_PANIC, || {
+        let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
+        let part = match (part, place(ts_ms, id)) {
+            (1, Some(place)) => Part::Before(place),
+            (2, Some(place)) => Part::From(place),
+            _ => return WA_ERR_INVALID_ARGUMENT,
+        };
+        if chat <= 0 || !(1..=MAX_PAGE).contains(&count) {
+            return WA_ERR_INVALID_ARGUMENT;
+        }
+        engine.read(request_id, move |c| {
+            let rev = chats::rev(c)?;
+            let page = messages::page(c, chat, part, i64::from(count))?;
+            let named = messages::notice_people(c, &page.messages)?;
+            Ok(rows::page(rev, &page, &named))
+        })
+    })
+}
+
+/// What changed after `rev` in `chat` from the message at (`ts_ms`, `id`) on: new and changed
+/// messages, those deleted for the user, how many there are now (another number than the app's
+/// means: read the part again), people with a new name, and where the chat went if it is gone.
+///
+/// SAFETY: see `engine` in `mod.rs`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_message_changes(
+    engine: *mut c_void,
+    chat: i64,
+    ts_ms: i64,
+    id: i64,
+    rev: i64,
+    request_id: u64,
+) -> c_int {
+    ffi_guard("pe_message_changes", WA_ERR_PANIC, || {
+        let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
+        let (Some(from), true, true) = (place(ts_ms, id), chat > 0, rev >= 0) else { return WA_ERR_INVALID_ARGUMENT };
+        engine.read(request_id, move |c| {
+            let changes = messages::changes(c, chat, from, rev)?;
+            let named = messages::notice_people(c, &changes.messages)?;
+            Ok(rows::changes(&changes, &named))
+        })
+    })
+}
+
+/// The small picture that message `id` carries, as base64, or null.
+///
+/// SAFETY: see `engine` in `mod.rs`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_thumbnail(engine: *mut c_void, id: i64, request_id: u64) -> c_int {
+    ffi_guard("pe_thumbnail", WA_ERR_PANIC, || {
+        let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
+        if id <= 0 {
+            return WA_ERR_INVALID_ARGUMENT;
+        }
+        engine.read(request_id, move |c| Ok(rows::thumbnail(messages::thumbnail(c, id)?.as_deref())))
+    })
+}
+
+/// The user read `chat` on this PC up to the message at (`ts_ms`, `id`): its counts clear now, and
+/// WhatsApp hears of it when the connection is up (UX-CHAT-13).
+///
+/// SAFETY: see `engine` in `mod.rs`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_mark_read(engine: *mut c_void, chat: i64, ts_ms: i64, id: i64, request_id: u64) -> c_int {
+    ffi_guard("pe_mark_read", WA_ERR_PANIC, || {
+        let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
+        let (Some(to), true) = (place(ts_ms, id), chat > 0) else { return WA_ERR_INVALID_ARGUMENT };
+        let marking = match engine.slot.lock_or_recover().running() {
+            Some(running) => running.session.mark_read(chat, to),
+            None => return WA_ERR_NO_CLIENT,
+        };
+        let completion = match Completion::try_new(request_id) {
+            Ok(completion) => completion,
+            Err(status) => return status,
+        };
+        spawn_request(&engine.runtime, completion, async move { marking.await.map(rows::marked).map_err(failed) });
+        WA_OK
+    })
+}

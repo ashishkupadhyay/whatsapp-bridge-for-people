@@ -149,19 +149,35 @@ pub(crate) struct Changes {
     pub(crate) people: Vec<i64>,
 }
 
-/// Everything that changed after `rev`.
+pub(super) fn changed_sql() -> String {
+    select("WHERE c.chat_id IN (SELECT chat_id FROM chat WHERE rev > ?)")
+}
+
+pub(super) const CHANGED_PEOPLE_SQL: &str = "SELECT person_id FROM person WHERE rev > ?";
+
+/// Everything that changed after `rev`. Each part is read through its own index: one query with
+/// `OR` across the joined tables read every chat (20 to 30 ms once the store was full, C1 retest).
 pub(crate) fn changes(c: &mut SqliteConnection, rev: i64) -> Result<Changes, StoreError> {
-    let rev = rev.into();
+    let at = rev.into();
+    let renamed = rows::<BigInt, i64>(c, CHANGED_PEOPLE_SQL, &[at])?;
+    let mut chats = rows::<ChatColumns, Chat>(c, &changed_sql(), &[at])?;
+    if !renamed.is_empty() {
+        // The person of a chat of two, or the sender of a preview, has another name or picture. Rare
+        // enough after the first sync to read the chats for it.
+        let ids = serde_json::Value::from_iter(renamed.iter().copied()).to_string();
+        let sql = select(
+            "WHERE c.rev <= ? AND (c.person_id IN (SELECT value FROM json_each(?))
+                OR m.sender_key IN (SELECT value FROM json_each(?)))",
+        );
+        chats.extend(rows::<ChatColumns, Chat>(c, &sql, &[at, (&ids).into(), (&ids).into()])?);
+    }
+    let mut people = renamed;
+    people.extend(rows::<BigInt, i64>(c, "SELECT person_id FROM merged_person WHERE rev > ?", &[at])?);
     Ok(Changes {
         rev: self::rev(c)?,
-        // The person in the preview can have a new name.
-        chats: rows::<ChatColumns, _>(c, &select("WHERE c.rev > ? OR p.rev > ? OR s.rev > ?"), &[rev; 3])?,
-        merged: rows::<(BigInt, BigInt), _>(c, "SELECT chat_id, into_id FROM merged_chat WHERE rev > ?", &[rev])?,
-        people: rows::<BigInt, _>(
-            c,
-            "SELECT person_id FROM person WHERE rev > ? UNION ALL SELECT person_id FROM merged_person WHERE rev > ?",
-            &[rev; 2],
-        )?,
+        chats,
+        merged: rows::<(BigInt, BigInt), _>(c, "SELECT chat_id, into_id FROM merged_chat WHERE rev > ?", &[at])?,
+        people,
     })
 }
 

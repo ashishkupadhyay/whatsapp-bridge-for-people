@@ -58,6 +58,8 @@ pub(crate) enum Name {
     Verified,
     /// What the person calls themself.
     Push,
+    /// The first name from the phone's contacts, for group previews. Only with a saved name.
+    First,
 }
 
 /// The user's own IDs.
@@ -150,6 +152,7 @@ pub(crate) fn set_name(b: &mut Batch, person: i64, source: Name, name: Option<&s
         Name::Saved => "UPDATE person SET saved_name = ?, rev = ? WHERE person_id = ? AND saved_name IS NOT ?",
         Name::Verified => "UPDATE person SET verified_name = ?, rev = ? WHERE person_id = ? AND verified_name IS NOT ?",
         Name::Push => "UPDATE person SET push_name = ?, rev = ? WHERE person_id = ? AND push_name IS NOT ?",
+        Name::First => "UPDATE person SET first_name = ?, rev = ? WHERE person_id = ? AND first_name IS NOT ?",
     };
     if sql!(b.c, set, name, b.rev, person, name)? > 0 {
         touch_chat_of(b, person)?;
@@ -230,12 +233,14 @@ fn move_number(b: &mut Batch, from: i64, to: i64, pn: Option<&str>) -> Result<()
     sql!(b.c, "UPDATE person_jid SET person_id = ? WHERE jid = ?", to, pn)?;
     sql!(
         b.c,
-        "UPDATE person SET saved_name = coalesce((SELECT saved_name FROM person WHERE person_id = ?), saved_name)
+        "UPDATE person SET (saved_name, first_name) = (
+             SELECT coalesce(f.saved_name, person.saved_name), CASE WHEN f.saved_name IS NULL THEN person.first_name ELSE f.first_name END
+             FROM person AS f WHERE f.person_id = ?)
          WHERE person_id = ?",
         from,
         to,
     )?;
-    sql!(b.c, "UPDATE person SET pn = NULL, saved_name = NULL, rev = ? WHERE person_id = ?", b.rev, from)?;
+    sql!(b.c, "UPDATE person SET pn = NULL, saved_name = NULL, first_name = NULL, rev = ? WHERE person_id = ?", b.rev, from)?;
     touch_chat_of(b, from)
 }
 
@@ -282,8 +287,9 @@ fn merge_people(b: &mut Batch, a: i64, p: i64) -> Result<i64, StoreError> {
     }
     sql!(
         b.c,
-        "UPDATE person SET (lid, pn, saved_name, verified_name, push_name, avatar_id) = (
+        "UPDATE person SET (lid, pn, saved_name, first_name, verified_name, push_name, avatar_id) = (
              SELECT coalesce(person.lid, f.lid), coalesce(person.pn, f.pn), coalesce(person.saved_name, f.saved_name),
+                    CASE WHEN person.saved_name IS NULL THEN f.first_name ELSE person.first_name END,
                     coalesce(person.verified_name, f.verified_name), coalesce(person.push_name, f.push_name),
                     coalesce(person.avatar_id, f.avatar_id)
              FROM person AS f WHERE f.person_id = ?), rev = ?

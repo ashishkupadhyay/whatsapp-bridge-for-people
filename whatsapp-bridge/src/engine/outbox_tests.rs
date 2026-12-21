@@ -1,0 +1,95 @@
+//! Marking read on the PC. The people and messages are made up (SEC-REL-03).
+
+use super::outbox::{self, Reads};
+use super::query::chats::{self, Folder};
+use super::query::messages::{self, Part, Place};
+use crate::engine::ingest::now_ms;
+use crate::engine::ingest::tests::{ANA, BEN, GROUP, ME_PN, message, play, start, text};
+use crate::engine::ingest::Ingest;
+
+/// The chat's ID and where each of its messages is, by WhatsApp's ID.
+pub(super) async fn chat_and_places(ingest: &Ingest, jid: &'static str) -> (i64, Vec<(String, Place)>) {
+    let chats = ingest.store().read(|c| chats::page(c, Folder::Chats, None, 50)).await.expect("read");
+    let chat = chats
+        .iter()
+        .find(|chat| chat.jid.as_deref().or(chat.person.as_ref().and_then(|p| p.jid.as_deref())) == Some(jid))
+        .expect("the chat")
+        .id;
+    let page = ingest.store().read(move |c| messages::page(c, chat, Part::Newest, 50)).await.expect("read");
+    (chat, page.messages.iter().map(|message| (message.row.wa_id.clone(), Place::from(message))).collect())
+}
+
+pub(super) fn place(places: &[(String, Place)], id: &str) -> Place {
+    places.iter().find(|(wa_id, _)| wa_id == id).expect("the message").1
+}
+
+pub(super) async fn mark(ingest: &Ingest, chat: i64, to: Place) -> bool {
+    ingest.write(move |b| outbox::mark_read(b, chat, to)).await.expect("written")
+}
+
+pub(super) async fn due(ingest: &Ingest, at: i64) -> Vec<Reads> {
+    ingest.store().read(move |c| outbox::due_reads(c, at)).await.expect("read")
+}
+
+async fn unread(ingest: &Ingest, chat: i64) -> i64 {
+    ingest.store().read(move |c| chats::by_id(c, chat)).await.expect("read").expect("the chat").unread
+}
+
+fn ids(list: &[&str]) -> Vec<String> {
+    list.iter().map(|&id| id.to_owned()).collect()
+}
+
+pub(super) fn a_group_and_ben() -> Vec<crate::engine::ingest::tests::Step> {
+    vec![
+        message(GROUP, ANA, "G1", 10, text("one")),
+        message(GROUP, BEN, "G2", 11, text("two")),
+        message(GROUP, ANA, "G3", 12, text("three")),
+        message(GROUP, ME_PN, "G4", 13, text("mine")),
+        message(GROUP, BEN, "G5", 14, text("five")),
+        message(BEN, BEN, "B1", 20, text("hi")),
+        message(BEN, BEN, "B2", 21, text("there?")),
+    ]
+}
+
+#[tokio::test]
+async fn reading_on_the_pc_clears_the_count_at_once_and_tells_whatsapp_later() {
+    let (_folder, ingest) = start("outbox-read").await;
+    play(&ingest, &a_group_and_ben()).await;
+    let (group, places) = chat_and_places(&ingest, GROUP).await;
+    assert_eq!(unread(&ingest, group).await, 4);
+
+    assert!(mark(&ingest, group, place(&places, "G3")).await);
+    assert_eq!(unread(&ingest, group).await, 1);
+    let expected = |last: &[&str]| Reads {
+        outbox_id: 0,
+        chat: GROUP.to_owned(),
+        group: true,
+        messages: vec![(Some(ANA.to_owned()), ids(&["G1", "G3"])), (Some(BEN.to_owned()), ids(last))],
+    };
+    let without_id = |mut reads: Vec<Reads>| {
+        reads.iter_mut().for_each(|reads| reads.outbox_id = 0);
+        reads
+    };
+    assert_eq!(without_id(due(&ingest, now_ms()).await), [expected(&["G2"])]);
+
+    // Read further before it went: one entry, from where it was read before.
+    assert!(mark(&ingest, group, place(&places, "G5")).await);
+    assert!(!mark(&ingest, group, place(&places, "G1")).await, "read that far already");
+    assert_eq!(unread(&ingest, group).await, 0);
+    assert_eq!(without_id(due(&ingest, now_ms()).await), [expected(&["G2", "G5"])]);
+
+    let (ben, places) = chat_and_places(&ingest, BEN).await;
+    assert!(mark(&ingest, ben, place(&places, "B2")).await);
+    let due_now = due(&ingest, now_ms()).await;
+    let ben_reads = Reads { outbox_id: 0, chat: BEN.to_owned(), group: false, messages: vec![(None, ids(&["B1", "B2"]))] };
+    assert_eq!(without_id(due(&ingest, now_ms()).await)[1], ben_reads);
+
+    // The group's went; Ben's didn't, and waits.
+    let (sent, failed) = (due_now[0].outbox_id, due_now[1].outbox_id);
+    ingest.write(move |b| outbox::sent(b, sent)).await.expect("written");
+    ingest.write(move |b| outbox::later(b, failed)).await.expect("written");
+    assert!(due(&ingest, now_ms()).await.is_empty());
+    let next = ingest.store().read(outbox::next_due).await.expect("read").expect("one waits");
+    assert!(next > now_ms() + 20_000, "about half a minute");
+    assert_eq!(without_id(due(&ingest, next).await), [ben_reads]);
+}

@@ -1,8 +1,9 @@
 //! The `pe_` exports, without WhatsApp: the network leads nowhere and the data is made up
 //! (SEC-REL-03).
 
+use super::messages::{pe_mark_read, pe_message_changes, pe_message_page, pe_open_chat, pe_thumbnail};
 use super::*;
-use crate::engine::ingest::tests::{ANA, BEN, archive, message, play, text};
+use crate::engine::ingest::tests::{ANA, BEN, ME_PN, archive, contact, joins, message, play, text};
 use crate::engine::session::tests::{Nowhere, nowhere};
 use crate::engine::session::{End, Phase, Status};
 use crate::engine::testing::Folder;
@@ -46,6 +47,11 @@ fn exports_refuse_what_they_cant_use() {
         assert_eq!(pe_reconnect_now(null), WA_ERR_NO_CLIENT);
         assert_eq!(pe_shut_down(null, 1), WA_ERR_NO_CLIENT);
         assert_eq!(pe_forget(null, folder.as_ptr(), 1), WA_ERR_NO_CLIENT);
+        assert_eq!(pe_open_chat(null, 1, 40, 1), WA_ERR_NO_CLIENT);
+        assert_eq!(pe_message_page(null, 1, 1, 0, 0, 40, 1), WA_ERR_NO_CLIENT);
+        assert_eq!(pe_message_changes(null, 1, 0, 0, 0, 1), WA_ERR_NO_CLIENT);
+        assert_eq!(pe_thumbnail(null, 1, 1), WA_ERR_NO_CLIENT);
+        assert_eq!(pe_mark_read(null, 1, 0, 0, 1), WA_ERR_NO_CLIENT);
         pe_destroy(null);
     }
 
@@ -62,11 +68,28 @@ fn exports_refuse_what_they_cant_use() {
             assert_eq!(pe_chat_page(engine, folder, 0, 0, 0, 0, count, 1), WA_ERR_INVALID_ARGUMENT);
         }
         assert_eq!(pe_changes(engine, -1, 1), WA_ERR_INVALID_ARGUMENT);
+        for (chat, count) in [(0, 40), (-1, 40), (1, 0), (1, MAX_PAGE + 1)] {
+            assert_eq!(pe_open_chat(engine, chat, count, 1), WA_ERR_INVALID_ARGUMENT);
+            assert_eq!(pe_message_page(engine, chat, 1, 0, 0, count, 1), WA_ERR_INVALID_ARGUMENT);
+        }
+        for (part, ts_ms, id) in [(0, 0, 0), (3, 0, 0), (1, -1, 0), (2, 0, -1)] {
+            assert_eq!(pe_message_page(engine, 1, part, ts_ms, id, 40, 1), WA_ERR_INVALID_ARGUMENT);
+        }
+        for (chat, ts_ms, id, rev) in [(0, 0, 0, 0), (1, -1, 0, 0), (1, 0, -1, 0), (1, 0, 0, -1)] {
+            assert_eq!(pe_message_changes(engine, chat, ts_ms, id, rev, 1), WA_ERR_INVALID_ARGUMENT);
+            assert_eq!(pe_mark_read(engine, chat, ts_ms, id.min(rev), 1), WA_ERR_INVALID_ARGUMENT);
+        }
+        assert_eq!(pe_thumbnail(engine, 0, 1), WA_ERR_INVALID_ARGUMENT);
         // Not started yet.
         assert_eq!(pe_chat_page(engine, 1, 0, 0, 0, 0, 50, 1), WA_ERR_NO_CLIENT);
         assert_eq!(pe_changes(engine, 0, 1), WA_ERR_NO_CLIENT);
         assert_eq!(pe_unread(engine, 1), WA_ERR_NO_CLIENT);
         assert_eq!(pe_reconnect_now(engine), WA_ERR_NO_CLIENT);
+        assert_eq!(pe_open_chat(engine, 1, 40, 1), WA_ERR_NO_CLIENT);
+        assert_eq!(pe_message_page(engine, 1, 1, 0, 0, 40, 1), WA_ERR_NO_CLIENT);
+        assert_eq!(pe_message_changes(engine, 1, 0, 0, 0, 1), WA_ERR_NO_CLIENT);
+        assert_eq!(pe_thumbnail(engine, 1, 1), WA_ERR_NO_CLIENT);
+        assert_eq!(pe_mark_read(engine, 1, 0, 0, 1), WA_ERR_NO_CLIENT);
     }
     // Stopping what never ran is fine.
     assert_eq!(ask(|request| unsafe { pe_shut_down(engine, request) }), Value::Null);
@@ -133,8 +156,13 @@ fn an_engine_reads_what_was_stored_and_what_changed() {
 
     assert_eq!(unsafe { pe_forget(raw, path.as_ptr(), 1) }, WA_ERR_BUSY, "not while it runs");
 
+    let chat = ana["id"].as_i64().expect("id");
+    open_a_chat(engine, raw, chat);
+
     assert_eq!(ask(|request| unsafe { pe_shut_down(raw, request) }), Value::Null);
     assert_eq!(unsafe { pe_unread(raw, 1) }, WA_ERR_NO_CLIENT, "stopped");
+    assert_eq!(unsafe { pe_open_chat(raw, chat, 40, 1) }, WA_ERR_NO_CLIENT, "stopped");
+    assert_eq!(unsafe { pe_mark_read(raw, chat, 0, 0, 1) }, WA_ERR_NO_CLIENT, "stopped");
 
     // The phone removed this device: its files go, and only they.
     let other = folder.0.join("notes.txt");
@@ -143,6 +171,70 @@ fn an_engine_reads_what_was_stored_and_what_changed() {
     let left: Vec<_> = std::fs::read_dir(&folder.0).expect("folder").map(|entry| entry.expect("entry").file_name()).collect();
     assert_eq!(left, ["notes.txt"]);
     unsafe { pe_destroy(raw) };
+}
+
+/// Ana's chat holds A1 and A2: open it, page back, follow changes and mark it read.
+fn open_a_chat(engine: &Engine, raw: *mut c_void, chat: i64) {
+    let ingest = engine.slot.lock_or_recover().running().expect("running").session.ingest().clone();
+    let opened = ask(|request| unsafe { pe_open_chat(raw, chat, 1, request) });
+    let rev = opened["rev"].as_i64().expect("rev");
+    assert_eq!((&opened["unread"], &opened["more"], &opened["movedTo"]), (&2.into(), &true.into(), &Value::Null));
+    assert_eq!((&opened["read"]["tsMs"], &opened["members"]), (&0.into(), &Value::Array(Vec::new())));
+    let newest = &opened["messages"][0];
+    assert_eq!((&newest["waId"], &newest["text"], &newest["sender"]["jid"]), (&"A2".into(), &"again".into(), &ANA.into()));
+    let (at, id) = (newest["tsMs"].as_i64().expect("time"), newest["id"].as_i64().expect("id"));
+    let older = ask(|request| unsafe { pe_message_page(raw, chat, 1, at, id, 40, request) });
+    assert_eq!((&older["messages"][0]["waId"], &older["more"]), (&"A1".into(), &false.into()));
+    let again = ask(|request| unsafe { pe_message_page(raw, chat, 2, at, id, 40, request) });
+    assert_eq!(again["messages"].as_array().map(Vec::len), Some(1));
+    let none = ask(|request| unsafe { pe_thumbnail(raw, id, request) });
+    assert_eq!(none["data"], Value::Null);
+
+    engine.runtime.block_on(play(&ingest, &[message(ANA, ANA, "A3", 40, text("new")), contact(ANA, "Ana", None)]));
+    let changes = ask(|request| unsafe { pe_message_changes(raw, chat, at, id, rev, request) });
+    assert!(changes["rev"].as_i64().expect("rev") > rev);
+    assert_eq!((&changes["messages"][0]["waId"], &changes["count"]), (&"A3".into(), &2.into()));
+    assert_eq!((&changes["gone"], &changes["movedTo"]), (&Value::Array(Vec::new()), &Value::Null));
+    let sender = changes["messages"][0]["sender"].clone();
+    assert_eq!((&sender["name"], &sender["firstName"]), (&"Ana".into(), &"Ana".into()));
+    assert_eq!(changes["people"], Value::Array(vec![sender["id"].clone()]));
+
+    let a3 = &changes["messages"][0];
+    let (at, id) = (a3["tsMs"].as_i64().expect("time"), a3["id"].as_i64().expect("id"));
+    assert_eq!(ask(|request| unsafe { pe_mark_read(raw, chat, at, id, request) })["marked"], true);
+    assert_eq!(ask(|request| unsafe { pe_mark_read(raw, chat, at, id, request) })["marked"], false, "already");
+    let opened = ask(|request| unsafe { pe_open_chat(raw, chat, 40, request) });
+    assert_eq!((&opened["unread"], &opened["read"]["id"]), (&0.into(), &id.into()));
+    let missing = ask(|request| unsafe { pe_open_chat(raw, i64::MAX, 40, request) });
+    assert_eq!(missing, Value::Null, "no such chat");
+}
+
+#[test]
+fn a_notice_names_people_and_a_thumbnail_comes_as_base64() {
+    let named = rows_of_notice();
+    assert_eq!(named["details"]["type"], "add");
+    let people = named["named"].as_array().expect("people");
+    assert_eq!((people.len(), &people[1]["name"]), (2, &"Ben Ito".into()));
+    let thumbnail: Value = serde_json::from_str(&message_rows::thumbnail(Some(&[1, 2, 3]))).expect("JSON");
+    assert_eq!(thumbnail["data"], "AQID");
+}
+
+/// A group notice as the app gets it: Ana added the user and Ben.
+fn rows_of_notice() -> Value {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+    runtime.block_on(async {
+        let (_folder, ingest) = crate::engine::ingest::tests::start("ffi-notice-store").await;
+        play(&ingest, &[contact(BEN, "Ben Ito", None), joins("N1", &[ME_PN, BEN], 10)]).await;
+        let page = ingest.store().read(|c| {
+            let chat = crate::engine::testing::number(c, "SELECT chat_id FROM chat WHERE kind = 1")?;
+            let page = crate::engine::query::messages::page(c, chat, crate::engine::query::messages::Part::Newest, 10)?;
+            let named = crate::engine::query::messages::notice_people(c, &page.messages)?;
+            Ok(message_rows::page(0, &page, &named))
+        });
+        let page: Value = serde_json::from_str(&page.await.expect("read")).expect("JSON");
+        assert_eq!(page["messages"].as_array().map(Vec::len), Some(1), "{page}");
+        page["messages"][0].clone()
+    })
 }
 
 #[test]
