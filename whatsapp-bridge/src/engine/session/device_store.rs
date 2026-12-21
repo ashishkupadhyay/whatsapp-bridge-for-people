@@ -113,7 +113,7 @@ fn with_ending(path: &Path, ending: &str) -> PathBuf {
 mod tests {
     use super::*;
     use crate::engine::testing::{Folder, confirm, kill_folder, number, run_and_kill};
-    use std::time::Duration;
+    use std::time::Instant;
     use whatsapp_rust::store::traits::AppSyncStore;
 
     const ROWS: i64 = 20_000;
@@ -200,13 +200,20 @@ mod tests {
 
     #[tokio::test]
     async fn killed_while_encrypting_nothing_is_lost() {
+        // The kills are spread over the time it takes, which depends on what else the PC does.
+        let folder = Folder::new("device-store-unharmed");
+        old_database(&folder).await;
+        let key = folder.key().expect("key");
+        let start = Instant::now();
+        encrypt(&folder.device_database(), &key).expect("encrypted");
+        let takes = start.elapsed();
         let mut halfway = 0;
         for round in 0..20 {
             let folder = Folder::new(&format!("device-store-kill-{round}"));
             old_database(&folder).await;
             let path = folder.device_database();
             let app = "engine::session::device_store::tests::kill_target";
-            run_and_kill(app, &folder, Duration::from_millis(round * 10)).expect("the app began");
+            run_and_kill(app, &folder, takes * round / 20).expect("the app began");
             halfway += i32::from(with_ending(&path, "-encrypted").exists());
             encrypt(&path, &folder.key().expect("key")).expect("after the kill");
             check(&folder);

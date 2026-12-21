@@ -1851,6 +1851,7 @@ dependencies = [
  "cc",
  "diesel",
  "libsqlite3-sys",
+ "log",
  "serde",
  "serde_json",
  "tokio",

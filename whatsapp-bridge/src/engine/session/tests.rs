@@ -21,7 +21,7 @@ use whatsapp_rust::{Jid, WAPatchName, anyhow, async_channel, async_trait, chrono
 
 /// No network. Counts how often someone tried.
 #[derive(Clone, Default)]
-struct Nowhere(Arc<AtomicUsize>);
+pub(super) struct Nowhere(Arc<AtomicUsize>);
 
 #[async_trait]
 impl TransportFactory for Nowhere {
@@ -40,7 +40,7 @@ impl HttpClient for Nowhere {
     }
 }
 
-async fn start(folder: &Folder, network: &Nowhere) -> Session {
+pub(super) async fn start(folder: &Folder, network: &Nowhere) -> Session {
     let network = Network { sockets: network.clone(), http: network.clone() };
     Session::start(&folder.0, ENTROPY, network).await.expect("starts")
 }
@@ -198,6 +198,27 @@ async fn what_is_missing_is_asked_for_until_it_came() {
     assert_eq!((collections, asked.len()), (2, 4), "{asked:?}");
 }
 
+#[tokio::test]
+async fn a_collection_that_never_came_is_asked_for() {
+    let folder = Folder::new("session-never-came");
+    let library = device_store::open(&folder.device_database(), folder.key().expect("key")).await.expect("library");
+    let ingest = Ingest::new(Arc::new(folder.open()));
+    let came = async |collection: &'static str| {
+        library.set_version(collection, HashState { version: 3, ..Default::default() }).await.expect("saved");
+        let page = AppStateApplied::builder().collection(collection.into()).from(0).version(3).build();
+        ingest.write(move |b| app_state::page_applied(b, &page)).await.expect("stored");
+    };
+    // Before the critical ones are there the others haven't been asked for yet.
+    came("regular").await;
+    compare(&ingest, &library).await.expect("compared");
+    assert!(ingest.store().read(app_state::behind).await.expect("read").is_empty());
+    // As on Ashish's PC: everything but one.
+    for collection in ["critical_block", "critical_unblock_low", "regular_high"] {
+        came(collection).await;
+    }
+    compare(&ingest, &library).await.expect("compared");
+    assert_eq!(ingest.store().read(app_state::behind).await.expect("read"), ["regular_low"]);
+}
 /// Not a test of its own: the app that `killed_while_changes_come_every_one_is_known` kills.
 #[tokio::test]
 #[ignore = "started by killed_while_changes_come_every_one_is_known"]

@@ -1,0 +1,188 @@
+//! The chat list, and what changed since the app last looked.
+
+use super::{MAX_ROWS, Person, PersonColumns, person};
+use crate::engine::store::StoreError;
+use crate::engine::store::sql::{row, rows};
+use diesel::Queryable;
+use diesel::sql_types::{BigInt, Bool, Nullable, Text};
+use diesel::sqlite::SqliteConnection;
+
+/// Where a chat is shown: `chat.folder`.
+#[derive(Clone, Copy)]
+pub(crate) enum Folder {
+    Chats = 1,
+    Archived = 2,
+    Locked = 3,
+}
+
+#[derive(Clone, PartialEq, Eq, Queryable)]
+#[cfg_attr(test, derive(Debug))]
+pub(crate) struct Chat {
+    pub(crate) id: i64,
+    /// 0 person, 1 group, 2 broadcast list.
+    pub(crate) kind: i64,
+    /// A `Folder`, or 0: not shown any more.
+    pub(crate) folder: i64,
+    pub(crate) pinned_ts_ms: i64,
+    /// The preview's time; without one, the last time something happened.
+    pub(crate) last_ts_ms: i64,
+    /// The chat's own ID. `None`: `person` has it.
+    pub(crate) jid: Option<String>,
+    pub(crate) title: Option<String>,
+    pub(crate) avatar_id: Option<String>,
+    pub(crate) unread: i64,
+    pub(crate) marked_unread: bool,
+    /// 0 not muted, -1 for good.
+    pub(crate) muted_until_ms: i64,
+    pub(crate) ephemeral_expiry_s: i64,
+    /// The phone has nothing older than what the store has (REL-SYNC-06).
+    pub(crate) history_complete: bool,
+    /// The other person in a chat of two.
+    pub(crate) person: Option<Person>,
+    pub(crate) preview: Option<Preview>,
+}
+type ChatColumns = (
+    BigInt,
+    BigInt,
+    BigInt,
+    BigInt,
+    BigInt,
+    Nullable<Text>,
+    Nullable<Text>,
+    Nullable<Text>,
+    BigInt,
+    Bool,
+    BigInt,
+    BigInt,
+    Bool,
+    Nullable<PersonColumns>,
+    Nullable<PreviewColumns>,
+);
+
+/// The newest message, as far as a row of the list shows it. The app puts it into words.
+#[derive(Clone, PartialEq, Eq, Queryable)]
+#[cfg_attr(test, derive(Debug))]
+pub(crate) struct Preview {
+    pub(crate) msg_id: i64,
+    /// `ingest::content::Kind`.
+    pub(crate) kind: i64,
+    /// The beginning of the text or caption.
+    pub(crate) text: Option<String>,
+    pub(crate) file_name: Option<String>,
+    pub(crate) duration_ms: Option<i64>,
+    pub(crate) revoked: bool,
+    pub(crate) ack: i64,
+    pub(crate) send_error: Option<i64>,
+    pub(crate) sender: Person,
+}
+type PreviewColumns =
+    (BigInt, BigInt, Nullable<Text>, Nullable<Text>, Nullable<BigInt>, Bool, BigInt, Nullable<BigInt>, PersonColumns);
+
+/// A row's position in its folder, to read on from there.
+#[derive(Clone, Copy)]
+pub(crate) struct Place {
+    pub(crate) pinned_ts_ms: i64,
+    pub(crate) last_ts_ms: i64,
+    pub(crate) id: i64,
+}
+
+impl From<&Chat> for Place {
+    fn from(chat: &Chat) -> Self {
+        Self { pinned_ts_ms: chat.pinned_ts_ms, last_ts_ms: chat.last_ts_ms, id: chat.id }
+    }
+}
+
+fn select(rest: &str) -> String {
+    format!(
+        "SELECT c.chat_id, c.kind, c.folder, c.pinned_ts_ms, c.last_ts_ms, c.jid, c.title,
+                coalesce(c.avatar_id, p.avatar_id), c.unread, c.marked_unread, c.muted_until_ms, c.ephemeral_expiry_s,
+                c.history_complete, {},
+                m.msg_id, m.kind, substr(coalesce(m.text, m.caption), 1, 300), f.file_name, f.duration_ms, m.revoked,
+                m.ack, m.send_error, {}
+         FROM chat AS c
+         LEFT JOIN person AS p ON p.person_id = c.person_id
+         LEFT JOIN message AS m ON m.msg_id = c.last_msg_id
+         LEFT JOIN media AS f ON f.msg_id = c.last_msg_id
+         LEFT JOIN person AS s ON s.person_id = m.sender_key
+         {rest}",
+        person("p.person_id", "p"),
+        person("m.sender_key", "s"),
+    )
+}
+
+pub(super) fn page_sql() -> String {
+    select(
+        "WHERE c.folder = ? AND (c.pinned_ts_ms, c.last_ts_ms, c.chat_id) < (?, ?, ?)
+         ORDER BY c.pinned_ts_ms DESC, c.last_ts_ms DESC, c.chat_id DESC LIMIT ?",
+    )
+}
+
+/// The next chats of a folder, pinned ones first, then the newest. From the top without `after`.
+pub(crate) fn page(
+    c: &mut SqliteConnection,
+    folder: Folder,
+    after: Option<Place>,
+    count: i64,
+) -> Result<Vec<Chat>, StoreError> {
+    let top = Place { pinned_ts_ms: i64::MAX, last_ts_ms: i64::MAX, id: i64::MAX };
+    let Place { pinned_ts_ms, last_ts_ms, id } = after.unwrap_or(top);
+    let values = [folder as i64, pinned_ts_ms, last_ts_ms, id, count.clamp(0, MAX_ROWS)].map(Into::into);
+    rows::<ChatColumns, _>(c, &page_sql(), &values)
+}
+
+/// The chat with this ID, also if it is one that became part of another chat since.
+pub(crate) fn by_id(c: &mut SqliteConnection, id: i64) -> Result<Option<Chat>, StoreError> {
+    let sql = select("WHERE c.chat_id = coalesce((SELECT into_id FROM merged_chat WHERE chat_id = ?), ?)");
+    Ok(rows::<ChatColumns, _>(c, &sql, &[id.into(), id.into()])?.into_iter().next())
+}
+
+#[cfg_attr(test, derive(Debug))]
+pub(crate) struct Changes {
+    /// Ask for what comes after this one the next time.
+    pub(crate) rev: i64,
+    /// Chats with any change, in their messages too. With folder 0 they leave the list.
+    pub(crate) chats: Vec<Chat>,
+    /// Chats that became part of another one: (the one that is gone, the other one).
+    pub(crate) merged: Vec<(i64, i64)>,
+    /// People with another name or picture, and those who became one with somebody and are gone.
+    /// Messages in any chat can show them.
+    pub(crate) people: Vec<i64>,
+}
+
+/// Everything that changed after `rev`.
+pub(crate) fn changes(c: &mut SqliteConnection, rev: i64) -> Result<Changes, StoreError> {
+    let rev = rev.into();
+    Ok(Changes {
+        rev: self::rev(c)?,
+        // The person in the preview can have a new name.
+        chats: rows::<ChatColumns, _>(c, &select("WHERE c.rev > ? OR p.rev > ? OR s.rev > ?"), &[rev; 3])?,
+        merged: rows::<(BigInt, BigInt), _>(c, "SELECT chat_id, into_id FROM merged_chat WHERE rev > ?", &[rev])?,
+        people: rows::<BigInt, _>(
+            c,
+            "SELECT person_id FROM person WHERE rev > ? UNION ALL SELECT person_id FROM merged_person WHERE rev > ?",
+            &[rev; 2],
+        )?,
+    })
+}
+
+/// The newest revision, to read changes from after the first page.
+pub(crate) fn rev(c: &mut SqliteConnection) -> Result<i64, StoreError> {
+    Ok(row!(c, BigInt, "SELECT value - 1 FROM meta WHERE key = 'next_rev'")?.unwrap_or_default())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Queryable)]
+#[cfg_attr(test, derive(Debug))]
+pub(crate) struct Unread {
+    /// For the badge (UX-NOTIF-12).
+    pub(crate) chats: i64,
+    pub(crate) messages: i64,
+}
+
+pub(super) const UNREAD_SQL: &str = "SELECT count(*), coalesce(sum(unread), 0) FROM chat
+    WHERE folder = 1 AND (unread > 0 OR marked_unread = 1) AND muted_until_ms <> -1 AND muted_until_ms <= ?";
+
+/// What is unread in the chat list. Muted and archived chats don't count.
+pub(crate) fn unread(c: &mut SqliteConnection, now_ms: i64) -> Result<Unread, StoreError> {
+    let total = rows::<(BigInt, BigInt), _>(c, UNREAD_SQL, &[now_ms.into()])?.into_iter().next();
+    Ok(total.unwrap_or(Unread { chats: 0, messages: 0 }))
+}

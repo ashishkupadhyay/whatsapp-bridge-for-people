@@ -87,6 +87,7 @@ pub(crate) fn apply(b: &mut Batch, arrival: &Arrival, content: Content) -> Resul
             if stored.deleted {
                 return Ok(());
             }
+            b.touch(arrival.chat);
             if stored.waits_for_message() {
                 fill(b, stored, &Arrival { wa_id: &parent_id, ..*arrival }, &body, OF_THE_CHANGE)?;
             }

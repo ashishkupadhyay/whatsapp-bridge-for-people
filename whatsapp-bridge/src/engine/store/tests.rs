@@ -149,7 +149,7 @@ async fn the_lists_read_from_their_index_without_sorting() {
     for (index, sql) in [
         (
             "chat_list",
-            "SELECT chat_id FROM chat WHERE archived = 0 AND (pinned_ts_ms, last_ts_ms, chat_id) < (9, 9, 9)
+            "SELECT chat_id FROM chat WHERE folder = 1 AND (pinned_ts_ms, last_ts_ms, chat_id) < (9, 9, 9)
              ORDER BY pinned_ts_ms DESC, last_ts_ms DESC, chat_id DESC LIMIT 50",
         ),
         (

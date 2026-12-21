@@ -93,17 +93,28 @@ impl<'c> Batch<'c> {
              ORDER BY ts_ms DESC, msg_id DESC LIMIT 1",
             chat,
         )?;
+        // Without a message only groups are shown, and chats the user did something to: they must have
+        // been in the list on the phone. In a first sync most chats have nothing but the notice that
+        // messages are encrypted (UX-CHAT-47).
         sql!(
             self.c,
-            "UPDATE chat SET last_msg_id = ?, last_ts_ms = coalesce(?, last_phone_ts_ms), rev = ?,
+            "UPDATE chat SET last_msg_id = ?, rev = ?,
+                 last_ts_ms = coalesce(?, nullif(last_phone_ts_ms, 0), (
+                     SELECT n.ts_ms FROM message AS n WHERE n.chat_id = chat.chat_id AND n.kind = 16
+                     ORDER BY n.ts_ms DESC LIMIT 1), 0),
+                 folder = CASE
+                     WHEN ? IS NULL AND (deleted_ms > 0 OR (kind = 0 AND cleared_before_ms = 0
+                         AND NOT (pinned_ts_ms OR archived OR locked OR marked_unread))) THEN 0
+                     WHEN locked THEN 3 WHEN archived THEN 2 ELSE 1 END,
                  unread = unread_older + (
                      SELECT count(*) FROM message AS m
                      WHERE m.chat_id = chat.chat_id AND (m.ts_ms, m.msg_id) > (chat.read_ts_ms, chat.read_msg_id)
                        AND m.sender_key <> 0 AND m.kind NOT IN (0, 16) AND m.deleted_for_me = 0)
              WHERE chat_id = ?",
             newest.map(|(id, _)| id),
-            newest.map(|(_, ts)| ts),
             self.rev,
+            newest.map(|(_, ts)| ts),
+            newest.map(|(id, _)| id),
             chat,
         )?;
         Ok(())

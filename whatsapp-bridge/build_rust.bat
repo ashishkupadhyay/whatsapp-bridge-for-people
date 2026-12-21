@@ -8,6 +8,8 @@ rem Visual Studio Insiders/Preview installs are found too).
 rem Extra arguments are passed to cargo, for example: build_rust.bat --locked
 rem "build_rust.bat recorder" builds the bridge with the fixture recorder instead
 rem (plan-09 A3), into target\recorder. Only Debug builds of People use that one.
+rem "build_rust.bat first-connection" builds the program that tries the new core with
+rem a real account (tools\engine\Start-FirstConnection.ps1), into target\engine.
 setlocal
 cd /d "%~dp0"
 
@@ -36,9 +38,14 @@ call "%VCVARS%" >nul || exit /b 1
 
 :build
 if /i "%~1"=="recorder" goto recorder
+if /i "%~1"=="first-connection" goto first_connection
 cargo build --release %*
 exit /b %errorlevel%
 
 :recorder
 cargo build --profile recorder --features fixture-recorder
+exit /b %errorlevel%
+
+:first_connection
+cargo test --lib --no-run --offline --profile recorder --features engine --target-dir target\engine
 exit /b %errorlevel%

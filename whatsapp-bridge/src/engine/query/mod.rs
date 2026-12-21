@@ -1,0 +1,39 @@
+//! What the app reads from the store. Every function runs inside `Store::read`, so all it returns is
+//! from one moment, and returns only what a view needs (ARCH-DATA-08). Pages go by the last row the
+//! app has, never by a row number (ARCH-DATA-09).
+//!
+//! How the app stays up to date: it keeps the revision of its last read. When the store has a newer
+//! one it asks `chats::changes` what is different since then, replaces those rows, and reads its open
+//! chat again if that is one of them (REL-INGEST-06).
+
+pub(crate) mod chats;
+pub(crate) mod messages;
+#[cfg(test)]
+mod tests;
+
+use diesel::Queryable;
+use diesel::sql_types::{BigInt, Bool, Nullable, Text};
+
+/// Rows the app asks for at once, at most.
+const MAX_ROWS: i64 = 500;
+
+#[derive(Clone, PartialEq, Eq, Queryable)]
+#[cfg_attr(test, derive(Debug))]
+pub(crate) struct Person {
+    /// 0 is the user.
+    pub(crate) id: i64,
+    /// The phone number's ID, or the LID while the number isn't known.
+    pub(crate) jid: Option<String>,
+    pub(crate) name: Option<String>,
+    /// The name is from the phone's contacts. Another one was chosen by the person (ADR-006).
+    pub(crate) saved: bool,
+}
+type PersonColumns = (BigInt, Nullable<Text>, Nullable<Text>, Bool);
+
+/// The columns of a `Person`: `id` is where the ID comes from, `p` the joined `person` row.
+fn person(id: &str, p: &str) -> String {
+    format!(
+        "{id}, coalesce({p}.pn, {p}.lid), coalesce({p}.saved_name, {p}.verified_name, {p}.push_name),
+         {p}.saved_name IS NOT NULL"
+    )
+}

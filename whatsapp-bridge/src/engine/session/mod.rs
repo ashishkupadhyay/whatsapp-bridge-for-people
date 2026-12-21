@@ -7,6 +7,8 @@ mod recover;
 mod status;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod trial;
 
 use super::ingest::{Hook, Ingest};
 use super::store::{Key, Store, StoreError};
@@ -26,6 +28,7 @@ use whatsapp_rust::wacore::iq::abprops::web::{
 };
 use whatsapp_rust::wacore::store::device::{DevicePropsOverride, default_history_sync_config};
 use whatsapp_rust::waproto::whatsapp::device_props::{HistorySyncConfig, PlatformType};
+use whatsapp_rust::PresencePolicy;
 
 /// The files of an account, in its folder.
 pub(crate) const DATABASE: &str = "whatsapp_data.db";
@@ -115,6 +118,9 @@ impl Session {
             .with_http_client(network.http)
             .with_device_props(device_props())
             .with_watched_ab_props([DEFAULT_MEDIA_LIMIT_MB, DEFAULT_VIDEO_LIMIT_MB, DEFAULT_AUDIO_LIMIT_MB])
+            // A PC that is on doesn't mean that the user is there. The app will say when they are
+            // (SEC-PRIV-02); on its own the library would show them as online all the time.
+            .with_presence_policy(PresencePolicy::Manual)
             .with_inbound_durability_hook(Hook(ingest.clone()))
             .with_event_handler(inbox)
             .with_event_handler(ConnectionEvents { status: send_status, signals: signals.clone() })

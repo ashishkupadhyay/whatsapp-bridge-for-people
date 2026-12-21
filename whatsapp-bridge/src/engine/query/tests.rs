@@ -1,0 +1,317 @@
+//! Reading what the ingest stored. The people and messages are made up (SEC-REL-03).
+
+use super::chats::{self, Chat, Folder};
+use super::messages::{self, Message, Part, Place};
+use crate::engine::ingest::Ingest;
+use crate::engine::ingest::tests::{
+    ANA, ANA_LID, BEN, GROUP, ME_PN, Step, a_day, archive, clear, contact, delete_chat, joins, mark_read, message, mute,
+    one, pin, play, shuffled, start, text,
+};
+use crate::engine::store::StoreError;
+use diesel::QueryableByName;
+use diesel::prelude::*;
+use diesel::sql_types::Text;
+use std::collections::BTreeMap;
+
+async fn read<T: Send + 'static>(
+    ingest: &Ingest,
+    work: impl FnOnce(&mut SqliteConnection) -> Result<T, StoreError> + Send + 'static,
+) -> T {
+    ingest.store().read(work).await.expect("read")
+}
+
+async fn folder(ingest: &Ingest, folder: Folder) -> Vec<Chat> {
+    read(ingest, move |c| chats::page(c, folder, None, 500)).await
+}
+
+async fn newest(ingest: &Ingest, chat: i64) -> Vec<Message> {
+    read(ingest, move |c| messages::page(c, chat, Part::Newest, 500)).await.messages
+}
+
+/// The unread chats and messages, 1000 seconds after 1970.
+async fn unread(ingest: &Ingest) -> (i64, i64) {
+    let total = read(ingest, |c| chats::unread(c, 1_000_000)).await;
+    (total.chats, total.messages)
+}
+
+/// What to call a chat in a test: its ID or that of the person.
+fn who(chat: &Chat) -> &str {
+    chat.jid.as_deref().or(chat.person.as_ref().and_then(|person| person.jid.as_deref())).expect("an ID")
+}
+
+fn names(chats: &[Chat]) -> Vec<&str> {
+    chats.iter().map(who).collect()
+}
+
+/// The app as it is planned: it reads everything once, and then only what `changes` names.
+struct App {
+    rev: i64,
+    chats: BTreeMap<i64, Chat>,
+    open: BTreeMap<i64, Vec<Message>>,
+}
+
+impl App {
+    async fn start(ingest: &Ingest) -> Self {
+        let mut app =
+            Self { rev: read(ingest, chats::rev).await, chats: BTreeMap::new(), open: BTreeMap::new() };
+        for place in [Folder::Chats, Folder::Archived, Folder::Locked] {
+            app.chats.extend(folder(ingest, place).await.into_iter().map(|chat| (chat.id, chat)));
+        }
+        for &chat in app.chats.keys() {
+            app.open.insert(chat, newest(ingest, chat).await);
+        }
+        app
+    }
+
+    async fn update(&mut self, ingest: &Ingest) {
+        let rev = self.rev;
+        let changes = read(ingest, move |c| chats::changes(c, rev)).await;
+        self.rev = changes.rev;
+        for (gone, _) in changes.merged {
+            self.chats.remove(&gone);
+            self.open.remove(&gone);
+        }
+        let shows = |messages: &[Message]| {
+            messages.iter().any(|message| {
+                let quoted = message.quote.iter().filter_map(|quote| quote.sender.as_ref());
+                let reacted = message.reactions.iter().map(|reaction| &reaction.sender);
+                [&message.sender].into_iter().chain(quoted).chain(reacted).any(|one| changes.people.contains(&one.id))
+            })
+        };
+        let mut read_again: Vec<i64> =
+            self.open.iter().filter(|(_, messages)| shows(messages)).map(|(&chat, _)| chat).collect();
+        for chat in changes.chats {
+            if chat.folder == 0 {
+                self.chats.remove(&chat.id);
+                self.open.remove(&chat.id);
+                read_again.retain(|&id| id != chat.id);
+            } else {
+                read_again.push(chat.id);
+                self.chats.insert(chat.id, chat);
+            }
+        }
+        for chat in read_again {
+            self.open.insert(chat, newest(ingest, chat).await);
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_app_that_reads_only_changes_shows_the_same_as_a_new_one() {
+    for round in 0..60 {
+        let mut steps = a_day();
+        // Things that move a chat between folders, rename people and take messages away.
+        steps.extend([
+            archive(BEN, true, 400),
+            contact(BEN, "Ben", None),
+            joins("N1", &[ME_PN, ANA, BEN], 290),
+            mark_read(ANA, true, 160, 401),
+            mute(GROUP, -1, 402),
+            clear(GROUP, 301, true, 403),
+            delete_chat(BEN, 200, 404),
+            message(BEN, BEN, "B9", 500, text("back again")),
+        ]);
+        let steps = if round == 0 { steps } else { shuffled(steps, round) };
+        let (_folder, ingest) = start(&format!("changes-{round}")).await;
+        let mut app = App::start(&ingest).await;
+        for some in steps.chunks(1 + round as usize % 3) {
+            play(&ingest, some).await;
+            app.update(&ingest).await;
+            let fresh = App::start(&ingest).await;
+            assert_eq!(app.rev, fresh.rev);
+            assert_eq!(app.chats, fresh.chats, "round {round}");
+            for (chat, messages) in &fresh.open {
+                assert_eq!(app.open.get(chat), Some(messages), "round {round}");
+            }
+            assert_eq!(app.open.len(), fresh.open.len());
+        }
+        assert_eq!(app.chats.len(), 3);
+    }
+}
+
+#[tokio::test]
+async fn the_chat_list_has_only_what_there_is_to_show() {
+    let (_folder, ingest) = start("folders").await;
+    const PINNED: &str = "493333@s.whatsapp.net";
+    const ARCHIVED: &str = "494444@s.whatsapp.net";
+    const CLEARED: &str = "495555@s.whatsapp.net";
+    const DELETED: &str = "496666@s.whatsapp.net";
+    const EMPTY: &str = "498888@s.whatsapp.net";
+    const NOBODY: &str = "497777@s.whatsapp.net";
+    let mut steps = vec![
+        message(ANA, ANA, "A1", 10, text("hello")),
+        message(BEN, BEN, "B1", 20, text("newer")),
+        // A new group, with nothing but the notice that the user was added.
+        joins("N1", &[ME_PN, ANA], 15),
+        pin(PINNED, true, 5),
+        message(ARCHIVED, ARCHIVED, "C1", 30, text("away")),
+        archive(ARCHIVED, true, 31),
+        message(CLEARED, CLEARED, "D1", 12, text("old")),
+        clear(CLEARED, 12, true, 13),
+        message(DELETED, DELETED, "E1", 12, text("old")),
+        delete_chat(DELETED, 12, 13),
+        archive(EMPTY, true, 14),
+        mark_read(NOBODY, true, 0, 14),
+    ];
+    for round in 0..10 {
+        let (_folder, ingest) = start(&format!("folders-{round}")).await;
+        play(&ingest, &steps).await;
+        assert_eq!(names(&folder(&ingest, Folder::Chats).await), [PINNED, BEN, GROUP, ANA, CLEARED], "round {round}");
+        assert_eq!(names(&folder(&ingest, Folder::Archived).await), [ARCHIVED, EMPTY]);
+        steps = shuffled(steps, round + 1);
+    }
+
+    play(&ingest, &steps).await;
+    assert_eq!(unread(&ingest).await, (2, 2), "not the archived one, and not the one that isn't shown");
+    play(&ingest, &[mute(ANA, 1_000_001, 40)]).await;
+    assert_eq!(unread(&ingest).await, (1, 1));
+    play(&ingest, &[mute(ANA, 1_000_000, 41), mute(BEN, -1, 41)]).await;
+    assert_eq!(unread(&ingest).await, (1, 1), "over for Ana, for good for Ben");
+    play(&ingest, &[mark_read(ANA, true, 10, 42), mark_read(ANA, false, 10, 43)]).await;
+    assert_eq!(unread(&ingest).await, (1, 0), "marked as unread");
+    play(&ingest, &[message(DELETED, DELETED, "E2", 50, text("new"))]).await;
+    assert_eq!(names(&folder(&ingest, Folder::Chats).await)[..2], [PINNED, DELETED], "back with a new message");
+}
+
+#[tokio::test]
+async fn chats_and_messages_come_in_pages_without_gaps_or_repeats() {
+    let (_folder, ingest) = start("pages").await;
+    // Three to a second, so that the pages end between messages of the same time.
+    let many = |chat: &str, count: i64| -> Vec<Step> {
+        (0..count).map(|n| message(chat, chat, &format!("{chat}{n}"), 100 + n / 3, text(&n.to_string()))).collect()
+    };
+    play(&ingest, &many(ANA, 100)).await;
+    for n in 0..70 {
+        play(&ingest, &many(&format!("49{n:04}@s.whatsapp.net"), 1 + n % 4)).await;
+    }
+
+    let (mut all, mut after) = (Vec::new(), None);
+    loop {
+        let page = read(&ingest, move |c| chats::page(c, Folder::Chats, after, 9)).await;
+        let Some(last) = page.last() else { break };
+        after = Some(last.into());
+        all.extend(page);
+    }
+    assert_eq!(all, folder(&ingest, Folder::Chats).await);
+    assert_eq!(all.len(), 71);
+
+    let chat = all.iter().find(|chat| who(chat) == ANA).expect("Ana's chat").id;
+    let expected = newest(&ingest, chat).await;
+    let mut shown = Vec::new();
+    let mut part = Part::Newest;
+    loop {
+        let page = read(&ingest, move |c| messages::page(c, chat, part, 7)).await;
+        let first = page.messages.first().expect("not empty").into();
+        shown.splice(0..0, page.messages);
+        if !page.more {
+            break;
+        }
+        // Something new at the other end doesn't move the pages.
+        if shown.len() == 14 {
+            play(&ingest, &[message(ANA, ANA, "LATE", 900, text("new"))]).await;
+        }
+        part = Part::Before(first);
+    }
+    assert_eq!(shown, expected);
+    assert_eq!(shown.iter().map(|message| message.row.text.clone()).collect::<Vec<_>>(),
+        (0..100).map(|n: i32| Some(n.to_string())).collect::<Vec<_>>());
+
+    // Read again from a message on: that one is first, and the new one is there.
+    let from = Place::from(&shown[98]);
+    let again = read(&ingest, move |c| messages::page(c, chat, Part::From(from), 3)).await;
+    assert_eq!((&again.messages[..2], again.more), (&shown[98..], false));
+    assert_eq!(again.messages[2].row.wa_id, "LATE");
+    assert!(read(&ingest, move |c| messages::page(c, chat, Part::From(from), 2)).await.more);
+}
+
+#[tokio::test]
+async fn a_message_has_everything_its_bubble_shows() {
+    let (_folder, ingest) = start("bubble").await;
+    play(&ingest, &a_day()).await;
+    let chats = folder(&ingest, Folder::Chats).await;
+    let find = |jid: &str| chats.iter().find(|chat| who(chat) == jid).expect("the chat").clone();
+
+    let ana = find(ANA);
+    let person = ana.person.clone().expect("Ana");
+    assert_eq!((person.name.as_deref(), person.saved), (Some("Ana from work"), true));
+    let preview = ana.preview.expect("a preview");
+    assert_eq!((preview.text.as_deref(), preview.sender.id, preview.ack), (Some("last"), person.id, 0));
+    let shown = newest(&ingest, ana.id).await;
+    let ids: Vec<_> = shown.iter().map(|message| message.row.wa_id.as_str()).collect();
+    assert_eq!(ids, ["A1", "A2", "M1", "A3", "A4", "A6"], "without the one that was deleted for me");
+    let photo = &shown[3];
+    assert_eq!((photo.row.caption.as_deref(), photo.row.has_thumbnail), (Some("look here"), true));
+    assert!(photo.media.as_ref().is_some_and(|media| media.hd && media.state == 0));
+    assert!(shown[4].row.revoked && shown[4].row.text.is_none() && shown[4].media.is_none());
+    assert_eq!(shown[2].sender.id, 0);
+    let id = photo.row.id;
+    assert_eq!(read(&ingest, move |c| messages::thumbnail(c, id)).await, Some(vec![1, 2, 3]));
+
+    let group = find(GROUP);
+    let shown = newest(&ingest, group.id).await;
+    let reaction = &shown[0].reactions[0];
+    assert_eq!((reaction.emoji.as_str(), reaction.sender.jid.as_deref()), ("🎉", Some(BEN)));
+    let (chat, sender) = (group.id, shown[0].sender.id);
+    let found = read(&ingest, move |c| messages::by_key(c, chat, sender, "G1")).await;
+    assert_eq!(found.as_ref(), Some(&shown[0]));
+    let missing = read(&ingest, move |c| messages::by_key(c, chat, 0, "G1")).await;
+    assert!(missing.is_none(), "another sender's message");
+}
+
+#[tokio::test]
+async fn a_chat_that_became_part_of_another_is_still_found() {
+    let (_folder, ingest) = start("merged").await;
+    play(&ingest, &[message(ANA, ANA, "A1", 10, text("by number"))]).await;
+    play(&ingest, &[message(ANA_LID, ANA_LID, "A2", 20, text("by LID"))]).await;
+    let before = folder(&ingest, Folder::Chats).await;
+    assert_eq!(before.len(), 2);
+    play(&ingest, &[contact(ANA, "Ana", Some(ANA_LID))]).await;
+    let after = folder(&ingest, Folder::Chats).await;
+    assert_eq!(after.len(), 1);
+    for chat in before.into_iter().map(|chat| chat.id) {
+        let found = read(&ingest, move |c| chats::by_id(c, chat)).await;
+        assert_eq!(found.as_ref(), Some(&after[0]));
+    }
+    assert_eq!(newest(&ingest, after[0].id).await.len(), 2);
+    assert_eq!(one(&ingest, "SELECT count(*) FROM merged_chat").await, 1);
+}
+
+/// The message came under both IDs of its sender, and the copy that goes away was the preview.
+#[tokio::test]
+async fn a_group_keeps_its_preview_when_its_sender_becomes_one_person() {
+    let (_folder, ingest) = start("merged-preview").await;
+    play(&ingest, &[message(GROUP, ANA, "G1", 10, text("hello")), message(GROUP, ANA_LID, "G1", 10, text("hello"))]).await;
+    let group = |chats: Vec<Chat>| chats.into_iter().find(|chat| chat.kind == 1).expect("the group");
+    let before = group(folder(&ingest, Folder::Chats).await);
+    assert_eq!(newest(&ingest, before.id).await.len(), 2);
+    play(&ingest, &[contact(ANA, "Ana", Some(ANA_LID))]).await;
+    let after = group(folder(&ingest, Folder::Chats).await);
+    assert_eq!(newest(&ingest, after.id).await.len(), 1);
+    assert_eq!(after.preview.and_then(|preview| preview.text).as_deref(), Some("hello"));
+    assert_eq!(after.unread, 1);
+}
+
+#[derive(QueryableByName)]
+struct Plan {
+    #[diesel(sql_type = Text)]
+    detail: String,
+}
+
+#[tokio::test]
+async fn pages_come_from_their_index_without_sorting() {
+    let (_folder, ingest) = start("query-plans").await;
+    for (index, sql) in [
+        ("chat_list", chats::page_sql()),
+        ("chat_list", chats::UNREAD_SQL.to_owned()),
+        ("message_page", messages::page_sql(true)),
+        ("message_page", messages::page_sql(false)),
+        ("sqlite_autoindex_reaction_1", messages::reactions_sql()),
+    ] {
+        // A `?` without a value is NULL, which doesn't change the plan.
+        let plan = read(&ingest, move |c| Ok(diesel::sql_query(format!("EXPLAIN QUERY PLAN {sql}")).load::<Plan>(c)?)).await;
+        let steps: Vec<_> = plan.into_iter().map(|step| step.detail).filter(|step| !step.contains("VIRTUAL TABLE")).collect();
+        let plan = steps.join("; ");
+        let uses = plan.contains(index) || plan.contains("r USING PRIMARY KEY") && index.contains("reaction");
+        assert!(uses && !plan.contains("SCAN") && !plan.contains("TEMP B-TREE"), "{index}: {plan}");
+    }
+}

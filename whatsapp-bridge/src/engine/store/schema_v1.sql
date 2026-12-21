@@ -4,7 +4,7 @@
 -- Messages are ordered by (ts_ms, msg_id) everywhere (REL-TIME-02).
 
 CREATE TABLE person (                              -- one per human; person 0 is the user
-  person_id     INTEGER PRIMARY KEY,
+  person_id     INTEGER PRIMARY KEY AUTOINCREMENT,
   lid           TEXT,                              -- the current IDs; person_jid has every one
   pn            TEXT,
   saved_name    TEXT,                              -- shown first, then the two below (ADR-006)
@@ -22,14 +22,14 @@ CREATE TABLE person_jid (                          -- every ID a person was seen
 CREATE INDEX person_jid_person ON person_jid (person_id);
 
 CREATE TABLE chat (
-  chat_id             INTEGER PRIMARY KEY,
+  chat_id             INTEGER PRIMARY KEY AUTOINCREMENT,
   kind                INTEGER NOT NULL,            -- 0 person, 1 group, 2 broadcast list
   person_id           INTEGER UNIQUE REFERENCES person (person_id), -- kind 0: name and IDs are there
   jid                 TEXT UNIQUE,                 -- the other kinds
   title               TEXT,                        -- the other kinds
   avatar_id           TEXT,
   last_msg_id         INTEGER,                     -- the newest message to show in the chat list
-  last_ts_ms          INTEGER NOT NULL DEFAULT 0,  -- its time, or last_phone_ts_ms without one
+  last_ts_ms          INTEGER NOT NULL DEFAULT 0,  -- its time; without one last_phone_ts_ms or a notice's
   last_phone_ts_ms    INTEGER NOT NULL DEFAULT 0,  -- the phone's newest, to find gaps (REL-GAP-01)
   unread              INTEGER NOT NULL DEFAULT 0,  -- unread_older + received after (read_ts_ms, read_msg_id)
   unread_older        INTEGER NOT NULL DEFAULT 0,  -- the phone's count when the history was made
@@ -40,6 +40,7 @@ CREATE TABLE chat (
   muted_until_ms      INTEGER NOT NULL DEFAULT 0,  -- 0 not muted, -1 for good
   archived            INTEGER NOT NULL DEFAULT 0,
   locked              INTEGER NOT NULL DEFAULT 0,
+  folder              INTEGER NOT NULL DEFAULT 0,  -- 0 nothing to show, 1 chat list, 2 archived, 3 locked
   ephemeral_expiry_s  INTEGER NOT NULL DEFAULT 0,
   cleared_before_ms   INTEGER NOT NULL DEFAULT 0,  -- cleared or deleted: messages up to here stay away
   deleted_ms          INTEGER NOT NULL DEFAULT 0,  -- tombstone: late history can't bring it back
@@ -48,7 +49,18 @@ CREATE TABLE chat (
   rev                 INTEGER NOT NULL DEFAULT 0,  -- goes up on any change
   CHECK ((person_id IS NULL) <> (jid IS NULL))
 ) STRICT;
-CREATE INDEX chat_list ON chat (archived, pinned_ts_ms DESC, last_ts_ms DESC, chat_id DESC);
+CREATE INDEX chat_list ON chat (folder, pinned_ts_ms DESC, last_ts_ms DESC, chat_id DESC);
+
+CREATE TABLE merged_chat (                         -- became part of another one: one person had two IDs
+  chat_id INTEGER PRIMARY KEY,
+  into_id INTEGER NOT NULL,
+  rev     INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE merged_person (                       -- became one with somebody else
+  person_id INTEGER PRIMARY KEY,
+  rev       INTEGER NOT NULL
+) STRICT;
 
 CREATE TABLE member (                              -- who is in a group now
   chat_id   INTEGER NOT NULL REFERENCES chat (chat_id) ON DELETE CASCADE,

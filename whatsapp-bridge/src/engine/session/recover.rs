@@ -71,12 +71,23 @@ impl Server for Client {
 /// again. Only before the library starts: afterwards a page can be in the one and still on its way
 /// to the other.
 pub(super) async fn compare(ingest: &Ingest, library: &dyn Backend) -> Result<(), super::SessionError> {
-    let mut versions = Vec::new();
+    let (mut versions, mut absent) = (Vec::new(), Vec::new());
     for collection in COLLECTIONS {
-        let state = library.get_version(collection.as_str()).await.map_err(|_| super::SessionError::Library)?;
-        versions.extend(state.map(|state| (collection.as_str().to_owned(), state.version)));
+        match library.get_version(collection.as_str()).await.map_err(|_| super::SessionError::Library)? {
+            Some(state) => versions.push((collection.as_str().to_owned(), state.version)),
+            None => absent.push(collection.as_str()),
+        }
     }
-    Ok(ingest.write(move |b| app_state::compare(b, &versions)).await?)
+    // With the critical ones there the library went on to the others. One that still isn't there never
+    // came, and the library doesn't ask for it again (the first real connection, 2026-12-21).
+    let started = !absent.contains(&WAPatchName::CriticalBlock.as_str())
+        && !absent.contains(&WAPatchName::CriticalUnblockLow.as_str());
+    let write = move |b: &mut Batch| {
+        app_state::compare(b, &versions)?;
+        let never_came = absent.iter().filter(|_| started);
+        never_came.copied().try_for_each(|collection| app_state::ask_again(b, collection, "phone_changes_never_came"))
+    };
+    Ok(ingest.write(write).await?)
 }
 
 /// Runs until `stop`. A request that is under way then is finished first: the library may be in the

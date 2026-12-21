@@ -293,6 +293,7 @@ fn merge_people(b: &mut Batch, a: i64, p: i64) -> Result<i64, StoreError> {
         into,
     )?;
     sql!(b.c, "DELETE FROM person WHERE person_id = ?", from)?;
+    sql!(b.c, "INSERT INTO merged_person (person_id, rev) VALUES (?, ?)", from, b.rev)?;
     b.count("people_merged");
     Ok(into)
 }
@@ -336,6 +337,8 @@ fn merge_chats(b: &mut Batch, one: i64, other: i64, person: i64) -> Result<(), S
     sql!(b.c, "UPDATE message SET chat_id = ?, rev = ? WHERE chat_id = ?", into, b.rev, from)?;
     sql!(b.c, "UPDATE outbox SET chat_id = ? WHERE chat_id = ?", into, from)?;
     sql!(b.c, "DELETE FROM chat WHERE chat_id = ?", from)?;
+    sql!(b.c, "UPDATE merged_chat SET into_id = ?, rev = ? WHERE into_id = ?", into, b.rev, from)?;
+    sql!(b.c, "INSERT INTO merged_chat (chat_id, into_id, rev) VALUES (?, ?, ?)", from, into, b.rev)?;
     sql!(b.c, "UPDATE chat SET person_id = ? WHERE chat_id = ?", person, into)?;
     b.forget(from);
     b.touch(into);
@@ -394,6 +397,8 @@ fn merge_messages(b: &mut Batch, one: i64, other: i64) -> Result<(), StoreError>
     ] {
         sql!(b.c, rewrite, into, from)?;
     }
-    sql!(b.c, "DELETE FROM message WHERE msg_id = ?", from)?;
+    // It can have been the preview of a group, which no one else tells about this.
+    let chat: Option<i64> = row!(b.c, BigInt, "DELETE FROM message WHERE msg_id = ? RETURNING chat_id", from)?;
+    chat.into_iter().for_each(|chat| b.touch(chat));
     super::ingest::messages::clear_if_deleted(b, into)
 }

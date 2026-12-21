@@ -8,36 +8,36 @@ use diesel::sql_types::Text;
 use whatsapp_rust::buffa::MessageField;
 use whatsapp_rust::chrono::{DateTime, TimeZone, Utc};
 use whatsapp_rust::types::events::{
-    BatchOrigin, ClearChatUpdate, ContactUpdate, DeleteChatUpdate, DeleteMessageForMeUpdate, GroupUpdate, MarkChatAsReadUpdate,
-    MessageBatch, PinUpdate, Receipt, ServerAck, StarUpdate,
+    ArchiveUpdate, BatchOrigin, ClearChatUpdate, ContactUpdate, DeleteChatUpdate, DeleteMessageForMeUpdate, GroupUpdate, MarkChatAsReadUpdate,
+    AppStateSyncFailed, MessageBatch, MuteUpdate, PinUpdate, Receipt, ServerAck, StarUpdate, UnarchiveChatsUpdate,
 };
 use whatsapp_rust::types::message::MessageSource;
 use whatsapp_rust::types::presence::ReceiptType;
 use whatsapp_rust::wacore::stanza::groups::{GroupNotificationAction, GroupParticipantInfo};
 use whatsapp_rust::waproto::whatsapp as wa;
 
-pub(super) const ME_PN: &str = "490000@s.whatsapp.net";
-pub(super) const ANA: &str = "491111@s.whatsapp.net";
-pub(super) const ANA_LID: &str = "71111@lid";
-pub(super) const BEN: &str = "492222@s.whatsapp.net";
-pub(super) const GROUP: &str = "120363000000000001@g.us";
+pub(in crate::engine) const ME_PN: &str = "490000@s.whatsapp.net";
+pub(in crate::engine) const ANA: &str = "491111@s.whatsapp.net";
+pub(in crate::engine) const ANA_LID: &str = "71111@lid";
+pub(in crate::engine) const BEN: &str = "492222@s.whatsapp.net";
+pub(in crate::engine) const GROUP: &str = "120363000000000001@g.us";
 
-pub(super) fn jid(text: &str) -> Jid {
+pub(in crate::engine) fn jid(text: &str) -> Jid {
     text.parse().expect("an ID")
 }
 
-fn time(seconds: i64) -> DateTime<Utc> {
+pub(in crate::engine) fn time(seconds: i64) -> DateTime<Utc> {
     Utc.timestamp_opt(seconds, 0).single().expect("a time")
 }
 
 #[derive(Clone)]
-pub(super) enum Step {
+pub(in crate::engine) enum Step {
     Message(InboundMessage),
     Event(Arc<Event>),
 }
 
 impl Step {
-    pub(super) fn apply(&self, b: &mut Batch) -> Result<(), StoreError> {
+    pub(in crate::engine) fn apply(&self, b: &mut Batch) -> Result<(), StoreError> {
         match self {
             Self::Message(message) => received(b, message),
             Self::Event(event) => happened(b, event),
@@ -59,7 +59,7 @@ impl Step {
     }
 }
 
-pub(super) fn inbound(chat: &str, sender: &str, id: &str, at: i64, message: wa::Message) -> InboundMessage {
+pub(in crate::engine) fn inbound(chat: &str, sender: &str, id: &str, at: i64, message: wa::Message) -> InboundMessage {
     let info = MessageInfo {
         source: MessageSource {
             chat: jid(chat),
@@ -75,11 +75,11 @@ pub(super) fn inbound(chat: &str, sender: &str, id: &str, at: i64, message: wa::
     InboundMessage::builder().message(Arc::new(message)).info(Arc::new(info)).build()
 }
 
-pub(super) fn message(chat: &str, sender: &str, id: &str, at: i64, message: wa::Message) -> Step {
+pub(in crate::engine) fn message(chat: &str, sender: &str, id: &str, at: i64, message: wa::Message) -> Step {
     Step::Message(inbound(chat, sender, id, at, message))
 }
 
-pub(super) fn text(words: &str) -> wa::Message {
+pub(in crate::engine) fn text(words: &str) -> wa::Message {
     wa::Message { conversation: Some(words.into()), ..Default::default() }
 }
 
@@ -154,7 +154,7 @@ fn reaction(id: &str, from_me: bool, participant: Option<&str>, emoji: &str, at:
     }
 }
 
-pub(super) fn event(event: Event) -> Step {
+pub(in crate::engine) fn event(event: Event) -> Step {
     Step::Event(Arc::new(event))
 }
 
@@ -170,7 +170,7 @@ fn receipt(chat: &str, sender: &str, ids: &[&str], kind: ReceiptType, at: i64) -
     event(Event::Receipt(Receipt::builder().source(source).message_ids(ids).timestamp(time(at)).r#type(kind).offline(false).build()))
 }
 
-fn pin(chat: &str, pinned: bool, at: i64) -> Step {
+pub(in crate::engine) fn pin(chat: &str, pinned: bool, at: i64) -> Step {
     let action = Box::new(wa::sync_action_value::PinAction { pinned: Some(pinned), ..Default::default() });
     event(Event::PinUpdate(PinUpdate::builder().jid(jid(chat)).timestamp(time(at)).action(action).from_full_sync(false).build()))
 }
@@ -194,25 +194,39 @@ fn up_to(at: i64) -> MessageField<wa::sync_action_value::SyncActionMessageRange>
     })
 }
 
-fn clear(chat: &str, last: i64, delete_starred: bool, at: i64) -> Step {
+pub(in crate::engine) fn archive(chat: &str, archived: bool, at: i64) -> Step {
+    let action = Box::new(wa::sync_action_value::ArchiveChatAction { archived: Some(archived), ..Default::default() });
+    let archive = ArchiveUpdate::builder().jid(jid(chat)).timestamp(time(at)).action(action);
+    event(Event::ArchiveUpdate(archive.from_full_sync(false).build()))
+}
+
+/// `until_ms`: -1 for good.
+pub(in crate::engine) fn mute(chat: &str, until_ms: i64, at: i64) -> Step {
+    let end = (until_ms > 0).then_some(until_ms);
+    let action = wa::sync_action_value::MuteAction { muted: Some(true), mute_end_timestamp: end, ..Default::default() };
+    let mute = MuteUpdate::builder().jid(jid(chat)).timestamp(time(at)).action(Box::new(action));
+    event(Event::MuteUpdate(mute.from_full_sync(false).build()))
+}
+
+pub(in crate::engine) fn clear(chat: &str, last: i64, delete_starred: bool, at: i64) -> Step {
     let action = Box::new(wa::sync_action_value::ClearChatAction { message_range: up_to(last), ..Default::default() });
     let clear = ClearChatUpdate::builder().jid(jid(chat)).delete_starred(delete_starred).delete_media(false);
     event(Event::ClearChatUpdate(clear.timestamp(time(at)).action(action).from_full_sync(false).build()))
 }
 
-fn delete_chat(chat: &str, last: i64, at: i64) -> Step {
+pub(in crate::engine) fn delete_chat(chat: &str, last: i64, at: i64) -> Step {
     let action = Box::new(wa::sync_action_value::DeleteChatAction { message_range: up_to(last), ..Default::default() });
     let delete = DeleteChatUpdate::builder().jid(jid(chat)).delete_media(false).timestamp(time(at));
     event(Event::DeleteChatUpdate(delete.action(action).from_full_sync(false).build()))
 }
 
-fn mark_read(chat: &str, read: bool, last: i64, at: i64) -> Step {
+pub(in crate::engine) fn mark_read(chat: &str, read: bool, last: i64, at: i64) -> Step {
     let action = wa::sync_action_value::MarkChatAsReadAction { read: Some(read), message_range: up_to(last), ..Default::default() };
     let mark = MarkChatAsReadUpdate::builder().jid(jid(chat)).timestamp(time(at)).action(Box::new(action));
     event(Event::MarkChatAsReadUpdate(mark.from_full_sync(false).build()))
 }
 
-pub(super) fn contact(of: &str, name: &str, lid: Option<&str>) -> Step {
+pub(in crate::engine) fn contact(of: &str, name: &str, lid: Option<&str>) -> Step {
     let action = wa::sync_action_value::ContactAction {
         full_name: Some(name.into()),
         lid_jid: lid.map(Into::into),
@@ -227,7 +241,7 @@ fn group_change(id: &str, action: GroupNotificationAction, at: i64) -> Step {
     event(Event::GroupUpdate(update.timestamp(time(at)).is_lid_addressing_mode(false).action(Box::new(action)).build()))
 }
 
-pub(super) fn joins(id: &str, people: &[&str], at: i64) -> Step {
+pub(in crate::engine) fn joins(id: &str, people: &[&str], at: i64) -> Step {
     let participants = people
         .iter()
         .map(|person| GroupParticipantInfo {
@@ -250,8 +264,24 @@ fn undecryptable_one(chat: &str, sender: &str, id: &str, at: i64) -> Step {
     event(Event::UndecryptableMessage(event_of.decrypt_fail_mode(DecryptFailMode::Show).build()))
 }
 
+/// Numbers that look random and are the same every time, so that a failure can be repeated.
+fn numbers(mut random: u64) -> impl FnMut(usize) -> usize {
+    move |below| {
+        random = random.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (random >> 33) as usize % below
+    }
+}
+
+pub(in crate::engine) fn shuffled(mut steps: Vec<Step>, seed: u64) -> Vec<Step> {
+    let mut next = numbers(seed);
+    for n in (1..steps.len()).rev() {
+        steps.swap(n, next(n + 1));
+    }
+    steps
+}
+
 /// A store with the user's IDs in it.
-pub(super) async fn start(name: &str) -> (Folder, Ingest) {
+pub(in crate::engine) async fn start(name: &str) -> (Folder, Ingest) {
     let folder = Folder::new(name);
     let ingest = Ingest::new(Arc::new(folder.open()));
     ingest.learn_me(Ids::of([&jid(ME_PN), &jid("70000@lid")])).await.expect("me");
@@ -259,13 +289,13 @@ pub(super) async fn start(name: &str) -> (Folder, Ingest) {
 }
 
 /// All steps in one commit.
-pub(super) async fn play(ingest: &Ingest, steps: &[Step]) {
+pub(in crate::engine) async fn play(ingest: &Ingest, steps: &[Step]) {
     let steps = steps.to_vec();
     ingest.write(move |b| steps.iter().try_for_each(|step| step.apply(b))).await.expect("stored");
 }
 
 /// Everything the app could show, as text without the numbers that depend on the order of arrival.
-pub(super) async fn shown(ingest: &Ingest) -> Vec<String> {
+pub(in crate::engine) async fn shown(ingest: &Ingest) -> Vec<String> {
     const PERSON: &str = "SELECT coalesce(p.pn, p.lid) FROM person AS p WHERE p.person_id";
     let chat = format!("coalesce(c.jid, ({PERSON} = c.person_id))");
     let queries = [
@@ -301,12 +331,12 @@ pub(super) async fn shown(ingest: &Ingest) -> Vec<String> {
     read.await.expect("read")
 }
 
-pub(super) async fn one(ingest: &Ingest, sql: &'static str) -> i64 {
+pub(in crate::engine) async fn one(ingest: &Ingest, sql: &'static str) -> i64 {
     ingest.store.read(move |c| number(c, sql)).await.expect("a number")
 }
 
 /// Two people, a group, and most things that can happen to a message.
-fn a_day() -> Vec<Step> {
+pub(in crate::engine) fn a_day() -> Vec<Step> {
     vec![
         message(ANA_LID, ANA_LID, "A1", 100, text("hello")),
         message(ANA, ANA, "A2", 110, text("are you there?")).alt(ANA_LID),
@@ -364,20 +394,13 @@ async fn any_order_and_any_repeats_end_the_same() {
     assert!(message("G3").contains("revoked=1"));
     assert_eq!(expected.iter().filter(|line| line.starts_with("message ")).count(), 10);
 
-    // The same numbers every time, so that a failure can be repeated.
-    let mut random = 7u64;
-    let mut next = move |below: usize| {
-        random = random.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
-        (random >> 33) as usize % below
-    };
+    let mut next = numbers(7);
     for round in 0..100 {
         let mut steps = a_day();
         for _ in 0..8 {
             steps.push(steps[next(steps.len())].clone());
         }
-        for n in (1..steps.len()).rev() {
-            steps.swap(n, next(n + 1));
-        }
+        let steps = shuffled(steps, next(1 << 30) as u64);
         let (_folder, ingest) = start(&format!("shuffled-{round}")).await;
         let mut rest = &steps[..];
         while !rest.is_empty() {
@@ -432,6 +455,31 @@ async fn cleared_and_deleted_chats_stay_away() {
 
     play(&ingest, &[message(ANA, ANA, "A3", 40, text("new"))]).await;
     assert_eq!(one(&ingest, "SELECT last_ts_ms + unread FROM chat").await, 40_001);
+}
+
+#[tokio::test]
+async fn a_collection_that_failed_is_asked_for_again() {
+    let (_folder, ingest) = start("sync-failed").await;
+    let failed = AppStateSyncFailed::builder()
+        .fatal(vec!["regular".into()])
+        .retryable(vec!["regular_low".into()])
+        .skipped(vec!["regular_high".into()])
+        .connected(true)
+        .build();
+    play(&ingest, &[event(Event::AppStateSyncFailed(failed))]).await;
+    let behind = ingest.store().read(app_state::behind).await.expect("read");
+    assert_eq!(behind, ["regular", "regular_low"], "another device held the skipped one");
+}
+
+#[tokio::test]
+async fn the_archive_setting_is_kept() {
+    let (_folder, ingest) = start("archive-setting").await;
+    let setting = |unarchive: bool, at: i64| {
+        let update = UnarchiveChatsUpdate::builder().unarchive_chats(unarchive).timestamp(time(at)).from_full_sync(false);
+        event(Event::UnarchiveChatsUpdate(update.build()))
+    };
+    play(&ingest, &[setting(true, 20), setting(false, 10)]).await;
+    assert_eq!(one(&ingest, "SELECT value FROM meta WHERE key = 'unarchive_chats'").await, 1, "the older one came late");
 }
 
 #[tokio::test]

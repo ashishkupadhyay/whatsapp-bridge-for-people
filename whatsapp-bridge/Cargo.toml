@@ -32,6 +32,9 @@ cc = { version = "1", optional = true }
 [dev-dependencies]
 # Tests only: a paused clock for the upload watchdog tests (no new crate, one more tokio feature).
 tokio = { version = "1.0", features = ["full", "test-util"] }
+# Tests only: the first-connection program shows the library's messages about the phone's change
+# lists (no new crate: the library uses it).
+log = "0.4"
 
 # Shipping profile for whatsapp_bridge.dll (plan-01 section 2, ARCH-FFI-16).
 [profile.release]
@@ -43,6 +46,15 @@ debug = false
 # Required: the catch_unwind guards at the FFI edge (ffi_guard in lib.rs) only
 # work with unwinding. Never switch this to "abort" (ARCH-FFI-16).
 panic = "unwind"
+
+# Test builds had grown to 48 GB. Line numbers are enough to find a panic, and the crates from
+# outside this folder hardly ever change, so they need no debug data and no incremental copies.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+incremental = false
 
 # The tests store and read a lot. SQLite as C without optimisation makes them take minutes.
 [profile.dev.package.libsqlite3-sys]

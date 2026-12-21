@@ -6,6 +6,8 @@
 //!
 //! - `setting_disableLinkPreviews` (index `["setting_disableLinkPreviews"]`,
 //!   `regular`) -> `PrivacySettingDisableLinkPreviewsAction`
+//! - `setting_unarchiveChats` (index `["setting_unarchiveChats"]`) ->
+//!   `UnarchiveChatsSetting`; received only. (People local patch.)
 
 use crate::appstate_sync::Mutation;
 use crate::client::AppStateDispatchOutcome;
@@ -13,7 +15,7 @@ use crate::client::Client;
 use crate::features::chat_actions::AppStateError;
 use log::debug;
 use wacore::appstate::schemas;
-use wacore::types::events::{DisableLinkPreviewsUpdate, Event};
+use wacore::types::events::{DisableLinkPreviewsUpdate, Event, UnarchiveChatsUpdate};
 use waproto::whatsapp as wa;
 
 /// Dispatch inbound syncd setting mutations synced from a linked device,
@@ -24,6 +26,11 @@ pub(crate) fn dispatch_app_state_setting_mutation_outcome(
     m: &mut Mutation,
     event_full_sync: bool,
 ) -> AppStateDispatchOutcome {
+    if m.operation == wa::syncd_mutation::SyncdOperation::Set
+        && m.index.first().map(String::as_str) == Some(schemas::UNARCHIVE_CHATS_SETTING.name)
+    {
+        return dispatch_unarchive_chats(event_bus, m, event_full_sync);
+    }
     if m.operation != wa::syncd_mutation::SyncdOperation::Set
         || m.index.first().map(String::as_str) != Some(schemas::DISABLE_LINK_PREVIEWS.name)
     {
@@ -57,6 +64,30 @@ pub(crate) fn dispatch_app_state_setting_mutation_outcome(
         // would emit the same fact twice.
         AppStateDispatchOutcome::Malformed("DisableLinkPreviewsUpdate")
     }
+}
+
+/// People local patch: whether a new message takes a chat out of the archive.
+fn dispatch_unarchive_chats(
+    event_bus: &wacore::types::events::CoreEventBus,
+    m: &Mutation,
+    from_full_sync: bool,
+) -> AppStateDispatchOutcome {
+    let value = m.action_value.as_ref();
+    let flag = value
+        .and_then(|v| v.unarchive_chats_setting.as_option())
+        .and_then(|setting| setting.unarchive_chats);
+    let Some(unarchive_chats) = flag else {
+        return AppStateDispatchOutcome::Malformed("UnarchiveChatsUpdate");
+    };
+    let ts = value.and_then(|v| v.timestamp).unwrap_or(0);
+    event_bus.dispatch(Event::UnarchiveChatsUpdate(
+        UnarchiveChatsUpdate::builder()
+            .unarchive_chats(unarchive_chats)
+            .timestamp(wacore::time::from_millis_or_now(ts))
+            .from_full_sync(from_full_sync)
+            .build(),
+    ));
+    AppStateDispatchOutcome::Event("UnarchiveChatsUpdate")
 }
 
 /// Access via `client.app_state_settings()`.
@@ -241,6 +272,32 @@ mod tests {
         let (outcome, events) = run(&m);
         assert!(outcome != AppStateDispatchOutcome::Unclaimed);
         assert!(events.is_empty());
+    }
+
+    /// People local patch.
+    #[test]
+    fn the_archive_setting_is_handed_over() {
+        for flag in [Some(true), Some(false), None] {
+            let m = Mutation {
+                index: vec!["setting_unarchiveChats".into()],
+                ..set_mutation(wa::SyncActionValue {
+                    unarchive_chats_setting: buffa::MessageField::some(
+                        wa::sync_action_value::UnarchiveChatsSetting {
+                            unarchive_chats: flag,
+                        },
+                    ),
+                    timestamp: Some(1000),
+                    ..Default::default()
+                })
+            };
+            let (outcome, events) = run(&m);
+            assert!(outcome != AppStateDispatchOutcome::Unclaimed);
+            let got = events.first().map(|event| match &**event {
+                Event::UnarchiveChatsUpdate(u) => (u.unarchive_chats, u.timestamp.timestamp_millis()),
+                other => panic!("expected UnarchiveChatsUpdate, got {other:?}"),
+            });
+            assert_eq!(got, flag.map(|flag| (flag, 1000)));
+        }
     }
 
     #[test]

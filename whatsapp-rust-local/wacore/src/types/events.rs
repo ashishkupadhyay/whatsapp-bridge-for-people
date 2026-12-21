@@ -296,6 +296,7 @@ pub enum EventKind {
     RemoveRecentStickerUpdate,
     FavoritesUpdate,
     AppStateApplied,
+    UnarchiveChatsUpdate,
     // When adding a variant, mind the 128-kind ceiling below (EventInterest packs
     // each discriminant as a bit in a u128) and keep the guard pointing at the
     // last variant.
@@ -309,7 +310,7 @@ impl EventKind {
 
 // Build-time tripwire: a new variant that would overflow EventInterest's bitmask
 // fails compilation instead of silently corrupting the mask at runtime.
-const _: () = assert!((EventKind::AppStateApplied as u8) < EventKind::CAPACITY);
+const _: () = assert!((EventKind::UnarchiveChatsUpdate as u8) < EventKind::CAPACITY);
 
 /// A set of [`EventKind`]s a handler wants delivered. Producers can query the
 /// aggregate interest before building expensive payloads, and dispatch avoids
@@ -1228,6 +1229,10 @@ pub enum Event {
     /// Last, like every new variant: a binary `Serialize` format writes the
     /// variant index, so inserting in the middle renumbers everything after it.
     AppStateApplied(AppStateApplied),
+
+    /// Whether a new message takes a chat out of the archive, as set on the
+    /// phone (`setting_unarchiveChats` syncd mutation). (People local patch.)
+    UnarchiveChatsUpdate(UnarchiveChatsUpdate),
 }
 
 /// Payload for [`Event::PairPasskeyRequest`].
@@ -1329,6 +1334,7 @@ impl Event {
             Event::RemoveRecentStickerUpdate(_) => EventKind::RemoveRecentStickerUpdate,
             Event::FavoritesUpdate(_) => EventKind::FavoritesUpdate,
             Event::AppStateApplied(_) => EventKind::AppStateApplied,
+            Event::UnarchiveChatsUpdate(_) => EventKind::UnarchiveChatsUpdate,
             Event::HistorySync(_) => EventKind::HistorySync,
             Event::OfflineSyncPreview(_) => EventKind::OfflineSyncPreview,
             Event::OfflineSyncCompleted(_) => EventKind::OfflineSyncCompleted,
@@ -2814,6 +2820,18 @@ pub struct AppStateApplied {
     pub version: u64,
 }
 
+/// The account-wide archive setting changed on the phone
+/// (`setting_unarchiveChats`). (People local patch.)
+#[derive(Debug, Clone, Serialize, bon::Builder)]
+#[non_exhaustive]
+pub struct UnarchiveChatsUpdate {
+    /// `true` when a new message takes a chat out of the archive ("Keep chats
+    /// archived" is off). Only emitted when the wire carried the flag.
+    pub unarchive_chats: bool,
+    pub timestamp: DateTime<Utc>,
+    pub from_full_sync: bool,
+}
+
 /// The account-wide "disable link previews" privacy setting changed on a linked
 /// device (`setting_disableLinkPreviews`).
 #[derive(Debug, Clone, Serialize, bon::Builder)]
@@ -2925,6 +2943,7 @@ mod tests {
         assert_eq!(EventKind::RemoveRecentStickerUpdate as u8, 73);
         assert_eq!(EventKind::FavoritesUpdate as u8, 74);
         assert_eq!(EventKind::AppStateApplied as u8, 75);
+        assert_eq!(EventKind::UnarchiveChatsUpdate as u8, 76);
     }
 
     /// Every rejection a consumer can be handed must survive being persisted

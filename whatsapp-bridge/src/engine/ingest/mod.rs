@@ -6,6 +6,8 @@
 
 pub(crate) mod app_state;
 #[cfg(test)]
+mod clock_tests;
+#[cfg(test)]
 mod complete_tests;
 mod content;
 #[cfg(test)]
@@ -17,7 +19,7 @@ mod receipts;
 #[cfg(test)]
 mod replay_tests;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use super::batch::{self, Batch};
 use super::identity::{self, Ids, ME, Name};
@@ -94,6 +96,8 @@ impl EventHandler for Inbox {
             EventKind::FavoritesUpdate,
             EventKind::CallLogSync,
             EventKind::AppStateApplied,
+            EventKind::AppStateSyncFailed,
+            EventKind::UnarchiveChatsUpdate,
         ])
     }
 }
@@ -355,6 +359,7 @@ fn happened(b: &mut Batch, event: &Event) -> Result<(), StoreError> {
         Event::ServerAck(ack) => receipts::server_ack(b, ack)?,
         Event::HistorySync(chunk) => history::save(b, chunk)?,
         Event::AppStateApplied(page) => app_state::page_applied(b, page)?,
+        Event::AppStateSyncFailed(failed) => app_state::failed(b, failed)?,
         Event::GroupUpdate(update) => groups::update(b, update)?,
         Event::ContactNumberChanged(e) => {
             let old = Ids::of([&e.old_jid].into_iter().chain(&e.old_lid));

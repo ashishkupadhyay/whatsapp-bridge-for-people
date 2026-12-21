@@ -18,7 +18,7 @@ use diesel::sqlite::SqliteConnection;
 use wa::sync_action_value::SyncActionMessageRange;
 use whatsapp_rust::Jid;
 use whatsapp_rust::chrono::{DateTime, Utc};
-use whatsapp_rust::types::events::{AppStateApplied, Event};
+use whatsapp_rust::types::events::{AppStateApplied, AppStateSyncFailed, Event};
 use whatsapp_rust::waproto::whatsapp as wa;
 
 /// `applied_change.action`.
@@ -30,6 +30,8 @@ pub(crate) enum Action {
     Lock = 4,
     Read = 5,
     Star = 6,
+    /// Not about one chat: the phone's setting, under ID 0.
+    UnarchiveChats = 7,
 }
 
 /// `app_state_version.version` of a collection that has to come again as a whole.
@@ -108,6 +110,15 @@ pub(crate) fn apply(b: &mut Batch, event: &Event) -> Result<bool, StoreError> {
                 identity::set_name(b, person, Name::Saved, name)?;
             }
         }
+        // What follows from it isn't done yet: whether the phone tells about each chat itself has to
+        // be seen first (plan-09 phase E).
+        Event::UnarchiveChatsUpdate(e) => {
+            if is_newest(b, Action::UnarchiveChats, 0, e.timestamp.timestamp_millis())? {
+                let keep = "INSERT INTO meta (key, value) VALUES ('unarchive_chats', ?)
+                            ON CONFLICT (key) DO UPDATE SET value = excluded.value";
+                sql!(b.c, keep, e.unarchive_chats)?;
+            }
+        }
         Event::ContactRemoved(e) => {
             if let Some(person) = identity::person(b, &Ids::of([&e.jid]))? {
                 identity::set_name(b, person, Name::Saved, None)?;
@@ -131,6 +142,17 @@ pub(crate) fn page_applied(b: &mut Batch, page: &AppStateApplied) -> Result<(), 
     set_version(b, &page.collection, if missed { BEHIND } else { version })
 }
 
+/// Collections the library couldn't bring. Refused ones too: a later connection asks again.
+pub(crate) fn failed(b: &mut Batch, failed: &AppStateSyncFailed) -> Result<(), StoreError> {
+    failed.fatal.iter().chain(&failed.retryable).try_for_each(|collection| ask_again(b, collection, "phone_changes_failed"))
+}
+
+/// A collection that has to come as a whole. `why` is counted.
+pub(crate) fn ask_again(b: &mut Batch, collection: &str, why: &'static str) -> Result<(), StoreError> {
+    b.count(why);
+    set_version(b, collection, BEHIND)
+}
+
 /// Compares with the versions the library has, which must be at rest: a page it has stored and not
 /// told us about yet would look missed.
 pub(crate) fn compare(b: &mut Batch, theirs: &[(String, u64)]) -> Result<(), StoreError> {
@@ -146,7 +168,7 @@ pub(crate) fn compare(b: &mut Batch, theirs: &[(String, u64)]) -> Result<(), Sto
 
 /// The collections that have to come again.
 pub(crate) fn behind(c: &mut SqliteConnection) -> Result<Vec<String>, StoreError> {
-    rows::<Text, _>(c, "SELECT collection FROM app_state_version WHERE version = ?", &[BEHIND.into()])
+    rows::<Text, _>(c, "SELECT collection FROM app_state_version WHERE version = ? ORDER BY collection", &[BEHIND.into()])
 }
 
 fn version_of(c: &mut SqliteConnection, collection: &str) -> Result<i64, StoreError> {
