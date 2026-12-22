@@ -1,14 +1,16 @@
-//! An open chat's exports (plan-09 stage C2): the chat as it opens, older pages, what changed in
-//! the part on the screen, the small pictures, and marking it read. The same conventions as the
-//! chat list's in `mod.rs`.
+//! An open chat's exports (plan-09 stages C2 and C3a): the chat as it opens, older pages, what changed
+//! in the part on the screen, the small pictures, marking it read, and received files. The same
+//! conventions as the chat list's in `mod.rs`.
 
-use super::account::failed;
+use super::account::{failed, folder_path};
 use super::message_rows as rows;
 use super::{MAX_PAGE, engine};
 use crate::engine::query::chats;
 use crate::engine::query::messages::{self, Part, Place};
-use crate::{Completion, LockOrRecover, WA_ERR_INVALID_ARGUMENT, WA_ERR_NO_CLIENT, WA_ERR_PANIC, WA_OK, ffi_guard, spawn_request};
-use std::ffi::{c_int, c_void};
+use crate::{
+    Completion, LockOrRecover, WA_ERR_INVALID_ARGUMENT, WA_ERR_NO_CLIENT, WA_ERR_NOT_FOUND, WA_ERR_PANIC, WA_OK, ffi_guard, spawn_request,
+};
+use std::ffi::{c_char, c_int, c_void};
 
 fn place(ts_ms: i64, id: i64) -> Option<Place> {
     (ts_ms >= 0 && id >= 0).then_some(Place { ts_ms, id })
@@ -127,5 +129,47 @@ pub unsafe extern "C" fn pe_mark_read(engine: *mut c_void, chat: i64, ts_ms: i64
         };
         spawn_request(&engine.runtime, completion, async move { marking.await.map(rows::marked).map_err(failed) });
         WA_OK
+    })
+}
+
+/// Message `id`'s file in the media folder `folder` (absolute), as `{"path": …}`: at once when it is
+/// here, else once it has come. Progress comes as `downloadProgress` events with the ID as text.
+/// Fails with `WA_ERR_NOT_FOUND` when the file can't be had (the sender's phone no longer has it, or
+/// the message lacks what a download needs), `WA_ERR_TIMEOUT` when the phone didn't answer the request
+/// to upload it again, `WA_ERR_REMOTE` when the phone's new copy can't be opened, `WA_ERR_CANCELLED`
+/// after `pe_cancel_download` or a stop, and `WA_ERR_NETWORK` or `WA_ERR_IO` otherwise.
+///
+/// SAFETY: see `engine` in `mod.rs`; `folder` is null or a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_download(engine: *mut c_void, id: i64, folder: *const c_char, request_id: u64) -> c_int {
+    ffi_guard("pe_download", WA_ERR_PANIC, || {
+        let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
+        let (Some(folder), true) = (unsafe { folder_path(folder) }, id > 0) else { return WA_ERR_INVALID_ARGUMENT };
+        let downloading = match engine.slot.lock_or_recover().running() {
+            Some(running) => running.session.download(id, folder),
+            None => return WA_ERR_NO_CLIENT,
+        };
+        let completion = match Completion::try_new(request_id) {
+            Ok(completion) => completion,
+            Err(status) => return status,
+        };
+        spawn_request(&engine.runtime, completion, async move { downloading.await.map(|path| rows::downloaded(&path)) });
+        WA_OK
+    })
+}
+
+/// Stops message `id`'s download, waiting or running; its `pe_download` ends with
+/// `WA_ERR_CANCELLED`. `WA_ERR_NOT_FOUND` when none was running.
+///
+/// SAFETY: see `engine` in `mod.rs`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_cancel_download(engine: *mut c_void, id: i64) -> c_int {
+    ffi_guard("pe_cancel_download", WA_ERR_PANIC, || {
+        let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
+        match engine.slot.lock_or_recover().running() {
+            Some(running) if running.session.cancel_download(id) => WA_OK,
+            Some(_) => WA_ERR_NOT_FOUND,
+            None => WA_ERR_NO_CLIENT,
+        }
     })
 }

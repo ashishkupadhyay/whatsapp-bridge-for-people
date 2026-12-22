@@ -27,7 +27,8 @@ use std::time::Duration;
 
 /// The version of the `pe_` exports and their JSON. The app refuses another one (ARCH-FFI-13).
 // 2: `archivedUnread` in `pe_unread` (C1 retest). 3: the open chat's exports and `firstName` (C2).
-pub const PE_ABI_VERSION: u32 = 3;
+// 4: `pe_download` and `pe_cancel_download` (C3a).
+pub const PE_ABI_VERSION: u32 = 4;
 
 /// Chats or messages one page may ask for.
 const MAX_PAGE: c_int = 500;

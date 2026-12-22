@@ -7,7 +7,7 @@
 use super::content::{Body, Content, Kind};
 use super::messages::{self, Arrival, notice};
 use crate::engine::batch::Batch;
-use crate::engine::identity::{self, Ids, ME, clip};
+use crate::engine::identity::{self, Ids, ME, Name, clip};
 use crate::engine::store::StoreError;
 use crate::engine::store::sql::{row, rows, sql};
 use diesel::sql_types::{BigInt, Text};
@@ -101,7 +101,27 @@ pub(crate) fn answered(b: &mut Batch, group: &str, answer: Option<&GroupMetadata
         (Ids::of([Some(&member.jid), member.phone_number.as_ref(), member.lid.as_ref()].into_iter().flatten()), role)
     });
     set_members(b, chat, members)?;
+    for member in &answer.participants {
+        let name = member.details.as_ref().and_then(|details| details.display_name.as_deref());
+        let ids = Ids::of([Some(&member.jid), member.phone_number.as_ref(), member.lid.as_ref()].into_iter().flatten());
+        name_from_server(b, &ids, name)?;
+    }
     b.touch(chat);
+    Ok(())
+}
+
+/// The name WhatsApp's server shows for a member, where it sends one. Only for someone without a name
+/// of their own: the phone's history brings none for most group senders (C2 test). Counted, to see
+/// how often it comes.
+fn name_from_server(b: &mut Batch, ids: &Ids, name: Option<&str>) -> Result<(), StoreError> {
+    let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) else { return Ok(()) };
+    b.count("group_member_names");
+    let Some(person) = identity::person(b, ids)? else { return Ok(()) };
+    let unnamed = "SELECT 1 FROM person WHERE person_id = ? AND push_name IS NULL AND verified_name IS NULL";
+    let unnamed: Option<i64> = row!(b.c, BigInt, unnamed, person)?;
+    if person != ME && unnamed.is_some() {
+        identity::set_name(b, person, Name::Push, Some(name))?;
+    }
     Ok(())
 }
 
@@ -149,6 +169,7 @@ fn change_members(
 ) -> Result<Vec<String>, StoreError> {
     for info in people {
         let ids = Ids::of([Some(&info.jid), info.phone_number.as_ref(), info.lid.as_ref()].into_iter().flatten());
+        name_from_server(b, &ids, info.display_name.as_deref())?;
         let Some(person) = identity::person(b, &ids)? else { continue };
         // The user was added, perhaps again: whatever is known about the others is old.
         let from_now = person == ME && role == Some(MEMBER);

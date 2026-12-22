@@ -8,6 +8,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::path::Path;
 
 /// The people that notices name, by the ID they name them with.
 pub(super) type Named = HashMap<String, Person>;
@@ -113,4 +114,9 @@ pub(super) fn thumbnail(bytes: Option<&[u8]>) -> String {
 /// `false`: it was read that far already.
 pub(super) fn marked(marked: bool) -> String {
     json!({ "marked": marked }).to_string()
+}
+
+/// Where a received file is.
+pub(super) fn downloaded(path: &Path) -> String {
+    json!({ "path": path.to_string_lossy() }).to_string()
 }

@@ -589,6 +589,48 @@ async fn what_cant_be_shown_is_kept_or_counted() {
     assert_eq!(one(&ingest, "SELECT value FROM counter WHERE name = 'skipped_status_or_channel'").await, 1);
 }
 
+/// The first thing a group member sends is often only their keys. It shows nothing, but it brings their
+/// name, and the phone's history doesn't (C2 test: group senders showed as numbers).
+#[tokio::test]
+async fn a_message_with_nothing_to_show_still_names_its_sender() {
+    let (_folder, ingest) = start("names").await;
+    let keys_only = wa::Message {
+        sender_key_distribution_message: MessageField::some(Default::default()),
+        ..Default::default()
+    };
+    let mut keys = inbound(GROUP, ANA_LID, "K1", 10, keys_only);
+    Arc::make_mut(&mut keys.info).push_name = "Ana".into();
+    play(&ingest, &[Step::Message(keys), message(GROUP, ANA_LID, "M1", 11, text("hi"))]).await;
+    assert_eq!(one(&ingest, "SELECT count(*) FROM message").await, 1, "the keys show nothing");
+    let named = "SELECT count(*) FROM person AS p JOIN message AS m ON m.sender_key = p.person_id
+                 WHERE m.wa_id = 'M1' AND p.push_name = 'Ana'";
+    assert_eq!(one(&ingest, named).await, 1);
+}
+
+/// A place keeps the map picture its sender attached (C3a); nothing asks a map service for one.
+#[tokio::test]
+async fn a_place_keeps_its_map_picture() {
+    let (_folder, ingest) = start("place").await;
+    let place = wa::Message {
+        location_message: MessageField::some(wa::message::LocationMessage {
+            degrees_latitude: Some(52.5),
+            degrees_longitude: Some(13.4),
+            jpeg_thumbnail: Some(vec![9, 9, 9]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let live = wa::Message {
+        live_location_message: MessageField::some(wa::message::LiveLocationMessage {
+            jpeg_thumbnail: Some(vec![8, 8]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    play(&ingest, &[message(ANA, ANA, "L1", 10, place), message(ANA, ANA, "L2", 11, live)]).await;
+    let pictures = "SELECT sum(length(t.jpeg)) FROM thumbnail AS t JOIN message AS m USING (msg_id) WHERE m.wa_id IN ('L1', 'L2')";
+    assert_eq!(one(&ingest, pictures).await, 5);
+}
 /// One message that can't be stored doesn't hold back the others, and isn't confirmed.
 #[tokio::test]
 async fn a_bad_message_fails_alone() {

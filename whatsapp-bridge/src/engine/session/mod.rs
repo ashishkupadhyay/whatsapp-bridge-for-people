@@ -16,9 +16,10 @@ pub(crate) mod tests;
 mod trial;
 
 use super::ingest::{Hook, Ingest};
+use super::media::{Downloads, FOLDER_LIMIT, Outcome};
 use super::query::messages::Place;
 use super::store::{Key, Store, StoreError};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 pub(crate) use status::{End, Phase, Status};
@@ -88,6 +89,8 @@ pub(crate) struct Session {
     bot: BotHandle,
     status: watch::Receiver<Status>,
     signals: Arc<reconnect::Signals>,
+    /// Received files (stage C3a).
+    media: Arc<Downloads>,
     /// Puts what the library brings into the store.
     storing: Task,
     /// Reconnecting, and asking for what is missing.
@@ -146,7 +149,8 @@ impl Session {
         let (to, client) = (ingest.clone(), bot.client());
         let (connected, stop) = (status.clone(), helping.stop.subscribe());
         helping.running.spawn(async move { reading::keep_sending(&to, &*client, connected, stop).await });
-        Ok(Self { store, ingest, bot: bot.spawn(), status, signals, storing, helping })
+        let media = Arc::new(Downloads::new(ingest.clone(), Box::new(Arc::downgrade(&bot.client())), FOLDER_LIMIT));
+        Ok(Self { store, ingest, bot: bot.spawn(), status, signals, media, storing, helping })
     }
 
     pub(crate) fn status(&self) -> watch::Receiver<Status> {
@@ -179,6 +183,17 @@ impl Session {
         async move { ingest.write(move |b| super::outbox::mark_read(b, chat, to)).await }
     }
 
+    /// Message id's file in the media folder older: there already, or once it has come.
+    pub(crate) fn download(&self, id: i64, folder: PathBuf) -> impl Future<Output = Outcome> + Send + 'static {
+        let media = self.media.clone();
+        async move { media.get(id, folder).await }
+    }
+
+    /// Stops message id's download. False when there was none.
+    pub(crate) fn cancel_download(&self, id: i64) -> bool {
+        self.media.cancel(id)
+    }
+
     /// Don't wait for the next try: there is a network again, or the PC woke up.
     pub(crate) fn reconnect_now(&self) {
         self.signals.ask();
@@ -186,6 +201,7 @@ impl Session {
 
     /// Disconnects, stores what has come, and closes the files.
     pub(crate) async fn shut_down(self) {
+        self.media.close();
         let _ = self.helping.stop.send(true);
         // The library still hands over the messages it holds, and confirms them to WhatsApp.
         let _ = timeout(CLOSING, self.bot.shutdown()).await;

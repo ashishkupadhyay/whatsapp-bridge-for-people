@@ -240,7 +240,7 @@ async fn version_2_keeps_what_was_there_and_asks_for_the_contacts_again() {
         ]
         .map(|sql| number(c, sql).expect(sql)))
     });
-    assert_eq!(checks.await.expect("read"), [3, 2, 1, -1, 9], "the contacts come again, the rest stays");
+    assert_eq!(checks.await.expect("read"), [4, 2, 1, -1, 9], "the contacts come again, the rest stays");
     store.close().await;
 }
 
@@ -265,7 +265,35 @@ async fn version_3_shows_messages_to_oneself_read() {
             .expect("acks");
         Ok((version, acks))
     });
-    assert_eq!(acks.await.expect("read"), (3, 33010), "sent and delivered to oneself are read; pending and others stay");
+    assert_eq!(acks.await.expect("read"), (4, 33010), "sent and delivered to oneself are read; pending and others stay");
+    store.close().await;
+}
+
+/// Version 4 (C3a): files to download start from nothing, and groups' members are asked for again.
+#[tokio::test]
+async fn version_4_starts_the_media_from_nothing_and_asks_for_groups_again() {
+    let folder = Folder::new("schema-v4");
+    let mut c = connect(&folder.database(), &folder.key().expect("key")).expect("open");
+    migrate(&mut c, &MIGRATIONS[..3]).expect("version 3");
+    let filled = "INSERT INTO chat (chat_id, kind, jid, members_known) VALUES (1, 1, 'g1@g.us', 1), (2, 1, 'g2@g.us', 2);
+        INSERT INTO chat (chat_id, kind, person_id, members_known) VALUES (3, 0, 0, 1);
+        INSERT INTO message (msg_id, chat_id, sender_key, wa_id, local_ts_ms, kind) VALUES (1, 1, 0, 'A', 1, 2), (2, 1, 0, 'B', 1, 2);
+        INSERT INTO media (msg_id, state, local_path) VALUES (1, 2, 'x.jpg'), (2, 3, NULL);";
+    c.batch_execute(filled).expect("filled");
+    drop(c);
+
+    let store = folder.open();
+    let checks = store.read(|c| {
+        Ok([
+            "SELECT user_version FROM pragma_user_version",
+            "SELECT count(*) FROM media WHERE state = 0 AND local_path IS NULL AND used_ms = 0",
+            "SELECT count(*) FROM sqlite_master WHERE name = 'media_here'",
+            "SELECT group_concat(members_known, ',') FROM (SELECT members_known FROM chat ORDER BY chat_id)",
+        ]
+        .map(|sql| diesel::dsl::sql::<diesel::sql_types::Text>(&format!("SELECT CAST(({sql}) AS TEXT)")).get_result::<String>(c).ok()))
+    });
+    let expected = ["4", "2", "1", "0,0,1"].map(|text| Some(text.to_owned()));
+    assert_eq!(checks.await.expect("read"), expected, "the media start again; only groups are asked for again");
     store.close().await;
 }
 

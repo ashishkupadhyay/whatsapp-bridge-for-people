@@ -35,7 +35,7 @@ use whatsapp_rust::types::events::{
     UndecryptableMessage,
 };
 use whatsapp_rust::types::message::{EditAttribute, MessageInfo};
-use whatsapp_rust::{Client, InboundDurabilityHook, Jid, async_trait};
+use whatsapp_rust::{Client, InboundDurabilityHook, Jid, Server, async_trait};
 
 /// Events per commit, when that many wait.
 const PER_COMMIT: usize = 256;
@@ -287,6 +287,14 @@ fn received(b: &mut Batch, message: &InboundMessage) -> Result<(), StoreError> {
     let content = content::read(&message.message);
     if let Content::Nothing(name) = content {
         b.count(name);
+        // Every message brings its sender's name, also one with nothing to show, such as the keys a
+        // group member sends first (C2 test: group senders showed as numbers).
+        if !info.source.is_from_me && info.source.chat.server != Server::Newsletter {
+            let ids = Ids::of([&info.source.sender].into_iter().chain(&info.source.sender_alt));
+            if let Some(sender) = identity::person(b, &ids)? {
+                learn_names(b, sender, info)?;
+            }
+        }
         return Ok(());
     }
     let Some(mut arrival) = arrival(b, info)? else { return Ok(()) };
@@ -294,6 +302,17 @@ fn received(b: &mut Batch, message: &InboundMessage) -> Result<(), StoreError> {
         arrival.expires_ms = arrival.ts_ms + i64::from(seconds) * 1000;
     }
     messages::apply(b, &arrival, content)
+}
+
+/// The names WhatsApp sent with a message: the one the sender chose, and a business's checked one.
+fn learn_names(b: &mut Batch, sender: i64, info: &MessageInfo) -> Result<(), StoreError> {
+    if let Some(name) = info.verified_name.as_ref().and_then(|verified| verified.name.as_deref()) {
+        identity::set_name(b, sender, Name::Verified, Some(name))?;
+    }
+    if !info.push_name.is_empty() {
+        identity::set_name(b, sender, Name::Push, Some(&info.push_name))?;
+    }
+    Ok(())
 }
 
 /// A message's chat, sender and time. `None` for status updates and channels.
@@ -314,12 +333,7 @@ fn arrival<'a>(b: &mut Batch, info: &'a MessageInfo) -> Result<Option<Arrival<'a
         sender
     };
     if sender != ME {
-        if let Some(name) = info.verified_name.as_ref().and_then(|verified| verified.name.as_deref()) {
-            identity::set_name(b, sender, Name::Verified, Some(name))?;
-        }
-        if !info.push_name.is_empty() {
-            identity::set_name(b, sender, Name::Push, Some(&info.push_name))?;
-        }
+        learn_names(b, sender, info)?;
     }
     // In the chat with themselves the user has read it already, as the phone shows (C2 test).
     let ack = match source.is_from_me {

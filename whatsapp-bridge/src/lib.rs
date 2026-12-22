@@ -29,6 +29,7 @@ mod reconnect;
 mod uploads;
 
 mod downloads;
+mod media_fetch;
 
 mod send_details;
 use send_details::SendDetails;
@@ -8036,60 +8037,37 @@ async fn download_media_task(
     // taken as finished by a second request, and the bubble showed an empty photo with no
     // download button (2d retest 3, 2026-12-13).
     let part_path = downloads::part_path(&out_path_str);
-    let outcome = match download_attempt(&client_arc, &params, &msg_id_str, &part_path).await {
-        Ok(()) => Ok(()),
-        // A sign-out or quit: no re-upload request.
-        Err(downloads::AttemptFailure::Shutdown) => Err(WA_ERR_CANCELLED),
-        Err(downloads::AttemptFailure::Io) => {
-            bridge_log(BRIDGE_LOG_WARNING, "wa_download_media: could not create the target file");
-            Err(WA_ERR_IO)
-        }
-        Err(first) => {
-            // The link may have expired: ask the sender's phone to upload it again.
-            bridge_log(
-                BRIDGE_LOG_WARNING,
-                &format!("wa_download_media: {}; asking the sender's phone to upload it again", first.describe()),
-            );
-            // Back to an empty ring, which the app draws as indeterminate while the phone answers
-            // (MessageContent.IsProgressIndeterminate), instead of the last attempt's percentage.
-            events::push_download_progress(&msg_id_str, 0, params.file_length as i64);
-            match request_reupload(&client_arc, &params, &chat_id_str, &msg_id_str).await {
-                downloads::Reupload::NewPath(direct_path) => {
-                    let fresh = StoredDownloadParams { direct_path, ..params.clone() };
-                    let raw_path = downloads::raw_path(&out_path_str);
-                    match download_reuploaded_copy(&client_arc, &fresh, &msg_id_str, &raw_path, &part_path).await {
-                        Ok(()) => {
-                            // Kept only once it opened: a copy that can't be opened would cost a
-                            // whole download before every later request (retest 4).
-                            if let Some(p) = MEDIA_PARAMS.lock_or_recover().as_mut().and_then(|m| m.get_mut(&msg_id_str)) {
-                                p.direct_path = fresh.direct_path.clone();
-                            }
-                            Ok(())
-                        }
-                        Err(again) => {
-                            bridge_log(
-                                BRIDGE_LOG_WARNING,
-                                &format!("wa_download_media: the phone uploaded it again, but {}", again.describe()),
-                            );
-                            Err(again.status())
-                        }
-                    }
-                }
-                downloads::Reupload::Gone => {
-                    bridge_log(BRIDGE_LOG_WARNING, "wa_download_media: the sender's phone no longer has the file");
-                    Err(WA_ERR_NOT_FOUND)
-                }
-                // The phone is off or offline: the app says so (UX-CHAT-34, retest 3).
-                downloads::Reupload::NoAnswer => Err(WA_ERR_TIMEOUT),
-                // request_reupload logged why.
-                downloads::Reupload::Failed => Err(first.status()),
+    let raw_path = downloads::raw_path(&out_path_str);
+    let target = media_fetch::Target {
+        part_path: &part_path,
+        raw_path: &raw_path,
+        progress_id: &msg_id_str,
+        cancel: None,
+        label: "wa_download_media",
+    };
+    // Who and where the message is, for the re-upload request; for entries cached before 2d from the
+    // bridge's copy of the message.
+    let origin = |own: Option<&str>| {
+        let kept = if params.chat_jid.is_none() {
+            let key = chat_id_str.strip_prefix("wa_").unwrap_or(&chat_id_str);
+            MESSAGES.lock_or_recover().as_ref().and_then(|map| {
+                map.get(key)
+                    .and_then(|list| list.iter().find(|m| m.id == msg_id_str))
+                    .map(|m| (m.isOutgoing, m.senderId.clone()))
+            })
+        } else {
+            None
+        };
+        downloads::reupload_origin(&params, &chat_id_str, kept.as_ref().map(|(out, sender)| (*out, sender.as_str())), own)
+    };
+    match media_fetch::fetch(&client_arc, &params, &msg_id_str, &target, origin).await {
+        Ok(None) => {}
+        Ok(Some(direct_path)) => {
+            if let Some(p) = MEDIA_PARAMS.lock_or_recover().as_mut().and_then(|m| m.get_mut(&msg_id_str)) {
+                p.direct_path = direct_path;
             }
         }
-    };
-
-    if let Err(status) = outcome {
-        let _ = tokio::fs::remove_file(&part_path).await;
-        return Err(status);
+        Err(status) => return Err(status),
     }
     if tokio::fs::rename(&part_path, &out_path_str).await.is_err() {
         let _ = tokio::fs::remove_file(&part_path).await;
@@ -8112,209 +8090,6 @@ async fn download_media_task(
     }
 
     Ok(out_path_str)
-}
-
-/// One download into `out_path`, stopped when no byte has moved for 30 s (plan-02 2d).
-async fn download_attempt(
-    client: &Client,
-    params: &StoredDownloadParams,
-    msg_id: &str,
-    out_path: &str,
-) -> Result<(), downloads::AttemptFailure> {
-    use whatsapp_rust::ErrorChainExt;
-    let file = create_std_file(out_path).await.map_err(|_| downloads::AttemptFailure::Io)?;
-    let watch = downloads::DownloadWatch::new();
-    let writer = downloads::ProgressFile::new(file, msg_id, params.file_length, Arc::clone(&watch));
-    match downloads::watch(&watch, client.download_to_writer(params, writer)).await? {
-        Ok(mut written) => {
-            use std::io::Write;
-            let _ = written.flush();
-            Ok(())
-        }
-        // The writer refuses bytes once the watch stopped it, so the download ends with an error.
-        Err(_) if watch.is_stopped() => Err(downloads::AttemptFailure::Stalled),
-        // A whole file that didn't check out: the writer refused to fetch it again from the other
-        // hosts (retest 4). The library's own reason went with the first host when others came
-        // after it.
-        Err(e) if watch.whole_copy_refused() => {
-            let detail = downloads::failure_detail(e.as_ref());
-            let why = if detail == "a read or write failed" { "its MAC or a hash didn't match" } else { detail };
-            bridge_log(BRIDGE_LOG_WARNING, &format!("wa_download_media: the whole file arrived, but {why}"));
-            Err(downloads::AttemptFailure::Refused)
-        }
-        Err(e) => {
-            // The media server's HTTP status (404 or 410 = the link expired), or why the file was
-            // refused and how much of it had arrived; never the URL.
-            let answer = match e.http_status() {
-                Some(status) => format!("the media server answered {status}"),
-                None => {
-                    let got = watch.most_written();
-                    let share = if params.file_length > 0 { got.saturating_mul(100) / params.file_length } else { 0 };
-                    format!("{} ({share}% of the file had arrived)", downloads::failure_detail(e.as_ref()))
-                }
-            };
-            bridge_log(BRIDGE_LOG_WARNING, &format!("wa_download_media: {answer}"));
-            Err(downloads::AttemptFailure::Failed)
-        }
-    }
-}
-
-/// Fetches the copy the phone sent again (`params` holds its new path) once, as it is, into
-/// `raw_path`, then opens it into `part_path` with the message's key (2d retest 4).
-///
-/// Since late September 2026 an Android phone encrypts this copy with a new key it never
-/// shares: it arrives whole, the same size as the original, and fails its MAC under the
-/// message's key for every media type. Other projects found no way to open it, and report that
-/// WhatsApp Web can't either (whatsapp-rust #2133, wacli #462, zapo #286). That is `Unreadable`,
-/// which the app tells the user. Fetched through `RawCiphertext`, which the library checks
-/// against the original's encrypted hash, so a success there means the copy is the original
-/// byte for byte. Logs kinds only, never hashes, keys or paths (SEC-LOG-01).
-async fn download_reuploaded_copy(
-    client: &Client,
-    params: &StoredDownloadParams,
-    msg_id: &str,
-    raw_path: &str,
-    part_path: &str,
-) -> Result<(), downloads::AttemptFailure> {
-    use whatsapp_rust::ErrorChainExt;
-    use whatsapp_rust::wacore::download::Downloadable;
-    let Some(key) = params.media_key.clone() else { return Err(downloads::AttemptFailure::Failed) };
-    let file = create_std_file(raw_path).await.map_err(|_| downloads::AttemptFailure::Io)?;
-    let watch = downloads::DownloadWatch::new();
-    let writer = downloads::ProgressFile::new(file, msg_id, params.file_length, Arc::clone(&watch));
-    let fetched = downloads::watch(&watch, client.download_to_writer(&downloads::RawCiphertext(params), writer)).await;
-    let is_original = match fetched {
-        Ok(Ok(writer)) => {
-            drop(writer);
-            true
-        }
-        // A whole copy whose bytes aren't the original's, kept by the writer for the check below.
-        Ok(Err(_)) if watch.whole_copy_refused() && !watch.is_stopped() => false,
-        Ok(Err(e)) => {
-            let _ = tokio::fs::remove_file(raw_path).await;
-            if watch.is_stopped() {
-                return Err(downloads::AttemptFailure::Stalled);
-            }
-            let answer = match e.http_status() {
-                Some(status) => format!("the media server answered {status}"),
-                None => downloads::failure_detail(e.as_ref()).to_string(),
-            };
-            bridge_log(BRIDGE_LOG_WARNING, &format!("wa_download_media: the phone's new copy: {answer}"));
-            return Err(downloads::AttemptFailure::Failed);
-        }
-        Err(stopped) => {
-            let _ = tokio::fs::remove_file(raw_path).await;
-            return Err(stopped);
-        }
-    };
-
-    let kind = params.app_info();
-    let plain = if is_original { params.file_sha256().map(<[u8]>::to_vec) } else { None };
-    let (raw, out) = (std::path::PathBuf::from(raw_path), std::path::PathBuf::from(part_path));
-    let opened = tokio::task::spawn_blocking(move || downloads::open_reuploaded_copy(&raw, &out, &key, kind, plain.as_deref())).await;
-    let _ = tokio::fs::remove_file(raw_path).await;
-    match opened {
-        Ok(Ok(_)) => {
-            if !is_original {
-                bridge_log(
-                    BRIDGE_LOG_INFO,
-                    "wa_download_media: the phone's new copy differs from the original but opens with the message's key (accepted by its MAC)",
-                );
-            }
-            Ok(())
-        }
-        Ok(Err(downloads::CopyFailure::Unreadable(why))) => {
-            bridge_log(
-                BRIDGE_LOG_WARNING,
-                &format!("wa_download_media: the phone's new copy can't be opened with the message's key ({why}); the phone most likely encrypted it with a new key it didn't share"),
-            );
-            Err(downloads::AttemptFailure::Unreadable)
-        }
-        Ok(Err(downloads::CopyFailure::Io)) => Err(downloads::AttemptFailure::Io),
-        Err(_) => Err(downloads::AttemptFailure::Failed),
-    }
-}
-
-/// Asks the sender's phone to upload the file again (plan-02 2d), naming the chat, sender and
-/// from-me flag as WhatsApp knows them.
-///
-/// Built here from the library's parts instead of `client.media_reupload()`, which addresses
-/// the request to this PC's own device (`to` = the account JID with this device's number).
-/// WhatsApp Web, whatsmeow and the library's own history-sync request send it to the account
-/// (`to_non_ad`), and in the 2d retest no request of ours was ever answered, not even with
-/// "not found" for a photo the phone no longer has.
-async fn request_reupload(client: &Client, params: &StoredDownloadParams, chat_id: &str, msg_id: &str) -> downloads::Reupload {
-    use whatsapp_rust::wacore::media_retry::{
-        build_media_retry_receipt, encrypt_media_retry_receipt, parse_media_retry_notification,
-    };
-    let Some(key) = params.media_key.as_deref() else { return downloads::Reupload::Failed };
-    let Some(own) = client.pn().map(|j| j.to_non_ad()) else { return downloads::Reupload::Failed };
-    let own_text = own.to_string();
-
-    // The bridge's copy of the message, for entries cached before 2d (no origin stored).
-    let kept = if params.chat_jid.is_none() {
-        let key = chat_id.strip_prefix("wa_").unwrap_or(chat_id);
-        MESSAGES.lock_or_recover().as_ref().and_then(|map| {
-            map.get(key)
-                .and_then(|list| list.iter().find(|m| m.id == msg_id))
-                .map(|m| (m.isOutgoing, m.senderId.clone()))
-        })
-    } else {
-        None
-    };
-    let origin = downloads::reupload_origin(
-        params,
-        chat_id,
-        kept.as_ref().map(|(out, sender)| (*out, sender.as_str())),
-        Some(&own_text),
-    );
-    let Ok(chat_jid) = origin.chat.parse::<Jid>() else {
-        bridge_log(BRIDGE_LOG_WARNING, "wa_download_media: the chat ID isn't a JID; no re-upload request");
-        return downloads::Reupload::Failed;
-    };
-    let participant: Option<Jid> = origin.participant.as_deref().and_then(|p| p.parse::<Jid>().ok()).map(|j| j.to_non_ad());
-    let Ok((ciphertext, iv)) = encrypt_media_retry_receipt(key, msg_id) else { return downloads::Reupload::Failed };
-
-    // Registered before sending, so an early answer isn't missed.
-    let waiter = client.wait_for_node(
-        whatsapp_rust::NodeFilter::tag("notification").attr("type", "mediaretry").attr("id", msg_id),
-    );
-    let receipt = build_media_retry_receipt(&own, msg_id, &chat_jid, origin.from_me, participant.as_ref(), &ciphertext, &iv);
-    if client.send_node(receipt).await.is_err() {
-        bridge_log(BRIDGE_LOG_WARNING, "wa_download_media: the re-upload request couldn't be sent");
-        return downloads::Reupload::Failed;
-    }
-    // Kinds only (SEC-LOG-01): whether it was a group and the user's own message.
-    let kind = format!(
-        "{}{}",
-        if chat_jid.to_string().ends_with("@g.us") { "group" } else { "direct chat" },
-        if origin.from_me { ", own message" } else { "" }
-    );
-    match tokio::time::timeout(downloads::REUPLOAD_TIMEOUT, waiter).await {
-        Ok(Ok(node)) => match parse_media_retry_notification(&node.get(), key) {
-            Ok(answer) => {
-                bridge_log(BRIDGE_LOG_INFO, &format!("wa_download_media: the phone answered the re-upload request ({kind}): {}", downloads::describe_reupload(&answer)));
-                downloads::classify_reupload(Some(answer))
-            }
-            Err(_) => {
-                bridge_log(BRIDGE_LOG_WARNING, &format!("wa_download_media: the phone's answer ({kind}) couldn't be read"));
-                downloads::Reupload::Failed
-            }
-        },
-        Ok(Err(_)) => {
-            bridge_log(BRIDGE_LOG_WARNING, &format!("wa_download_media: stopped waiting for the phone's answer ({kind})"));
-            downloads::Reupload::Failed
-        }
-        Err(_) => {
-            bridge_log(BRIDGE_LOG_WARNING, &format!("wa_download_media: no answer to the re-upload request in 35 s ({kind})"));
-            downloads::Reupload::NoAnswer
-        }
-    }
-}
-
-/// Creates (or truncates) a file without blocking a runtime worker thread.
-async fn create_std_file(path: &str) -> std::io::Result<std::fs::File> {
-    Ok(tokio::fs::File::create(path).await?.into_std().await)
 }
 
 /// Deletes one of the user's own messages for everyone. Async command; the

@@ -6,7 +6,7 @@ use super::tests::{ANA, BEN, GROUP, ME_PN, Step, contact, jid, joins, message, o
 use super::*;
 use crate::engine::store::sql::rows;
 use diesel::sql_types::Text;
-use whatsapp_rust::features::{GroupMetadata, GroupParticipant, ParticipantType};
+use whatsapp_rust::features::{GroupMetadata, GroupParticipant, GroupParticipantDetails, ParticipantType};
 use whatsapp_rust::types::events::AppStateApplied;
 
 fn page(from: u64, version: u64) -> Arc<Event> {
@@ -118,6 +118,27 @@ async fn the_servers_member_list_replaces_the_historys_and_follows_changes() {
     assert_eq!(members(&ingest).await.len(), 3, "the last known members stay");
 }
 
+/// Where the server sends a member's name, someone without one gets it; a name of their own stays (C2
+/// test: group senders showed as numbers).
+#[tokio::test]
+async fn the_servers_member_names_fill_only_missing_ones() {
+    let (_folder, ingest) = start("member-names").await;
+    let mut from_ben = super::tests::inbound(GROUP, BEN, "B1", 10, text("hi"));
+    Arc::make_mut(&mut from_ben.info).push_name = "Benny".into();
+    play(&ingest, &[Step::Message(from_ben)]).await;
+    let mut answer_with_names = metadata(&[(ANA, ParticipantType::Member), (BEN, ParticipantType::Member)]);
+    for member in &mut answer_with_names.participants {
+        let mut details = GroupParticipantDetails::default();
+        details.display_name = Some(if member.jid == jid(ANA) { "Ana" } else { "Ben from the server" }.into());
+        member.details = Some(Box::new(details));
+    }
+    ask(&ingest).await;
+    answer(&ingest, Some(answer_with_names)).await;
+    let names = "SELECT pn || ' ' || push_name FROM person WHERE push_name IS NOT NULL ORDER BY pn";
+    let names: Vec<String> = ingest.store.read(move |c| rows::<Text, _>(c, names, &[])).await.expect("read");
+    assert_eq!(names, [format!("{ANA} Ana"), format!("{BEN} Benny")]);
+    assert_eq!(one(&ingest, "SELECT value FROM counter WHERE name = 'group_member_names'").await, 2);
+}
 /// Nobody sends an event again, so it waits for room. The clock is paused: waiting takes no time.
 #[tokio::test(start_paused = true)]
 async fn a_full_disk_loses_nothing() {

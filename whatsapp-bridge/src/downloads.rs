@@ -89,10 +89,19 @@ pub(crate) struct DownloadWatch {
     /// The whole file arrived and the library refused it (MAC or hash), so the writer refused to
     /// start it again from the next media host (`ProgressFile::truncate`).
     whole_copy_refused: AtomicBool,
+    /// The new core's stop for this one download (plan-09 C3a); the old core has none.
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl DownloadWatch {
+    /// A watch without a cancel of its own; the tests use it.
+    #[cfg(test)]
     pub(crate) fn new() -> Arc<Self> {
+        Self::with_cancel(None)
+    }
+
+    /// A watch that also stops when cancel is set.
+    pub(crate) fn with_cancel(cancel: Option<Arc<AtomicBool>>) -> Arc<Self> {
         Arc::new(Self {
             started: Instant::now(),
             generation: GENERATION.load(Ordering::SeqCst),
@@ -100,6 +109,7 @@ impl DownloadWatch {
             stopped: AtomicBool::new(false),
             most_written: AtomicU64::new(0),
             whole_copy_refused: AtomicBool::new(false),
+            cancel,
         })
     }
 
@@ -129,9 +139,14 @@ impl DownloadWatch {
         self.most_written.load(Ordering::Relaxed)
     }
 
-    /// True once stalled, or after a sign-out or quit.
+    /// True once stalled, or after a sign-out, quit or cancel.
     pub(crate) fn is_stopped(&self) -> bool {
-        self.stopped.load(Ordering::SeqCst) || GENERATION.load(Ordering::SeqCst) != self.generation
+        self.stopped.load(Ordering::SeqCst) || self.is_cancelled()
+    }
+
+    /// True after a sign-out, quit or cancel: the download isn't wanted any more.
+    pub(crate) fn is_cancelled(&self) -> bool {
+        GENERATION.load(Ordering::SeqCst) != self.generation || self.cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst))
     }
 
     fn stop(&self) {

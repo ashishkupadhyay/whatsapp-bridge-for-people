@@ -333,6 +333,96 @@ async fn ids(ingest: &Ingest, sql: &'static str) -> Vec<String> {
     ingest.store.read(move |c| rows::<Text, String>(c, sql, &[])).await.expect("IDs")
 }
 
+/// Where group senders' names come from in a recording, and how many the store ends up without (C2
+/// test: most group senders showed as numbers). Numbers only. Run with `--ignored --nocapture`.
+#[tokio::test]
+#[ignore = "a look at this PC's recordings"]
+async fn where_group_senders_names_come_from() {
+    use std::collections::{BTreeMap, HashMap};
+    let bare = |id: &str| match id.split_once('@') {
+        Some((user, server)) => format!("{}@{server}", user.split(':').next().unwrap_or(user)),
+        None => id.to_owned(),
+    };
+    for recording in recordings() {
+        let mut report = BTreeMap::<String, i64>::new();
+        let mut add = |key: String, n: i64| *report.entry(key).or_default() += n;
+        // Sender, and whether one of their messages came with a name.
+        let mut senders = HashMap::<String, bool>::new();
+        let (mut listed, mut partner) = (HashSet::<String>::new(), HashMap::<String, String>::new());
+        for bytes in &recording.history {
+            let history = history_sync_decode(bytes).expect("a chunk");
+            let kind = format!("{:?}", history.sync_type);
+            add(format!("chunks {kind}"), 1);
+            add(format!("listed names {kind}"), history.pushnames.len() as i64);
+            for name in &history.pushnames {
+                let id = bare(name.id.as_deref().unwrap_or_default());
+                add(format!("listed names by {}", id.rsplit('@').next().unwrap_or_default()), 1);
+                listed.insert(id);
+            }
+            for pair in &history.phone_number_to_lid_mappings {
+                if let (Some(pn), Some(lid)) = (pair.pn_jid.as_deref(), pair.lid_jid.as_deref()) {
+                    partner.insert(bare(pn), bare(lid));
+                    partner.insert(bare(lid), bare(pn));
+                }
+            }
+            add(format!("number-LID pairs {kind}"), history.phone_number_to_lid_mappings.len() as i64);
+            add(format!("inline contacts {kind}"), history.inline_contacts.len() as i64);
+            for conversation in history.conversations.iter().filter(|c| c.id.ends_with("@g.us")) {
+                add(format!("group conversations {kind}"), 1);
+                add(format!("group member lists' members {kind}"), conversation.participant.len() as i64);
+                for message in conversation.messages.iter().filter_map(|m| m.message.as_option()) {
+                    let Some(key) = message.key.as_option() else { continue };
+                    let Some(sender) = message.participant.as_deref().or(key.participant.as_deref()) else { continue };
+                    if key.from_me.unwrap_or_default() {
+                        continue;
+                    }
+                    let named = message.push_name.as_deref().is_some_and(|name| !name.is_empty());
+                    add(format!("group messages from others {kind}"), 1);
+                    add(format!("  of them with a name {kind}"), i64::from(named));
+                    add(format!("  of them notices {kind}"), i64::from(message.message_stub_type.is_some()));
+                    *senders.entry(bare(sender)).or_default() |= named;
+                }
+            }
+        }
+        for step in &recording.steps {
+            let Step::Messages(messages) = step else { continue };
+            for message in messages.iter().filter(|m| m.info.source.is_group && !m.info.source.is_from_me) {
+                let named = !message.info.push_name.is_empty();
+                add("live group messages from others".into(), 1);
+                add("  of them with a name (live)".into(), i64::from(named));
+                *senders.entry(bare(&message.info.source.sender.to_string())).or_default() |= named;
+            }
+        }
+        let (_folder, ingest) = play(&recording, Way { per_commit: 256, history_at_once: false, times: 1 }).await;
+        let named_in_store: HashSet<String> = ids(&ingest, "SELECT j.jid FROM person_jid AS j JOIN person AS p
+            ON p.person_id = j.person_id WHERE coalesce(p.saved_name, p.verified_name, p.push_name) IS NOT NULL")
+        .await
+        .into_iter()
+        .collect();
+        for (sender, named) in &senders {
+            let via_partner = partner.get(sender).is_some_and(|other| listed.contains(other));
+            let how = match (named, listed.contains(sender), via_partner) {
+                (true, _, _) => "a message brought it",
+                (false, true, _) => "only the name list, same ID",
+                (false, false, true) => "only the name list, the other ID",
+                (false, false, false) => "none anywhere",
+            };
+            add(format!("group senders: {how}"), 1);
+            add(format!("group senders: {how}, named in the store"), i64::from(named_in_store.contains(sender)));
+            add(format!("group senders by {}", sender.rsplit('@').next().unwrap_or_default()), 1);
+        }
+        let unnamed = "SELECT count(*) FROM person AS p WHERE p.saved_name IS NULL AND p.verified_name IS NULL
+            AND p.push_name IS NULL AND p.person_id <> 0 AND EXISTS (SELECT 1 FROM message AS m JOIN chat AS c
+            ON c.chat_id = m.chat_id WHERE c.kind = 1 AND m.sender_key = p.person_id)";
+        add("store: group senders without a name".into(), one(&ingest, unnamed).await);
+        let all = "SELECT count(DISTINCT m.sender_key) FROM message AS m JOIN chat AS c ON c.chat_id = m.chat_id
+            WHERE c.kind = 1 AND m.sender_key <> 0";
+        add("store: group senders".into(), one(&ingest, all).await);
+        println!("== {}", recording.name);
+        report.iter().for_each(|(key, n)| println!("{key}: {n}"));
+    }
+}
+
 #[tokio::test]
 async fn recordings_end_the_same_however_they_are_played() {
     for recording in recordings() {

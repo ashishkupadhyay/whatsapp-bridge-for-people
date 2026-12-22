@@ -116,3 +116,124 @@ async fn open_times() {
     println!("{report}");
     store.close().await;
 }
+
+/// How much room messages take beside media (plan C3, "Clearing a chat"): counts and bytes only.
+const SPACE: &[(&str, &str)] = &[
+    ("file: pages page_size", "SELECT printf('%d %d', (SELECT page_count FROM pragma_page_count), (SELECT page_size FROM pragma_page_size))"),
+    ("tables by bytes on disk (dbstat)", "SELECT printf('%s %d', name, sum(pgsize)) FROM dbstat GROUP BY name ORDER BY sum(pgsize) DESC LIMIT 14"),
+    ("messages: count text_bytes caption_bytes details_bytes preview_bytes", "SELECT printf('%d %d %d %d %d', count(*), coalesce(sum(length(CAST(text AS BLOB))), 0), coalesce(sum(length(CAST(caption AS BLOB))), 0), coalesce(sum(length(CAST(details AS BLOB))), 0), coalesce(sum(length(CAST(quoted_preview AS BLOB))), 0)) FROM message"),
+    ("small pictures: count bytes", "SELECT printf('%d %d', count(*), coalesce(sum(length(jpeg)), 0)) FROM thumbnail"),
+    ("media on WhatsApp by kind: kind count bytes", "SELECT printf('%d %d %d', m.kind, count(*), coalesce(sum(d.size), 0)) FROM media AS d JOIN message AS m ON m.msg_id = d.msg_id GROUP BY m.kind ORDER BY m.kind"),
+    ("messages by age: last_30_days 31_to_365 older", "SELECT printf('%d %d %d', sum(ts_ms >= n - 30 * 86400000), sum(ts_ms < n - 30 * 86400000 AND ts_ms >= n - 365 * 86400000), sum(ts_ms < n - 365 * 86400000)) FROM message, (SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER) AS n)"),
+    ("media bytes by age: last_30_days 31_to_365 older", "SELECT printf('%d %d %d', coalesce(sum(CASE WHEN m.ts_ms >= n - 30 * 86400000 THEN d.size END), 0), coalesce(sum(CASE WHEN m.ts_ms < n - 30 * 86400000 AND m.ts_ms >= n - 365 * 86400000 THEN d.size END), 0), coalesce(sum(CASE WHEN m.ts_ms < n - 365 * 86400000 THEN d.size END), 0)) FROM media AS d JOIN message AS m ON m.msg_id = d.msg_id, (SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER) AS n)"),
+    ("busiest chats: messages", "SELECT printf('%d', count(*)) FROM message GROUP BY chat_id ORDER BY count(*) DESC LIMIT 5"),
+    ("chats: count with_messages", "SELECT printf('%d %d', (SELECT count(*) FROM chat), (SELECT count(DISTINCT chat_id) FROM message))"),
+];
+
+fn open_copy() -> Store {
+    let folder = PathBuf::from(std::env::var_os(FOLDER).expect("PEOPLE_INSPECT_FOLDER"));
+    let database = folder.join("whatsapp_data.db");
+    let key = Key::load_or_create(&folder.join("db.key.dpapi"), &[&database], ENTROPY).expect("the key");
+    Store::open(&database, key).expect("the store")
+}
+
+#[tokio::test]
+#[ignore = "looks at a copy of the app's store; see the file's comment"]
+async fn space() {
+    let store = open_copy();
+    let report = store
+        .read(|c: &mut SqliteConnection| {
+            let mut out = String::new();
+            for (title, sql) in SPACE {
+                out.push_str(&format!("== {title}\n"));
+                match rows::<Text, String>(c, sql, &[]) {
+                    Ok(lines) => lines.iter().for_each(|line| out.push_str(&format!("{line}\n"))),
+                    Err(error) => out.push_str(&format!("(failed: {error:?})\n")),
+                }
+            }
+            Ok::<_, StoreError>(out)
+        })
+        .await
+        .expect("read");
+    println!("{report}");
+    store.close().await;
+}
+
+/// Whether the old core's cache (`cache.json` in the folder, a copy of `whatsapp_session.db.cache.json`)
+/// has names for the group senders the store has none for, and where they come from. Counts only.
+#[tokio::test]
+#[ignore = "looks at a copy of the app's store; see the file's comment"]
+async fn old_names() {
+    use std::collections::{HashMap, HashSet};
+    let folder = PathBuf::from(std::env::var_os(FOLDER).expect("PEOPLE_INSPECT_FOLDER"));
+    let old: serde_json::Value = serde_json::from_slice(&std::fs::read(folder.join("cache.json")).expect("cache.json")).expect("json");
+    // A JID without its device part: "123:4@lid" is "123@lid".
+    let bare = |jid: &str| match (jid.find(':'), jid.find('@')) {
+        (Some(colon), Some(at)) if colon < at => format!("{}{}", &jid[..colon], &jid[at..]),
+        _ => jid.to_owned(),
+    };
+    let map = |name: &str| -> HashMap<String, String> {
+        old[name].as_object().map(|o| o.iter().filter_map(|(k, v)| Some((bare(k), v.as_str()?.trim().to_owned()))).filter(|(_, v)| !v.is_empty()).collect()).unwrap_or_default()
+    };
+    let (push, saved, lids) = (map("pushnames"), map("contact_names"), map("lid_mappings"));
+    let mut from_messages: HashMap<String, String> = HashMap::new();
+    for list in old["messages"].as_object().into_iter().flat_map(|o| o.values()) {
+        for m in list.as_array().into_iter().flatten() {
+            let (Some(id), Some(name)) = (m["senderId"].as_str(), m["senderName"].as_str()) else { continue };
+            let name = name.trim();
+            // A number shown in place of a name isn't one.
+            if !name.is_empty() && !name.trim_start_matches('+').chars().all(|c| c.is_ascii_digit() || c == ' ') {
+                from_messages.insert(bare(id), name.to_owned());
+            }
+        }
+    }
+    let store = open_copy();
+    let (unnamed, named, names) = store
+        .read(|c: &mut SqliteConnection| {
+            let mut pick = |sql: &str| -> Result<Vec<(i64, String)>, StoreError> {
+                Ok(rows::<Text, String>(c, sql, &[])?.into_iter().filter_map(|r| { let (a, b) = r.split_once('|')?; Some((a.parse().ok()?, b.to_owned())) }).collect())
+            };
+            let ids = "SELECT printf('%d|%s', p.person_id, j.jid) FROM person AS p JOIN person_jid AS j ON j.person_id = p.person_id WHERE p.person_id <> 0
+                AND EXISTS (SELECT 1 FROM message AS m JOIN chat AS c ON c.chat_id = m.chat_id WHERE c.kind = 1 AND m.sender_key = p.person_id) AND ";
+            let unnamed = pick(&format!("{ids} p.saved_name IS NULL AND p.verified_name IS NULL AND p.push_name IS NULL"))?;
+            let named = pick(&format!("{ids} p.push_name IS NOT NULL AND p.saved_name IS NULL"))?;
+            // Kept in memory to compare, never printed (SEC-LOG-01).
+            let names = pick("SELECT printf('%d|%s', person_id, trim(push_name)) FROM person WHERE push_name IS NOT NULL AND saved_name IS NULL")?;
+            Ok::<_, StoreError>((unnamed, named, names.into_iter().collect::<HashMap<i64, String>>()))
+        })
+        .await
+        .expect("read");
+    store.close().await;
+
+    let group = |list: Vec<(i64, String)>| {
+        let mut people: HashMap<i64, Vec<String>> = HashMap::new();
+        for (person, jid) in list {
+            let jid = bare(&jid);
+            let other = lids.get(&jid).cloned();
+            let ids = people.entry(person).or_default();
+            ids.push(jid);
+            ids.extend(other);
+        }
+        people
+    };
+    let find = |ids: &[String], names: &HashMap<String, String>| ids.iter().find_map(|id| names.get(id).cloned());
+    let unnamed = group(unnamed);
+    let (mut by_push, mut by_saved, mut by_message, mut any) = (0, 0, 0, HashSet::new());
+    for (person, ids) in &unnamed {
+        if find(ids, &push).is_some() { by_push += 1; any.insert(*person); }
+        if find(ids, &saved).is_some() { by_saved += 1; any.insert(*person); }
+        if find(ids, &from_messages).is_some() { by_message += 1; any.insert(*person); }
+    }
+    let named = group(named);
+    let (mut same, mut differs, mut missing) = (0, 0, 0);
+    for (person, ids) in &named {
+        match find(ids, &push) {
+            Some(old) if names.get(person) == Some(&old) => same += 1,
+            Some(_) => differs += 1,
+            None => missing += 1,
+        }
+    }
+    println!("old cache: push_names {} saved_names {} lid_mappings {} senders_named_in_messages {}", push.len(), saved.len(), lids.len(), from_messages.len());
+    println!("unnamed group senders {}: old_push_name {by_push} old_saved_name {by_saved} old_message_name {by_message} any {}", unnamed.len(), any.len());
+    println!("push-named group senders {}: old_same {same} old_differs {differs} old_has_none {missing}", named.len());
+}
