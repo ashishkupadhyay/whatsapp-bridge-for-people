@@ -240,7 +240,32 @@ async fn version_2_keeps_what_was_there_and_asks_for_the_contacts_again() {
         ]
         .map(|sql| number(c, sql).expect(sql)))
     });
-    assert_eq!(checks.await.expect("read"), [2, 2, 1, -1, 9], "the contacts come again, the rest stays");
+    assert_eq!(checks.await.expect("read"), [3, 2, 1, -1, 9], "the contacts come again, the rest stays");
+    store.close().await;
+}
+
+/// Version 3: messages to oneself from another device become read; nothing else changes.
+#[tokio::test]
+async fn version_3_shows_messages_to_oneself_read() {
+    let folder = Folder::new("schema-v3");
+    let mut c = connect(&folder.database(), &folder.key().expect("key")).expect("open");
+    migrate(&mut c, &MIGRATIONS[..2]).expect("version 2");
+    let filled = "INSERT INTO person (person_id, lid) VALUES (5, '71111@lid');
+        INSERT INTO chat (chat_id, kind, person_id) VALUES (1, 0, 0), (2, 0, 5);
+        INSERT INTO message (msg_id, chat_id, sender_key, wa_id, local_ts_ms, kind, ack) VALUES
+            (1, 1, 0, 'A', 1, 1, 1), (2, 1, 0, 'B', 1, 1, 2), (3, 1, 0, 'C', 1, 1, 0),
+            (4, 2, 0, 'D', 1, 1, 1), (5, 2, 5, 'E', 1, 1, 0);";
+    c.batch_execute(filled).expect("filled");
+    drop(c);
+
+    let store = folder.open();
+    let acks = store.read(|c| {
+        let version = number(c, "PRAGMA user_version").expect("version");
+        let acks = number(c, "SELECT sum(ack * (CASE msg_id WHEN 1 THEN 10000 WHEN 2 THEN 1000 WHEN 3 THEN 100 WHEN 4 THEN 10 ELSE 1 END)) FROM message")
+            .expect("acks");
+        Ok((version, acks))
+    });
+    assert_eq!(acks.await.expect("read"), (3, 33010), "sent and delivered to oneself are read; pending and others stay");
     store.close().await;
 }
 

@@ -30,19 +30,30 @@ struct Range {
 /// The user read `chat` up to `to` on this PC: the counts change at once, and the receipts wait in
 /// the outbox. `false`: it was read that far already.
 pub(crate) fn mark_read(b: &mut Batch, chat: i64, to: Place) -> Result<bool, StoreError> {
-    let Some((ts_ms, msg_id)) = row!(b.c, (BigInt, BigInt), "SELECT read_ts_ms, read_msg_id FROM chat WHERE chat_id = ?", chat)?
+    let Some((ts_ms, msg_id, older, marked)): Option<(i64, i64, i64, i64)> = row!(
+        b.c,
+        (BigInt, BigInt, BigInt, BigInt),
+        "SELECT read_ts_ms, read_msg_id, unread_older, marked_unread FROM chat WHERE chat_id = ?",
+        chat,
+    )?
     else {
         return Ok(false);
     };
-    if (to.ts_ms, to.id) <= (ts_ms, msg_id) {
+    let ahead = (to.ts_ms, to.id) > (ts_ms, msg_id);
+    // A count from the phone's history leaves the read place at its newest message, with the last
+    // `older` received ones unread (C2 test: such chats never cleared).
+    if !ahead && older == 0 && marked == 0 {
         return Ok(false);
     }
+    let start = if older > 0 { before_unread(b, chat, (ts_ms, msg_id), older)? } else { (ts_ms, msg_id) };
     read_up_to(b, chat, to.ts_ms, to.id)?;
     b.touch(chat);
     let key = format!("read:{chat}");
     let waiting: Option<Vec<u8>> = row!(b.c, Binary, "SELECT payload FROM outbox WHERE wa_id = ?", &key)?;
-    let from = waiting.and_then(|payload| serde_json::from_slice::<Range>(&payload).ok()).map_or((ts_ms, msg_id), |range| range.from);
-    let payload = serde_json::to_vec(&Range { from, to: (to.ts_ms, to.id) }).unwrap_or_default();
+    let waiting = waiting.and_then(|payload| serde_json::from_slice::<Range>(&payload).ok());
+    let from = waiting.map_or(start, |range| range.from.min(start));
+    let to = (to.ts_ms, to.id).max((ts_ms, msg_id)).max(waiting.map_or((0, 0), |range| range.to));
+    let payload = serde_json::to_vec(&Range { from, to }).unwrap_or_default();
     sql!(
         b.c,
         "INSERT INTO outbox (wa_id, chat_id, kind, payload, created_ms) VALUES (?, ?, ?, ?, ?)
@@ -55,6 +66,22 @@ pub(crate) fn mark_read(b: &mut Batch, chat: i64, to: Place) -> Result<bool, Sto
     )?;
     b.count("read_on_pc");
     Ok(true)
+}
+
+/// Where the phone's unread messages start: after the received message `count` places below `read`.
+fn before_unread(b: &mut Batch, chat: i64, read: (i64, i64), count: i64) -> Result<(i64, i64), StoreError> {
+    let found = row!(
+        b.c,
+        (BigInt, BigInt),
+        "SELECT ts_ms, msg_id FROM message
+         WHERE chat_id = ? AND (ts_ms, msg_id) <= (?, ?) AND sender_key <> 0 AND kind NOT IN (0, 16) AND deleted_for_me = 0
+         ORDER BY ts_ms DESC, msg_id DESC LIMIT 1 OFFSET ?",
+        chat,
+        read.0,
+        read.1,
+        count,
+    )?;
+    Ok(found.unwrap_or((0, 0)))
 }
 
 /// Read receipts for one chat, as the library sends them.

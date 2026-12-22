@@ -321,12 +321,18 @@ fn arrival<'a>(b: &mut Batch, info: &'a MessageInfo) -> Result<Option<Arrival<'a
             identity::set_name(b, sender, Name::Push, Some(&info.push_name))?;
         }
     }
+    // In the chat with themselves the user has read it already, as the phone shows (C2 test).
+    let ack = match source.is_from_me {
+        false => 0,
+        true if !source.is_group && identity::peer(b, chat)? == Some(ME) => receipts::READ,
+        true => receipts::SENT,
+    };
     Ok(Some(Arrival {
         chat,
         sender,
         wa_id: &info.id,
         ts_ms: info.timestamp.timestamp_millis().max(0),
-        ack: if source.is_from_me { receipts::SENT } else { 0 },
+        ack,
         starred: false,
         expires_ms: 0,
         by_admin: source.is_group && info.edit == EditAttribute::AdminRevoke,

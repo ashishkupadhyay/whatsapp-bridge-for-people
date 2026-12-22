@@ -6,6 +6,7 @@ use super::query::messages::{self, Part, Place};
 use crate::engine::ingest::now_ms;
 use crate::engine::ingest::tests::{ANA, BEN, GROUP, ME_PN, message, play, start, text};
 use crate::engine::ingest::Ingest;
+use crate::engine::store::sql::sql;
 
 /// The chat's ID and where each of its messages is, by WhatsApp's ID.
 pub(super) async fn chat_and_places(ingest: &Ingest, jid: &'static str) -> (i64, Vec<(String, Place)>) {
@@ -92,4 +93,31 @@ async fn reading_on_the_pc_clears_the_count_at_once_and_tells_whatsapp_later() {
     let next = ingest.store().read(outbox::next_due).await.expect("read").expect("one waits");
     assert!(next > now_ms() + 20_000, "about half a minute");
     assert_eq!(without_id(due(&ingest, next).await), [ben_reads]);
+}
+
+/// The phone's history counts the last messages as unread and leaves the read place at the newest
+/// one. Reading on the PC clears that count, and the receipts cover those messages (C2 test).
+#[tokio::test]
+async fn reading_clears_a_count_that_came_with_history() {
+    let (_folder, ingest) = start("outbox-history-read").await;
+    play(&ingest, &a_group_and_ben()).await;
+    let (group, places) = chat_and_places(&ingest, GROUP).await;
+    let newest = place(&places, "G5");
+    ingest
+        .write(move |b| {
+            sql!(b.c, "UPDATE chat SET unread_older = 2, read_ts_ms = ?, read_msg_id = ? WHERE chat_id = ?", newest.ts_ms, newest.id, group)?;
+            b.touch(group);
+            Ok(())
+        })
+        .await
+        .expect("written");
+    assert_eq!(unread(&ingest, group).await, 2);
+
+    assert!(mark(&ingest, group, newest).await, "the count was the phone's");
+    assert_eq!(unread(&ingest, group).await, 0);
+    let due_now = due(&ingest, now_ms()).await;
+    assert_eq!(due_now.len(), 1);
+    // The last two received: G3 (Ana) and G5 (Ben); G4 is the user's own.
+    assert_eq!(due_now[0].messages, vec![(Some(ANA.to_owned()), ids(&["G3"])), (Some(BEN.to_owned()), ids(&["G5"]))]);
+    assert!(!mark(&ingest, group, newest).await, "read already");
 }

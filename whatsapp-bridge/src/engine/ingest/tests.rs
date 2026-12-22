@@ -530,6 +530,16 @@ async fn a_group_message_is_read_once_every_member_read_it() {
     assert_eq!(one(&ingest, "SELECT count(*) FROM message WHERE kind = 16").await, 2, "each notice once");
 }
 
+/// The phone shows what the user sent to themselves as read: no receipt ever comes for it (C2 test).
+#[tokio::test]
+async fn a_message_to_oneself_is_read() {
+    let (_folder, ingest) = start("to-oneself").await;
+    play(&ingest, &[message(ME_PN, ME_PN, "S1", 10, text("note")), message(ANA, ME_PN, "M1", 11, text("sent"))]).await;
+    assert_eq!(one(&ingest, "SELECT ack FROM message WHERE wa_id = 'S1'").await, receipts::READ);
+    assert_eq!(one(&ingest, "SELECT ack FROM message WHERE wa_id = 'M1'").await, receipts::SENT);
+    assert_eq!(one(&ingest, "SELECT count(*) FROM chat AS c JOIN message AS m ON m.chat_id = c.chat_id WHERE c.person_id = 0").await, 1);
+}
+
 #[tokio::test]
 async fn the_servers_time_and_errors_reach_the_sent_message() {
     let (_folder, ingest) = start("acks").await;

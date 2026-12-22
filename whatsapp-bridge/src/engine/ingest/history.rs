@@ -39,6 +39,16 @@ pub(crate) fn save(b: &mut Batch, chunk: &LazyHistorySync) -> Result<(), StoreEr
         Some(&chunk.compressed_bytes()[..]),
     )?;
     b.count("history_chunks");
+    // Which kinds came, to find out why most group senders have no name (C2 test).
+    b.count(match i64::from(chunk.sync_type()) {
+        0 => "history_chunks_bootstrap",
+        2 => "history_chunks_full",
+        3 => "history_chunks_recent",
+        4 => "history_chunks_push_name",
+        5 => "history_chunks_non_blocking",
+        6 => "history_chunks_on_demand",
+        _ => "history_chunks_other",
+    });
     Ok(())
 }
 
@@ -140,6 +150,7 @@ fn people(b: &mut Batch, rest: &wa::HistorySync) -> Result<(), StoreError> {
         let Some(push) = name.pushname.as_deref().filter(|&name| name != "-") else { continue };
         if let Some(person) = identity::person(b, &Ids::parse([name.id.as_deref()]))? {
             identity::set_name(b, person, Name::Push, Some(push))?;
+            b.count("history_push_names");
         }
     }
     Ok(())

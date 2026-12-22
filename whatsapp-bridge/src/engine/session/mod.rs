@@ -4,6 +4,8 @@
 mod device_store;
 mod reading;
 #[cfg(test)]
+mod inspect;
+#[cfg(test)]
 mod reading_tests;
 mod reconnect;
 mod recover;
