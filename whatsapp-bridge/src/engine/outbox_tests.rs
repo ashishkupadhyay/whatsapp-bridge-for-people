@@ -121,3 +121,30 @@ async fn reading_clears_a_count_that_came_with_history() {
     assert_eq!(due_now[0].messages, vec![(Some(ANA.to_owned()), ids(&["G3"])), (Some(BEN.to_owned()), ids(&["G5"]))]);
     assert!(!mark(&ingest, group, newest).await, "read already");
 }
+/// C3b: only a received voice or video note becomes played, once; it shows played at once.
+#[tokio::test]
+async fn only_a_received_note_becomes_played_and_only_once() {
+    use crate::engine::ingest::tests::voice;
+    use crate::engine::store::sql::row;
+    use diesel::sql_types::BigInt;
+    let (_folder, ingest) = start("played-rules").await;
+    play(&ingest, &[message(ANA, ANA, "V1", 10, voice()), message(ANA, ME_PN, "V2", 11, voice()), message(ANA, ANA, "T1", 12, text("hi"))]).await;
+    let id = |wa_id: &'static str| {
+        let ingest = &ingest;
+        async move { ingest.store().read(move |c| row!(c, BigInt, "SELECT msg_id FROM message WHERE wa_id = ?", wa_id)).await.expect("read").expect("one") }
+    };
+    let played = |id: i64| {
+        let ingest = &ingest;
+        async move { ingest.write(move |b| outbox::mark_played(b, id)).await.expect("written") }
+    };
+    let (received, mine, words) = (id("V1").await, id("V2").await, id("T1").await);
+    assert!(played(received).await);
+    assert!(!played(received).await, "once");
+    assert!(!played(mine).await, "the user's own note isn't played by them");
+    assert!(!played(words).await, "only notes");
+    let ack = ingest.store().read(move |c| row!(c, BigInt, "SELECT ack FROM message WHERE msg_id = ?", received));
+    assert_eq!(ack.await.expect("read"), Some(4));
+    let due = ingest.store().read(|c| outbox::due_played(c, now_ms())).await.expect("read");
+    assert_eq!(due.len(), 1);
+    assert_eq!((due[0].chat.as_str(), due[0].group, due[0].sender.as_deref(), due[0].wa_id.as_str()), (ANA, false, None, "V1"));
+}

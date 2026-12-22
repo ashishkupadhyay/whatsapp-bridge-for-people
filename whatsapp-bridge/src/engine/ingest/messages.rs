@@ -291,6 +291,7 @@ pub(crate) fn clear_if_deleted(b: &mut Batch, id: i64) -> Result<(), StoreError>
     if cleared > 0 {
         sql!(b.c, "DELETE FROM media WHERE msg_id = ?", id)?;
         sql!(b.c, "DELETE FROM thumbnail WHERE msg_id = ?", id)?;
+        sql!(b.c, "DELETE FROM preview WHERE msg_id = ?", id)?;
         sql!(b.c, "DELETE FROM reaction WHERE msg_id = ?", id)?;
     }
     Ok(())
@@ -398,6 +399,20 @@ fn add_files(b: &mut Batch, id: i64, body: &Body) -> Result<(), StoreError> {
     }
     if let Some(jpeg) = body.thumbnail {
         sql!(b.c, "INSERT OR IGNORE INTO thumbnail (msg_id, jpeg) VALUES (?, ?)", id, Some(jpeg))?;
+    }
+    if let Some(p) = &body.preview {
+        sql!(
+            b.c,
+            "INSERT OR IGNORE INTO preview (msg_id, direct_path, media_key, sha256, enc_sha256, width, height)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            id,
+            Some(p.direct_path),
+            Some(p.media_key),
+            p.sha256,
+            Some(p.enc_sha256),
+            p.width.map(i64::from),
+            p.height.map(i64::from),
+        )?;
     }
     Ok(())
 }

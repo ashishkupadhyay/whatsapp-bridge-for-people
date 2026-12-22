@@ -21,6 +21,8 @@ const AFTER_WRITES: Duration = Duration::from_millis(300);
 #[async_trait]
 pub(super) trait Sender: Send + Sync {
     async fn mark_read(&self, chat: &Jid, sender: Option<&Jid>, ids: &[&str]) -> Result<(), NotSent>;
+
+    async fn mark_played(&self, chat: &Jid, sender: Option<&Jid>, ids: &[&str]) -> Result<(), NotSent>;
 }
 
 pub(super) struct NotSent;
@@ -29,6 +31,10 @@ pub(super) struct NotSent;
 impl Sender for Client {
     async fn mark_read(&self, chat: &Jid, sender: Option<&Jid>, ids: &[&str]) -> Result<(), NotSent> {
         Client::mark_as_read(self, chat, sender, ids).await.map_err(|_| NotSent)
+    }
+
+    async fn mark_played(&self, chat: &Jid, sender: Option<&Jid>, ids: &[&str]) -> Result<(), NotSent> {
+        Client::mark_as_played(self, chat, sender, ids).await.map_err(|_| NotSent)
     }
 }
 
@@ -51,11 +57,18 @@ pub(super) async fn keep_sending(
         }
         committed.borrow_and_update();
         let due = ingest.store().read(|c| outbox::due_reads(c, now_ms())).await.unwrap_or_default();
+        let mut going = true;
         for reads in due {
             let went = send(sender, &reads).await;
-            let id = reads.outbox_id;
-            let noted = ingest.write(move |b| if went { outbox::sent(b, id) } else { outbox::later(b, id) }).await;
-            if !went || noted.is_err() {
+            if !note(ingest, reads.outbox_id, went).await {
+                going = false;
+                break;
+            }
+        }
+        let played = if going { ingest.store().read(|c| outbox::due_played(c, now_ms())).await.unwrap_or_default() } else { Vec::new() };
+        for note_played in played {
+            let went = send_played(sender, &note_played).await;
+            if !note(ingest, note_played.outbox_id, went).await {
                 break;
             }
         }
@@ -72,6 +85,24 @@ pub(super) async fn keep_sending(
             () = stopped(stop.clone()) => return,
         }
     }
+}
+
+/// Takes a receipt out of the outbox or keeps it for later. `false`: stop for now.
+async fn note(ingest: &Ingest, id: i64, went: bool) -> bool {
+    let noted = ingest.write(move |b| if went { outbox::sent(b, id) } else { outbox::later(b, id) }).await;
+    went && noted.is_ok()
+}
+
+/// One played receipt, or `false`. One that can't be addressed counts as gone.
+async fn send_played(sender: &impl Sender, played: &outbox::Played) -> bool {
+    let Ok(chat) = played.chat.parse::<Jid>() else { return true };
+    let who = match played.sender.as_deref().map(str::parse::<Jid>) {
+        Some(Ok(who)) => Some(who),
+        Some(Err(_)) => return true,
+        None if played.group || played.wa_id.is_empty() => return true,
+        None => None,
+    };
+    sender.mark_played(&chat, who.as_ref(), &[played.wa_id.as_str()]).await.is_ok()
 }
 
 /// All of a chat's receipts, or `false`. Sending some twice does no harm.

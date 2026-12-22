@@ -406,11 +406,13 @@ fn happened(b: &mut Batch, event: &Event) -> Result<(), StoreError> {
 fn picture(b: &mut Batch, jid: &Jid, picture: Option<&str>) -> Result<(), StoreError> {
     if let Some(person) = identity::person(b, &Ids::of([jid]))? {
         sql!(b.c, "UPDATE person SET avatar_id = ?, rev = ? WHERE person_id = ?", picture, b.rev, person)?;
+        crate::engine::media::pictures::changed(b, crate::engine::media::pictures::PERSON, person)?;
         if let Some(chat) = identity::chat_of(b, person)? {
             b.touch(chat);
         }
     } else if let Some(chat) = identity::chat(b, jid, None)? {
         sql!(b.c, "UPDATE chat SET avatar_id = ? WHERE chat_id = ?", picture, chat)?;
+        crate::engine::media::pictures::changed(b, crate::engine::media::pictures::GROUP, chat)?;
         b.touch(chat);
     }
     Ok(())

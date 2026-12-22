@@ -1,6 +1,6 @@
 //! What has to reach WhatsApp, kept in the store until it did, so that a restart or a lost
 //! connection loses nothing (REL-SEND-01). Stage C2 has one kind: how far the user has read a chat
-//! on this PC. Phase D adds the sends.
+//! on this PC. Stage C3b adds the voice notes played here (plan C3 decision 4). Phase D adds the sends.
 
 use super::batch::Batch;
 use super::ingest::receipts::read_up_to;
@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 
 /// `outbox.kind` of read receipts. One row per chat: a newer read widens it.
 const READ: i64 = 1;
+/// `outbox.kind` of played receipts: one row per voice note.
+const PLAYED: i64 = 2;
 /// Receipts for one chat at most, the newest: older ones are no use to anybody.
 const MOST: i64 = 1000;
 /// After a failure, then doubled each time.
@@ -135,6 +137,66 @@ pub(crate) fn due_reads(c: &mut SqliteConnection, now_ms: i64) -> Result<Vec<Rea
     Ok(due)
 }
 
+/// The user played a received voice note or video note on this PC: it shows played at once, and the
+/// receipt waits in the outbox. The library tells the sender, or only the user's own devices when
+/// read receipts are off on the phone (SEC-PRIV-02). `false`: played already, or not such a note.
+pub(crate) fn mark_played(b: &mut Batch, id: i64) -> Result<bool, StoreError> {
+    let found: Option<i64> = row!(
+        b.c,
+        BigInt,
+        "SELECT chat_id FROM message
+         WHERE msg_id = ? AND sender_key <> 0 AND kind IN (4, 7) AND ack < 4 AND revoked = 0 AND deleted_for_me = 0",
+        id,
+    )?;
+    let Some(chat) = found else { return Ok(false) };
+    let key = format!("played:{id}");
+    sql!(b.c, "UPDATE message SET ack = 4, rev = ? WHERE msg_id = ?", b.rev, id)?;
+    b.touch(chat);
+    sql!(
+        b.c,
+        "INSERT OR IGNORE INTO outbox (wa_id, chat_id, kind, payload, created_ms) VALUES (?, ?, ?, ?, ?)",
+        &key,
+        chat,
+        PLAYED,
+        Some(&[][..]),
+        b.now_ms,
+    )?;
+    b.count("played_on_pc");
+    Ok(true)
+}
+
+/// A played receipt, as the library sends it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Played {
+    pub(crate) outbox_id: i64,
+    pub(crate) chat: String,
+    pub(crate) group: bool,
+    /// The note's sender, the LID first; named in a group.
+    pub(crate) sender: Option<String>,
+    pub(crate) wa_id: String,
+}
+
+/// The played receipts that are due now, the oldest first. One whose message went is dropped.
+pub(crate) fn due_played(c: &mut SqliteConnection, now_ms: i64) -> Result<Vec<Played>, StoreError> {
+    let found = rows::<(BigInt, BigInt, Nullable<Text>, Nullable<Text>, Nullable<Text>), (i64, i64, Option<String>, Option<String>, Option<String>)>(
+        c,
+        "SELECT o.outbox_id, c.kind, coalesce(c.jid, p.lid, p.pn), coalesce(s.lid, s.pn), m.wa_id
+         FROM outbox AS o
+         JOIN chat AS c ON c.chat_id = o.chat_id
+         LEFT JOIN person AS p ON p.person_id = c.person_id
+         LEFT JOIN message AS m ON m.msg_id = CAST(substr(o.wa_id, 8) AS INTEGER)
+         LEFT JOIN person AS s ON s.person_id = m.sender_key
+         WHERE o.kind = ? AND o.next_attempt_ms <= ? ORDER BY o.outbox_id LIMIT ?",
+        &[PLAYED.into(), now_ms.into(), MOST.into()],
+    )?;
+    Ok(found
+        .into_iter()
+        .filter_map(|(outbox_id, kind, chat, sender, wa_id)| {
+            Some(Played { outbox_id, chat: chat?, group: kind != 0, sender: sender.filter(|_| kind != 0), wa_id: wa_id.unwrap_or_default() })
+        })
+        .collect())
+}
+
 /// WhatsApp has them.
 pub(crate) fn sent(b: &mut Batch, outbox_id: i64) -> Result<(), StoreError> {
     sql!(b.c, "DELETE FROM outbox WHERE outbox_id = ?", outbox_id)?;
@@ -161,5 +223,5 @@ pub(crate) fn later(b: &mut Batch, outbox_id: i64) -> Result<(), StoreError> {
 
 /// When the next one is due, if any is waiting.
 pub(crate) fn next_due(c: &mut SqliteConnection) -> Result<Option<i64>, StoreError> {
-    row!(c, Nullable<BigInt>, "SELECT min(next_attempt_ms) FROM outbox WHERE kind = ?", READ).map(Option::flatten)
+    row!(c, Nullable<BigInt>, "SELECT min(next_attempt_ms) FROM outbox WHERE kind IN (?, ?)", READ, PLAYED).map(Option::flatten)
 }

@@ -5,6 +5,7 @@ mod device_store;
 mod reading;
 #[cfg(test)]
 mod inspect;
+mod network;
 #[cfg(test)]
 mod reading_tests;
 mod reconnect;
@@ -16,6 +17,7 @@ pub(crate) mod tests;
 mod trial;
 
 use super::ingest::{Hook, Ingest};
+use super::media::pictures::Pictures;
 use super::media::{Downloads, FOLDER_LIMIT, Outcome};
 use super::query::messages::Place;
 use super::store::{Key, Store, StoreError};
@@ -90,9 +92,12 @@ pub(crate) struct Session {
     ingest: Arc<Ingest>,
     bot: BotHandle,
     status: watch::Receiver<Status>,
+    /// The status's other end, for what the library doesn't report (`network`).
+    connection: Arc<watch::Sender<Status>>,
     signals: Arc<reconnect::Signals>,
     /// Received files (stage C3a).
     media: Arc<Downloads>,
+    pictures: Arc<Pictures>,
     /// Puts what the library brings into the store.
     storing: Task,
     /// Reconnecting, and asking for what is missing.
@@ -122,6 +127,7 @@ impl Session {
 
         let (inbox, events) = Ingest::inbox();
         let (send_status, status) = watch::channel(Status::START);
+        let connection = Arc::new(send_status);
         let signals = Arc::new(reconnect::Signals::default());
         let bot = Bot::builder()
             .with_backend_arc(library)
@@ -134,7 +140,7 @@ impl Session {
             .with_presence_policy(PresencePolicy::Manual)
             .with_inbound_durability_hook(Hook(ingest.clone()))
             .with_event_handler(inbox)
-            .with_event_handler(ConnectionEvents { status: send_status, signals: signals.clone() })
+            .with_event_handler(ConnectionEvents { status: connection.clone(), signals: signals.clone() })
             .build()
             .await
             .map_err(|_| SessionError::Library)?;
@@ -152,7 +158,8 @@ impl Session {
         let (connected, stop) = (status.clone(), helping.stop.subscribe());
         helping.running.spawn(async move { reading::keep_sending(&to, &*client, connected, stop).await });
         let media = Arc::new(Downloads::new(ingest.clone(), Box::new(Arc::downgrade(&bot.client())), FOLDER_LIMIT));
-        Ok(Self { store, ingest, bot: bot.spawn(), status, signals, media, storing, helping })
+        let pictures = Arc::new(Pictures::new(ingest.clone(), Box::new(Arc::downgrade(&bot.client())), Some(status.clone())));
+        Ok(Self { store, ingest, bot: bot.spawn(), status, connection, signals, media, pictures, storing, helping })
     }
 
     pub(crate) fn status(&self) -> watch::Receiver<Status> {
@@ -185,10 +192,40 @@ impl Session {
         async move { ingest.write(move |b| super::outbox::mark_read(b, chat, to)).await }
     }
 
-    /// Message id's file in the media folder older: there already, or once it has come.
+    /// The user played received voice note `id` here. The receipt goes when the connection is up.
+    pub(crate) fn mark_played(&self, id: i64) -> impl Future<Output = Result<bool, StoreError>> + Send + 'static {
+        let ingest = self.ingest.clone();
+        async move { ingest.write(move |b| super::outbox::mark_played(b, id)).await }
+    }
+
+    /// Message `id`'s file in the media folder `folder`: there already, or once it has come.
     pub(crate) fn download(&self, id: i64, folder: PathBuf) -> impl Future<Output = Outcome> + Send + 'static {
         let media = self.media.clone();
         async move { media.get(id, folder).await }
+    }
+
+    /// Message `id`'s larger preview (a link's or a document's), in `folder` as received files are.
+    pub(crate) fn preview(&self, id: i64, folder: PathBuf) -> impl Future<Output = Outcome> + Send + 'static {
+        let media = self.media.clone();
+        async move { media.preview(id, folder).await }
+    }
+
+    /// Chat `chat`'s downloaded files: how many, and their bytes.
+    pub(crate) fn chat_media(&self, chat: i64) -> impl Future<Output = Result<(i64, i64), std::ffi::c_int>> + Send + 'static {
+        let media = self.media.clone();
+        async move { media.chat_size(chat).await }
+    }
+
+    /// Free up space: chat `chat`'s files leave `folder`; the messages stay (UX-CHAT-52).
+    pub(crate) fn free_chat_media(&self, chat: i64, folder: PathBuf) -> impl Future<Output = Result<(i64, i64), std::ffi::c_int>> + Send + 'static {
+        let media = self.media.clone();
+        async move { media.free_chat(chat, folder).await }
+    }
+
+    /// Chat `chat`'s profile photo in the avatars folder `folder`, asked for when due (C3b).
+    pub(crate) fn picture(&self, chat: i64, folder: PathBuf) -> impl Future<Output = Result<Option<PathBuf>, std::ffi::c_int>> + Send + 'static {
+        let pictures = self.pictures.clone();
+        async move { pictures.get(chat, folder).await }
     }
 
     /// Stops message id's download. False when there was none.
@@ -199,6 +236,17 @@ impl Session {
     /// Don't wait for the next try: there is a network again, or the PC woke up.
     pub(crate) fn reconnect_now(&self) {
         self.signals.ask();
+    }
+
+    /// Windows says this PC has a network (`has`) or none at all, after a change of it.
+    pub(crate) fn network_changed(&self, has: bool) -> impl Future<Output = ()> + Send + 'static {
+        let parts = network::Parts {
+            client: self.bot.client(),
+            media: self.media.clone(),
+            status: self.connection.clone(),
+            signals: self.signals.clone(),
+        };
+        network::changed(has, parts)
     }
 
     /// Disconnects, stores what has come, and closes the files.
@@ -237,7 +285,7 @@ impl Task {
 
 /// Keeps the status right and wakes the reconnect task.
 struct ConnectionEvents {
-    status: watch::Sender<Status>,
+    status: Arc<watch::Sender<Status>>,
     signals: Arc<reconnect::Signals>,
 }
 

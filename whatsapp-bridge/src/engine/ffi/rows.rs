@@ -42,7 +42,15 @@ pub(super) fn chat(chat: &Chat) -> Value {
         "historyComplete": chat.history_complete,
         "person": chat.person.as_ref().map(person),
         "preview": chat.preview.as_ref().map(preview),
+        // The file's name in the avatars folder; "pictureDue": the app asks with `pe_picture` (C3b).
+        "picture": chat.picture.as_ref().and_then(|p| p.local_path.as_deref()),
+        "pictureDue": picture_due(chat),
     })
+}
+
+fn picture_due(chat: &Chat) -> bool {
+    use crate::engine::media::pictures::DAY_MS;
+    chat.kind != 2 && chat.picture.as_ref().is_none_or(|p| crate::engine::ingest::now_ms() - p.asked_ms >= DAY_MS)
 }
 
 /// A page of chats, and the revision it was read at: changes are asked for from there.

@@ -53,8 +53,10 @@ pub(crate) async fn fetch(
             // Back to an empty ring, which the app draws as indeterminate while the phone answers
             // (MessageContent.IsProgressIndeterminate), instead of the last attempt's percentage.
             crate::events::push_download_progress(target.progress_id, 0, params.file_length as i64);
-            match request_reupload(client, params, wa_id, origin, label).await {
-                Reupload::NewPath(direct_path) => {
+            match asked_again(client, params, wa_id, origin, target).await {
+                // Stopped while the phone was asked: a cancel, or the network went (C3a retest).
+                None => Err(WA_ERR_CANCELLED),
+                Some(Reupload::NewPath(direct_path)) => {
                     let fresh = StoredDownloadParams { direct_path, ..params.clone() };
                     match reuploaded_copy(client, &fresh, target).await {
                         // Kept only once it opened: a copy that can't be opened would cost a whole
@@ -66,14 +68,14 @@ pub(crate) async fn fetch(
                         }
                     }
                 }
-                Reupload::Gone => {
+                Some(Reupload::Gone) => {
                     bridge_log(BRIDGE_LOG_WARNING, &format!("{label}: the sender's phone no longer has the file"));
                     Err(WA_ERR_NOT_FOUND)
                 }
                 // The phone is off or offline: the app says so (UX-CHAT-34, retest 3).
-                Reupload::NoAnswer => Err(WA_ERR_TIMEOUT),
+                Some(Reupload::NoAnswer) => Err(WA_ERR_TIMEOUT),
                 // request_reupload logged why.
-                Reupload::Failed => Err(first.status()),
+                Some(Reupload::Failed) => Err(first.status()),
             }
         }
     };
@@ -195,6 +197,30 @@ async fn reuploaded_copy(client: &Client, params: &StoredDownloadParams, target:
         }
         Ok(Err(downloads::CopyFailure::Io)) => Err(AttemptFailure::Io),
         Err(_) => Err(AttemptFailure::Failed),
+    }
+}
+
+/// The phone's answer to the re-upload request, or `None` once the caller stopped the download: the
+/// wait is up to 35 s, and a cancel or a lost network must not wait it out.
+async fn asked_again(
+    client: &Client,
+    params: &StoredDownloadParams,
+    wa_id: &str,
+    origin: impl FnOnce(Option<&str>) -> ReuploadOrigin,
+    target: &Target<'_>,
+) -> Option<Reupload> {
+    let asked = request_reupload(client, params, wa_id, origin, target.label);
+    let Some(cancel) = target.cancel.as_deref() else { return Some(asked.await) };
+    tokio::select! {
+        answer = asked => Some(answer),
+        () = stopped(cancel) => None,
+    }
+}
+
+/// Ends once `cancel` is set.
+pub(crate) async fn stopped(cancel: &AtomicBool) {
+    while !cancel.load(std::sync::atomic::Ordering::SeqCst) {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
 }
 

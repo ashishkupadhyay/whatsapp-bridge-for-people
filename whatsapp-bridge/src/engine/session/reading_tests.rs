@@ -15,6 +15,7 @@ use whatsapp_rust::{Jid, async_trait};
 struct Phone {
     sent: Mutex<Vec<(String, Option<String>, Vec<String>)>>,
     tries: Mutex<usize>,
+    played: Mutex<Vec<(String, Option<String>, Vec<String>)>>,
 }
 
 #[async_trait]
@@ -30,6 +31,12 @@ impl Sender for Phone {
         }
         let ids = ids.iter().map(|&id| id.to_owned()).collect();
         self.sent.lock().expect("sent").push((chat.to_string(), sender.map(Jid::to_string), ids));
+        Ok(())
+    }
+
+    async fn mark_played(&self, chat: &Jid, sender: Option<&Jid>, ids: &[&str]) -> Result<(), NotSent> {
+        let ids = ids.iter().map(|&id| id.to_owned()).collect();
+        self.played.lock().expect("played").push((chat.to_string(), sender.map(Jid::to_string), ids));
         Ok(())
     }
 }
@@ -74,4 +81,41 @@ async fn receipts_go_while_connected_and_wait_after_a_failure() {
     assert_eq!(sent, [to(crate::engine::ingest::tests::ANA, &["G1", "G3"]), to(BEN, &["G2", "G5"])]);
     let waiting = ingest.store().read(|c| crate::engine::testing::number(c, "SELECT count(*) FROM outbox WHERE attempts = 1"));
     assert_eq!(waiting.await.expect("read"), 1, "Ben's, for the next try");
+}
+
+/// C3b (plan C3 decision 4): a voice note played on the PC tells the sender once, through the outbox.
+#[tokio::test]
+async fn a_voice_note_played_here_tells_its_sender_once() {
+    use crate::engine::ingest::tests::{ANA, message, voice};
+    let (_folder, ingest) = start("played").await;
+    play(&ingest, &[message(GROUP, ANA, "V1", 10, voice()), message(BEN, BEN, "V2", 11, voice())]).await;
+    let id = |wa_id: &'static str| {
+        let ingest = &ingest;
+        async move {
+            let found = ingest.store().read(move |c| crate::engine::store::sql::row!(c, diesel::sql_types::BigInt, "SELECT msg_id FROM message WHERE wa_id = ?", wa_id));
+            found.await.expect("read").expect("one")
+        }
+    };
+    for wa_id in ["V1", "V2"] {
+        let note = id(wa_id).await;
+        assert!(ingest.write(move |b| crate::engine::outbox::mark_played(b, note)).await.expect("written"));
+    }
+
+    let phone = Phone { tries: Mutex::new(1), ..Phone::default() };
+    let (_status, connected) = watch::channel(Status { phase: Phase::Connected, catching_up: 0 });
+    let (stop, stopping) = watch::channel(false);
+    let steps = async {
+        while phone.played.lock().expect("played").len() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        stop.send_replace(true);
+    };
+    timeout(Duration::from_secs(10), async { tokio::join!(keep_sending(&ingest, &phone, connected, stopping), steps) })
+        .await
+        .expect("ends");
+    let played = phone.played.into_inner().expect("played");
+    let ids = |id: &str| vec![id.to_owned()];
+    assert_eq!(played, [(GROUP.to_owned(), Some(ANA.to_owned()), ids("V1")), (BEN.to_owned(), None, ids("V2"))]);
+    let left = ingest.store().read(|c| crate::engine::testing::number(c, "SELECT count(*) FROM outbox"));
+    assert_eq!(left.await.expect("read"), 0, "sent, so gone");
 }

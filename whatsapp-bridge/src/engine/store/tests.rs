@@ -218,6 +218,11 @@ fn a_failed_or_newer_schema_leaves_the_database_alone() {
     assert_eq!(version(&mut c), 2);
 }
 
+/// The newest version: a store that went through every step has it.
+fn newest() -> i64 {
+    i64::try_from(MIGRATIONS.len()).expect("steps")
+}
+
 /// Stage C2's version 2, on a store that stage C1 made.
 #[tokio::test]
 async fn version_2_keeps_what_was_there_and_asks_for_the_contacts_again() {
@@ -240,7 +245,7 @@ async fn version_2_keeps_what_was_there_and_asks_for_the_contacts_again() {
         ]
         .map(|sql| number(c, sql).expect(sql)))
     });
-    assert_eq!(checks.await.expect("read"), [4, 2, 1, -1, 9], "the contacts come again, the rest stays");
+    assert_eq!(checks.await.expect("read"), [newest(), 2, 1, -1, 9], "the contacts come again, the rest stays");
     store.close().await;
 }
 
@@ -265,7 +270,7 @@ async fn version_3_shows_messages_to_oneself_read() {
             .expect("acks");
         Ok((version, acks))
     });
-    assert_eq!(acks.await.expect("read"), (4, 33010), "sent and delivered to oneself are read; pending and others stay");
+    assert_eq!(acks.await.expect("read"), (newest(), 33010), "sent and delivered to oneself are read; pending and others stay");
     store.close().await;
 }
 
@@ -292,8 +297,33 @@ async fn version_4_starts_the_media_from_nothing_and_asks_for_groups_again() {
         ]
         .map(|sql| diesel::dsl::sql::<diesel::sql_types::Text>(&format!("SELECT CAST(({sql}) AS TEXT)")).get_result::<String>(c).ok()))
     });
-    let expected = ["4", "2", "1", "0,0,1"].map(|text| Some(text.to_owned()));
+    let expected = [newest().to_string().as_str(), "2", "1", "0,0,1"].map(|text| Some(text.to_owned()));
     assert_eq!(checks.await.expect("read"), expected, "the media start again; only groups are asked for again");
+    store.close().await;
+}
+
+/// Version 5 (C3a retest, C3b): the larger previews and profile photos, empty; nothing else changes.
+#[tokio::test]
+async fn version_5_adds_previews_and_pictures_and_keeps_the_rest() {
+    let folder = Folder::new("schema-v5");
+    let mut c = connect(&folder.database(), &folder.key().expect("key")).expect("open");
+    migrate(&mut c, &MIGRATIONS[..4]).expect("version 4");
+    let filled = "INSERT INTO chat (chat_id, kind, person_id) VALUES (1, 0, 0);
+        INSERT INTO message (msg_id, chat_id, sender_key, wa_id, local_ts_ms, kind) VALUES (1, 1, 0, 'A', 1, 1);";
+    c.batch_execute(filled).expect("filled");
+    drop(c);
+
+    let store = folder.open();
+    let checks = store.read(|c| {
+        Ok([
+            "PRAGMA user_version",
+            "SELECT count(*) FROM message",
+            "SELECT count(*) FROM preview",
+            "SELECT count(*) FROM picture",
+        ]
+        .map(|sql| number(c, sql).expect(sql)))
+    });
+    assert_eq!(checks.await.expect("read"), [5, 1, 0, 0]);
     store.close().await;
 }
 

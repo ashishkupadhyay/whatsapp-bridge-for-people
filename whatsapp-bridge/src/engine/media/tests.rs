@@ -49,6 +49,18 @@ impl Fetcher for Fake {
             None => Ok(None),
         }
     }
+
+    async fn fetch_preview(&self, params: &preview::Params, cancel: Arc<AtomicBool>) -> Result<Vec<u8>, c_int> {
+        self.started.lock_or_recover().push(format!("preview of kind {}", params.0.kind));
+        self.gate.acquire().await.expect("gate").forget();
+        if cancel.load(Ordering::SeqCst) {
+            return Err(WA_ERR_CANCELLED);
+        }
+        match *self.fail.lock_or_recover() {
+            Some(status) => Err(status),
+            None => Ok(b"made-up preview".to_vec()),
+        }
+    }
 }
 
 fn photo(path: &str, size: u64) -> wa::Message {
@@ -197,8 +209,15 @@ async fn a_failed_download_leaves_nothing_and_the_chat_says_why() {
     *s.fake.fail.lock_or_recover() = Some(WA_ERR_NOT_FOUND);
     assert_eq!(s.get("P2").await, Err(WA_ERR_NOT_FOUND));
     assert_eq!(s.row("P2").await.0, files::EXPIRED, "the phone no longer has it");
-    assert_eq!(s.get("P2").await, Err(WA_ERR_NOT_FOUND), "not asked for again");
+    assert_eq!(s.get("P2").await, Err(WA_ERR_NOT_FOUND), "not asked for again so soon");
     assert_eq!(s.fake.started(), ["P1", "P1", "P2"]);
+
+    // C3b: later (here, the next run) the user's ask goes to the phone again, which has it now.
+    *s.fake.fail.lock_or_recover() = None;
+    let later = Arc::new(Downloads::new(s.ingest.clone(), Box::new(s.fake.clone()), FOLDER_LIMIT));
+    assert!(later.get(s.id("P2").await, s.media.clone()).await.is_ok(), "the phone uploaded it again");
+    assert_eq!(s.row("P2").await.0, files::HERE);
+    assert_eq!(s.fake.started(), ["P1", "P1", "P2", "P2"]);
 }
 
 #[tokio::test]
@@ -226,6 +245,40 @@ async fn a_cancelled_download_ends_and_keeps_its_state() {
     assert_eq!(s.get("P4").await, Err(WA_ERR_CANCELLED), "nothing after a sign-out or quit");
 }
 
+/// C3a retest: with Wi-Fi off a download kept trying for minutes, until the connection noticed.
+#[tokio::test]
+async fn without_a_network_downloads_end_at_once_and_can_be_asked_for_again() {
+    let s = setup("media-offline", 5, 100, FOLDER_LIMIT, Fake::closed(0)).await;
+    let mut ids = Vec::new();
+    for wa_id in ["P1", "P2", "P3", "P4", "P5"] {
+        ids.push(s.id(wa_id).await);
+    }
+    let running: Vec<_> = ids[..3].iter().map(|id| s.spawn(*id)).collect();
+    until("three running", || s.fake.started().len() == 3).await;
+    let waiting = s.spawn(ids[3]);
+    until("one waiting", || s.waiting() == 1).await;
+
+    s.downloads.lost_network(true);
+    assert_eq!(waiting.await.expect("joined"), Err(WA_ERR_NETWORK), "a waiting one ends at once");
+    s.fake.gate.add_permits(10);
+    assert!(futures_outcomes(running).await.iter().all(|outcome| *outcome == Err(WA_ERR_NETWORK)), "the running ones too");
+    assert_eq!(s.get("P5").await, Err(WA_ERR_NETWORK), "no new one starts");
+    assert_eq!(s.fake.started().len(), 3);
+    assert_eq!(s.row("P1").await.0, files::REMOTE, "it can be asked for again");
+
+    s.downloads.network_back();
+    assert!(s.get("P5").await.is_ok(), "back online");
+
+    // A dead connection, while Windows still has a network: the next ask starts again.
+    s.fake.gate.forget_permits(s.fake.gate.available_permits());
+    let again = s.spawn(ids[0]);
+    until("started again", || s.fake.started().len() == 5).await;
+    s.downloads.lost_network(false);
+    s.fake.gate.add_permits(10);
+    assert_eq!(again.await.expect("joined"), Err(WA_ERR_NETWORK));
+    assert!(s.get("P2").await.is_ok());
+}
+
 async fn futures_outcomes(handles: Vec<tokio::task::JoinHandle<Outcome>>) -> Vec<Outcome> {
     let mut outcomes = Vec::new();
     for handle in handles {
@@ -244,6 +297,106 @@ async fn the_folder_drops_the_files_shown_longest_ago() {
     assert!(!first.exists() && second.exists() && third.exists(), "the oldest went");
     assert_eq!(s.row("P1").await.0, files::REMOTE, "it can be downloaded again");
     assert_eq!(s.row("P2").await.0, files::HERE);
+}
+
+/// A link with a larger preview on WhatsApp's servers, all made up (C3a retest).
+#[tokio::test]
+async fn freeing_a_chat_deletes_its_files_and_keeps_its_messages() {
+    let s = setup("media-free", 3, 100, FOLDER_LIMIT, Fake::open()).await;
+    let (one, two) = (s.get("P1").await.expect("here"), s.get("P2").await.expect("here"));
+    let group = s.ingest.store().read(|c| row!(c, BigInt, "SELECT chat_id FROM message WHERE wa_id = 'P1'")).await.expect("read").expect("the chat");
+    assert_eq!(s.downloads.chat_size(group).await, Ok((2, 200)), "P3 was never downloaded");
+
+    let rev = s.row("P1").await.2;
+    assert_eq!(s.downloads.free_chat(group, s.media.clone()).await, Ok((2, 200)));
+    assert!(!one.exists() && !two.exists(), "the files are gone");
+    let (state, name, after) = s.row("P1").await;
+    assert_eq!((state, name), (files::REMOTE, None), "it downloads again when shown");
+    assert!(after > rev, "the open chat reads it again");
+    assert_eq!(s.downloads.chat_size(group).await, Ok((0, 0)));
+    let messages = s.ingest.store().read(|c| row!(c, BigInt, "SELECT count(*) FROM message WHERE wa_id LIKE 'P%'")).await;
+    assert_eq!(messages.expect("read"), Some(3), "the messages stay");
+}
+
+fn link(with_preview: bool) -> wa::Message {
+    let preview = |value: Vec<u8>| with_preview.then_some(value);
+    wa::Message {
+        extended_text_message: MessageField::some(wa::message::ExtendedTextMessage {
+            text: Some("https://example.com/a".into()),
+            matched_text: Some("https://example.com/a".into()),
+            title: Some("A made-up page".into()),
+            jpeg_thumbnail: Some(vec![0xFF, 0xD8, 0xFF]),
+            thumbnail_direct_path: with_preview.then(|| "/v/t62/link".into()),
+            media_key: preview(vec![7; 32]),
+            thumbnail_sha256: preview(vec![1; 32]),
+            thumbnail_enc_sha256: preview(vec![2; 32]),
+            thumbnail_width: Some(1200),
+            thumbnail_height: Some(630),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_links_larger_preview_comes_once_and_its_size_is_known() {
+    let (folder, ingest) = start("media-preview").await;
+    play(&ingest, &[message(GROUP, ANA, "L1", 1000, link(true)), message(GROUP, ANA, "L2", 1001, link(false))]).await;
+    let ingest = Arc::new(ingest);
+    let media = folder.0.join("media");
+    let fake = Fake::open();
+    let downloads = Arc::new(Downloads::new(ingest.clone(), Box::new(fake.clone()), FOLDER_LIMIT));
+    let id = |wa_id: &'static str| {
+        let ingest = ingest.clone();
+        async move { ingest.store().read(move |c| row!(c, BigInt, "SELECT msg_id FROM message WHERE wa_id = ?", wa_id)).await.expect("read").expect("one") }
+    };
+    let (with, without) = (id("L1").await, id("L2").await);
+    let size = ingest.store().read(move |c| row!(c, (Nullable<BigInt>, Nullable<BigInt>), "SELECT width, height FROM preview WHERE msg_id = ?", with));
+    assert_eq!(size.await.expect("read"), Some((Some(1200), Some(630))), "the layout knows its shape before it comes");
+
+    let path = downloads.preview(with, media.clone()).await.expect("fetched");
+    assert_eq!(path, media.join(format!("{with}.preview.jpg")));
+    assert_eq!(std::fs::read(&path).expect("file"), b"made-up preview");
+    assert!(std::fs::read_to_string(format!("{}:Zone.Identifier", path.display())).expect("mark").contains("ZoneId=3"));
+    assert_eq!(downloads.preview(with, media.clone()).await, Ok(path), "the second time it is there");
+    assert_eq!(fake.started(), ["preview of kind 1"], "a link's own keys");
+
+    assert_eq!(downloads.preview(without, media.clone()).await, Err(WA_ERR_NOT_FOUND), "only the small picture");
+    std::fs::remove_file(media.join(format!("{with}.preview.jpg"))).expect("deleted outside");
+    *fake.fail.lock_or_recover() = Some(WA_ERR_NOT_FOUND);
+    assert_eq!(downloads.preview(with, media.clone()).await, Err(WA_ERR_NOT_FOUND));
+    assert_eq!(downloads.preview(with, media).await, Err(WA_ERR_NOT_FOUND), "not asked for again: the small one stays");
+    assert_eq!(fake.started().len(), 2);
+}
+
+/// A made-up page, encrypted as WhatsApp encrypts a document's first page.
+fn sealed_page(key: &[u8], page: &[u8]) -> Vec<u8> {
+    use whatsapp_rust::wacore::libsignal::crypto::{aes_256_cbc_encrypt_into, hmac_sha256_two_part};
+    let mut keys = [0u8; 112];
+    whatsapp_rust::wacore::crypto::hkdf_sha256_into(key, None, b"WhatsApp Document Thumbnail Keys", &mut keys).expect("keys");
+    let mut sealed = Vec::new();
+    aes_256_cbc_encrypt_into(page, &keys[16..48], &keys[..16], &mut sealed).expect("sealed");
+    let mac = hmac_sha256_two_part(&keys[48..80], &keys[..16], &sealed);
+    sealed.extend_from_slice(&mac[..10]);
+    sealed
+}
+
+#[test]
+fn a_documents_first_page_opens_with_its_own_keys_and_nothing_else() {
+    let key = [9u8; 32];
+    let page = b"made-up first page".to_vec();
+    let mut sha = whatsapp_rust::wacore::libsignal::crypto::CryptographicHash::new("SHA-256").expect("sha");
+    sha.update(&page);
+    let hash = sha.finalize();
+    let sealed = sealed_page(&key, &page);
+    assert_eq!(preview::open_document_page(sealed.clone(), &key, Some(&hash)), Some(page.clone()));
+    assert_eq!(preview::open_document_page(sealed.clone(), &key, None), Some(page));
+    assert_eq!(preview::open_document_page(sealed.clone(), &[8u8; 32], None), None, "another key");
+    assert_eq!(preview::open_document_page(sealed.clone(), &key, Some(&[0u8; 32])), None, "another picture");
+    let mut changed = sealed.clone();
+    changed[0] ^= 1;
+    assert_eq!(preview::open_document_page(changed, &key, None), None, "a changed byte");
+    assert_eq!(preview::open_document_page(sealed[..10].to_vec(), &key, None), None, "too short");
 }
 
 #[test]

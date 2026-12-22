@@ -79,6 +79,19 @@ pub(in crate::engine) fn message(chat: &str, sender: &str, id: &str, at: i64, me
     Step::Message(inbound(chat, sender, id, at, message))
 }
 
+/// A made-up voice note of three seconds.
+pub(in crate::engine) fn voice() -> wa::Message {
+    wa::Message {
+        audio_message: MessageField::some(wa::message::AudioMessage {
+            ptt: Some(true),
+            seconds: Some(3),
+            mimetype: Some("audio/ogg; codecs=opus".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
 pub(in crate::engine) fn text(words: &str) -> wa::Message {
     wa::Message { conversation: Some(words.into()), ..Default::default() }
 }

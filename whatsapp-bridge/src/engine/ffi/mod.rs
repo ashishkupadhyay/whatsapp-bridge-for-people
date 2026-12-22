@@ -27,8 +27,8 @@ use std::time::Duration;
 
 /// The version of the `pe_` exports and their JSON. The app refuses another one (ARCH-FFI-13).
 // 2: `archivedUnread` in `pe_unread` (C1 retest). 3: the open chat's exports and `firstName` (C2).
-// 4: `pe_download` and `pe_cancel_download` (C3a).
-pub const PE_ABI_VERSION: u32 = 4;
+// 4: `pe_download` and `pe_cancel_download` (C3a). 5: `pe_network` (C3a retest) and C3b's exports.
+pub const PE_ABI_VERSION: u32 = 5;
 
 /// Chats or messages one page may ask for.
 const MAX_PAGE: c_int = 500;
@@ -171,6 +171,24 @@ pub unsafe extern "C" fn pe_reconnect_now(engine: *mut c_void) -> c_int {
             }
             None => WA_ERR_NO_CLIENT,
         }
+    })
+}
+
+/// Windows' network changed: `has_network` 0 when this PC has none at all (downloads end at once and
+/// the connection is dropped), else 1 (connect now if not connected, or check the connection).
+/// Returns at once; the work runs on the engine's threads.
+///
+/// SAFETY: see `engine`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_network(engine: *mut c_void, has_network: c_int) -> c_int {
+    ffi_guard("pe_network", WA_ERR_PANIC, || {
+        let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
+        let change = match engine.slot.lock_or_recover().running() {
+            Some(running) => running.session.network_changed(has_network != 0),
+            None => return WA_ERR_NO_CLIENT,
+        };
+        engine.runtime.spawn(change);
+        WA_OK
     })
 }
 

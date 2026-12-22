@@ -61,6 +61,18 @@ pub(crate) struct Media<'a> {
     pub(crate) file_enc_sha256: Option<&'a [u8]>,
 }
 
+/// The larger preview a link or a document carries on WhatsApp's media servers (C3a retest).
+#[derive(Debug)]
+pub(crate) struct Preview<'a> {
+    pub(crate) direct_path: &'a str,
+    /// The message's own key: a link's with the link-preview keys, a document's with its file's.
+    pub(crate) media_key: &'a [u8],
+    pub(crate) sha256: Option<&'a [u8]>,
+    pub(crate) enc_sha256: &'a [u8],
+    pub(crate) width: Option<u32>,
+    pub(crate) height: Option<u32>,
+}
+
 #[derive(Debug)]
 pub(crate) struct Quote<'a> {
     pub(crate) wa_id: &'a str,
@@ -77,6 +89,7 @@ pub(crate) struct Body<'a> {
     pub(crate) details: Option<String>,
     pub(crate) media: Option<Media<'a>>,
     pub(crate) thumbnail: Option<&'a [u8]>,
+    pub(crate) preview: Option<Preview<'a>>,
     pub(crate) quote: Option<Quote<'a>>,
     pub(crate) forwarded: u32,
     pub(crate) raw: Option<Vec<u8>>,
@@ -91,6 +104,7 @@ impl<'a> Body<'a> {
             details: None,
             media: None,
             thumbnail: None,
+            preview: None,
             quote: None,
             forwarded: 0,
             raw: None,
@@ -306,6 +320,7 @@ fn media(message: &wa::Message) -> Found<'_> {
             caption: filled(&m.caption, MAX_TEXT),
             media: Some(Media { file_name: filled(&m.file_name, MAX_LABEL).or(filled(&m.title, MAX_LABEL)), ..file!(m) }),
             thumbnail: jpeg(&m.jpeg_thumbnail),
+            preview: preview(&m.thumbnail_direct_path, &m.media_key, &m.thumbnail_sha256, &m.thumbnail_enc_sha256, (m.thumbnail_width, m.thumbnail_height)),
             details: m.page_count.map(|pages| json!({ "pages": pages }).to_string()),
             ..Body::of(Kind::Document)
         };
@@ -331,6 +346,7 @@ fn words(message: &wa::Message) -> Found<'_> {
                 "link": link, "title": filled(&m.title, MAX_LABEL), "description": filled(&m.description, MAX_LABEL),
             }));
             body.thumbnail = jpeg(&m.jpeg_thumbnail);
+            body.preview = preview(&m.thumbnail_direct_path, &m.media_key, &m.thumbnail_sha256, &m.thumbnail_enc_sha256, (m.thumbnail_width, m.thumbnail_height));
         }
         return Some((body, m.context_info.as_option()));
     }
@@ -441,6 +457,25 @@ fn quote(context: &wa::ContextInfo) -> Option<Quote<'_>> {
 /// The text, cut to `max` bytes, if there is any.
 fn filled(text: &Option<String>, max: usize) -> Option<&str> {
     text.as_deref().filter(|text| !text.is_empty()).map(|text| clip(text, max))
+}
+
+/// The larger preview, when the message has all a download needs.
+fn preview<'a>(
+    path: &'a Option<String>,
+    key: &'a Option<Vec<u8>>,
+    sha256: &'a Option<Vec<u8>>,
+    enc_sha256: &'a Option<Vec<u8>>,
+    (width, height): (Option<u32>, Option<u32>),
+) -> Option<Preview<'a>> {
+    let hash = |hash: &'a Option<Vec<u8>>| hash.as_deref().filter(|hash| hash.len() == 32);
+    Some(Preview {
+        direct_path: path.as_deref().filter(|path| !path.is_empty() && path.len() <= MAX_LABEL)?,
+        media_key: key.as_deref().filter(|key| key.len() == 32)?,
+        sha256: hash(sha256),
+        enc_sha256: hash(enc_sha256)?,
+        width: width.filter(|w| (1..=16_384).contains(w)),
+        height: height.filter(|h| (1..=16_384).contains(h)),
+    })
 }
 
 fn jpeg(thumbnail: &Option<Vec<u8>>) -> Option<&[u8]> {

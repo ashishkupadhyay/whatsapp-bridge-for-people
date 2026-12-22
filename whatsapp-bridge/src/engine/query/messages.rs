@@ -15,8 +15,21 @@ pub(crate) struct Message {
     pub(crate) sender: Person,
     pub(crate) quote: Option<Quote>,
     pub(crate) media: Option<Media>,
+    /// The larger preview of a link or a document (C3a retest).
+    pub(crate) preview: Option<Preview>,
     pub(crate) reactions: Vec<Reaction>,
 }
+
+#[derive(Clone, PartialEq, Eq, Queryable)]
+#[cfg_attr(test, derive(Debug))]
+pub(crate) struct Preview {
+    /// As `Media::state`.
+    pub(crate) state: i64,
+    pub(crate) width: Option<i64>,
+    pub(crate) height: Option<i64>,
+    pub(crate) local_path: Option<String>,
+}
+type PreviewColumns = (BigInt, Nullable<BigInt>, Nullable<BigInt>, Nullable<Text>);
 
 #[derive(Clone, PartialEq, Eq, Queryable)]
 #[cfg_attr(test, derive(Debug))]
@@ -108,8 +121,8 @@ pub(crate) struct Reaction {
     pub(crate) sender: Person,
 }
 
-type Columns = (RowColumns, PersonColumns, Nullable<QuoteColumns>, Nullable<MediaColumns>);
-type Loaded = (Row, Person, Option<Quote>, Option<Media>);
+type Columns = (RowColumns, PersonColumns, Nullable<QuoteColumns>, Nullable<MediaColumns>, Nullable<PreviewColumns>);
+type Loaded = (Row, Person, Option<Quote>, Option<Media>, Option<Preview>);
 
 /// A message's position in its chat.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -147,11 +160,13 @@ fn select(rest: &str) -> String {
                 m.send_error, m.edited_ts_ms, m.expires_ms, m.revoked, m.starred,
                 EXISTS (SELECT 1 FROM thumbnail AS t WHERE t.msg_id = m.msg_id),
                 {}, m.quoted_wa_id, m.quoted_kind, m.quoted_preview, {},
-                f.state, f.hd, f.mime, f.file_name, f.size, f.width, f.height, f.duration_ms, f.waveform, f.local_path
+                f.state, f.hd, f.mime, f.file_name, f.size, f.width, f.height, f.duration_ms, f.waveform, f.local_path,
+                v.state, v.width, v.height, v.local_path
          FROM message AS m
          LEFT JOIN person AS s ON s.person_id = m.sender_key
          LEFT JOIN person AS q ON q.person_id = m.quoted_sender_key
          LEFT JOIN media AS f ON f.msg_id = m.msg_id
+         LEFT JOIN preview AS v ON v.msg_id = m.msg_id
          WHERE m.kind <> 0 AND m.deleted_for_me = 0 AND {rest}",
         person("m.sender_key", "s"),
         person("m.quoted_sender_key", "q"),
@@ -322,7 +337,7 @@ pub(crate) fn thumbnail(c: &mut SqliteConnection, id: i64) -> Result<Option<Vec<
 
 fn load(c: &mut SqliteConnection, sql: &str, values: &[Value]) -> Result<Vec<Message>, StoreError> {
     let loaded = rows::<Columns, Loaded>(c, sql, values)?;
-    let message = |(row, sender, quote, media)| Message { row, sender, quote, media, reactions: Vec::new() };
+    let message = |(row, sender, quote, media, preview)| Message { row, sender, quote, media, preview, reactions: Vec::new() };
     Ok(loaded.into_iter().map(message).collect())
 }
 

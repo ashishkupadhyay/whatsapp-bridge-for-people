@@ -132,6 +132,30 @@ pub unsafe extern "C" fn pe_mark_read(engine: *mut c_void, chat: i64, ts_ms: i64
     })
 }
 
+/// The user played received voice or video note `id` on this PC: it shows played now, and its sender
+/// hears of it when the connection is up (plan C3 decision 4), as `{"marked": …}`; `false`: played
+/// already, or not such a note.
+///
+/// SAFETY: see `engine` in `mod.rs`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_mark_played(engine: *mut c_void, id: i64, request_id: u64) -> c_int {
+    ffi_guard("pe_mark_played", WA_ERR_PANIC, || {
+        let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
+        if id <= 0 {
+            return WA_ERR_INVALID_ARGUMENT;
+        }
+        let marking = match engine.slot.lock_or_recover().running() {
+            Some(running) => running.session.mark_played(id),
+            None => return WA_ERR_NO_CLIENT,
+        };
+        let completion = match Completion::try_new(request_id) {
+            Ok(completion) => completion,
+            Err(status) => return status,
+        };
+        spawn_request(&engine.runtime, completion, async move { marking.await.map(rows::marked).map_err(failed) });
+        WA_OK
+    })
+}
 /// Message `id`'s file in the media folder `folder` (absolute), as `{"path": …}`: at once when it is
 /// here, else once it has come. Progress comes as `downloadProgress` events with the ID as text.
 /// Fails with `WA_ERR_NOT_FOUND` when the file can't be had (the sender's phone no longer has it, or
@@ -154,6 +178,99 @@ pub unsafe extern "C" fn pe_download(engine: *mut c_void, id: i64, folder: *cons
             Err(status) => return status,
         };
         spawn_request(&engine.runtime, completion, async move { downloading.await.map(|path| rows::downloaded(&path)) });
+        WA_OK
+    })
+}
+
+/// Message `id`'s larger preview, a link's picture or a document's first page, as `{"path": …}` in the
+/// media folder `folder`: at once when it is here, else once it has come. `WA_ERR_NOT_FOUND` when the
+/// message has none or WhatsApp no longer has it: then the small picture in the message is all there is.
+/// No progress events; `pe_cancel_download` with `-id` stops it.
+///
+/// SAFETY: see `engine` in `mod.rs`; `folder` is null or a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_preview(engine: *mut c_void, id: i64, folder: *const c_char, request_id: u64) -> c_int {
+    ffi_guard("pe_preview", WA_ERR_PANIC, || {
+        let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
+        let (Some(folder), true) = (unsafe { folder_path(folder) }, id > 0) else { return WA_ERR_INVALID_ARGUMENT };
+        let fetching = match engine.slot.lock_or_recover().running() {
+            Some(running) => running.session.preview(id, folder),
+            None => return WA_ERR_NO_CLIENT,
+        };
+        let completion = match Completion::try_new(request_id) {
+            Ok(completion) => completion,
+            Err(status) => return status,
+        };
+        spawn_request(&engine.runtime, completion, async move { fetching.await.map(|path| rows::downloaded(&path)) });
+        WA_OK
+    })
+}
+
+/// Chat `chat`'s profile photo as `{"path": …}` in the avatars folder `folder`, or `{"path": null}`
+/// when it has none to show (C3b). It is asked for from WhatsApp when due, at most once a day unless
+/// WhatsApp said it changed; until then the one here comes at once.
+///
+/// SAFETY: see `engine` in `mod.rs`; `folder` is null or a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_picture(engine: *mut c_void, chat: i64, folder: *const c_char, request_id: u64) -> c_int {
+    ffi_guard("pe_picture", WA_ERR_PANIC, || {
+        let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
+        let (Some(folder), true) = (unsafe { folder_path(folder) }, chat > 0) else { return WA_ERR_INVALID_ARGUMENT };
+        let fetching = match engine.slot.lock_or_recover().running() {
+            Some(running) => running.session.picture(chat, folder),
+            None => return WA_ERR_NO_CLIENT,
+        };
+        let completion = match Completion::try_new(request_id) {
+            Ok(completion) => completion,
+            Err(status) => return status,
+        };
+        spawn_request(&engine.runtime, completion, async move { fetching.await.map(|path| rows::picture(path.as_deref())) });
+        WA_OK
+    })
+}
+
+/// Chat `chat`'s downloaded files, as `{"files": …, "bytes": …}`: what "Free up space" frees.
+///
+/// SAFETY: see `engine` in `mod.rs`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_chat_media(engine: *mut c_void, chat: i64, request_id: u64) -> c_int {
+    ffi_guard("pe_chat_media", WA_ERR_PANIC, || {
+        let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
+        if chat <= 0 {
+            return WA_ERR_INVALID_ARGUMENT;
+        }
+        let reading = match engine.slot.lock_or_recover().running() {
+            Some(running) => running.session.chat_media(chat),
+            None => return WA_ERR_NO_CLIENT,
+        };
+        let completion = match Completion::try_new(request_id) {
+            Ok(completion) => completion,
+            Err(status) => return status,
+        };
+        spawn_request(&engine.runtime, completion, async move { reading.await.map(rows::chat_media) });
+        WA_OK
+    })
+}
+
+/// Free up space (UX-CHAT-52): deletes chat `chat`'s downloaded files from the media folder `folder`
+/// and answers what went, as `pe_chat_media` does. The messages stay; the files download again when
+/// shown, while WhatsApp or the phone has them.
+///
+/// SAFETY: see `engine` in `mod.rs`; `folder` is null or a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_free_chat_media(engine: *mut c_void, chat: i64, folder: *const c_char, request_id: u64) -> c_int {
+    ffi_guard("pe_free_chat_media", WA_ERR_PANIC, || {
+        let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
+        let (Some(folder), true) = (unsafe { folder_path(folder) }, chat > 0) else { return WA_ERR_INVALID_ARGUMENT };
+        let freeing = match engine.slot.lock_or_recover().running() {
+            Some(running) => running.session.free_chat_media(chat, folder),
+            None => return WA_ERR_NO_CLIENT,
+        };
+        let completion = match Completion::try_new(request_id) {
+            Ok(completion) => completion,
+            Err(status) => return status,
+        };
+        spawn_request(&engine.runtime, completion, async move { freeing.await.map(rows::chat_media) });
         WA_OK
     })
 }

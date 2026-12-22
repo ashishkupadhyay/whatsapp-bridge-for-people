@@ -267,6 +267,7 @@ fn merge_people(b: &mut Batch, a: i64, p: i64) -> Result<i64, StoreError> {
         "UPDATE OR IGNORE receipt SET recipient_id = ? WHERE recipient_id = ?",
         "UPDATE OR IGNORE member SET person_id = ? WHERE person_id = ?",
         "UPDATE person_jid SET person_id = ? WHERE person_id = ?",
+        "UPDATE OR IGNORE picture SET owner_id = ? WHERE kind = 0 AND owner_id = ?",
     ] {
         sql!(b.c, rewrite, into, from)?;
     }
@@ -282,6 +283,7 @@ fn merge_people(b: &mut Batch, a: i64, p: i64) -> Result<i64, StoreError> {
         "DELETE FROM reaction WHERE sender_key = ?",
         "DELETE FROM receipt WHERE recipient_id = ?",
         "DELETE FROM member WHERE person_id = ?",
+        "DELETE FROM picture WHERE kind = 0 AND owner_id = ?",
     ] {
         sql!(b.c, leftover, from)?;
     }
@@ -400,6 +402,7 @@ fn merge_messages(b: &mut Batch, one: i64, other: i64) -> Result<(), StoreError>
         "UPDATE OR IGNORE receipt SET msg_id = ? WHERE msg_id = ?",
         "UPDATE OR IGNORE media SET msg_id = ? WHERE msg_id = ?",
         "UPDATE OR IGNORE thumbnail SET msg_id = ? WHERE msg_id = ?",
+        "UPDATE OR IGNORE preview SET msg_id = ? WHERE msg_id = ?",
     ] {
         sql!(b.c, rewrite, into, from)?;
     }

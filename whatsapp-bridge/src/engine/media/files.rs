@@ -223,3 +223,34 @@ pub(crate) fn trim(b: &mut Batch, limit: i64, keep: i64) -> Result<Vec<String>, 
     }
     Ok(dropped)
 }
+
+/// Chat `chat`'s files that are here: how many, and their size in bytes (Free up space, UX-CHAT-52).
+pub(crate) fn chat_size(c: &mut SqliteConnection, chat: i64) -> Result<(i64, i64), StoreError> {
+    let found = rows::<(BigInt, BigInt), (i64, i64)>(
+        c,
+        "SELECT count(*), coalesce(sum(f.size), 0) FROM media AS f JOIN message AS m ON m.msg_id = f.msg_id
+         WHERE m.chat_id = ? AND f.state = ?",
+        &[chat.into(), HERE.into()],
+    )?;
+    Ok(found.into_iter().next().unwrap_or_default())
+}
+
+/// Forgets chat `chat`'s files: they are "not here" again and download when shown, while WhatsApp or
+/// the phone has them. The messages stay. Returns the names to delete and the bytes they hold.
+pub(crate) fn free_chat(b: &mut Batch, chat: i64) -> Result<(Vec<String>, i64), StoreError> {
+    let here = rows::<(BigInt, Nullable<Text>, BigInt), (i64, Option<String>, i64)>(
+        b.c,
+        "SELECT f.msg_id, f.local_path, coalesce(f.size, 0) FROM media AS f JOIN message AS m ON m.msg_id = f.msg_id
+         WHERE m.chat_id = ? AND f.state = ?",
+        &[chat.into(), HERE.into()],
+    )?;
+    let (mut names, mut bytes) = (Vec::with_capacity(here.len()), 0);
+    for (id, name, size) in here {
+        sql!(b.c, "UPDATE media SET state = ?, local_path = NULL WHERE msg_id = ?", REMOTE, id)?;
+        sql!(b.c, "UPDATE message SET rev = ? WHERE msg_id = ?", b.rev, id)?;
+        b.count("media_freed");
+        names.extend(name);
+        bytes += size;
+    }
+    Ok((names, bytes))
+}

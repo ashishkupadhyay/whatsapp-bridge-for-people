@@ -3,7 +3,7 @@
 
 use super::rows::person;
 use crate::engine::query::Person;
-use crate::engine::query::messages::{Changes, Media, Message, Opening, Page, Place, Quote, Reaction};
+use crate::engine::query::messages::{Changes, Media, Message, Opening, Page, Place, Preview, Quote, Reaction};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
@@ -34,6 +34,10 @@ fn media(media: &Media) -> Value {
         "waveform": media.waveform.as_deref().map(|bytes| STANDARD.encode(bytes)),
         "localPath": media.local_path,
     })
+}
+
+fn preview(preview: &Preview) -> Value {
+    json!({ "state": preview.state, "width": preview.width, "height": preview.height, "localPath": preview.local_path })
 }
 
 fn reaction(reaction: &Reaction) -> Value {
@@ -68,6 +72,7 @@ fn message(message: &Message, named: &Named) -> Value {
         "sender": person(&message.sender),
         "quote": message.quote.as_ref().map(quote),
         "media": message.media.as_ref().map(media),
+        "preview": message.preview.as_ref().map(preview),
         "reactions": message.reactions.iter().map(reaction).collect::<Vec<_>>(),
     })
 }
@@ -119,4 +124,14 @@ pub(super) fn marked(marked: bool) -> String {
 /// Where a received file is.
 pub(super) fn downloaded(path: &Path) -> String {
     json!({ "path": path.to_string_lossy() }).to_string()
+}
+
+/// A chat's downloaded files: how many, and their bytes.
+pub(super) fn chat_media((files, bytes): (i64, i64)) -> String {
+    json!({ "files": files, "bytes": bytes }).to_string()
+}
+
+/// A profile photo's path, or null when there is none to show.
+pub(super) fn picture(path: Option<&Path>) -> String {
+    json!({ "path": path.map(|path| path.to_string_lossy()) }).to_string()
 }

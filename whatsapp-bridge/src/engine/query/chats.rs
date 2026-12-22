@@ -40,6 +40,8 @@ pub(crate) struct Chat {
     /// The other person in a chat of two.
     pub(crate) person: Option<Person>,
     pub(crate) preview: Option<Preview>,
+    /// The profile photo, once it was asked for (C3b).
+    pub(crate) picture: Option<Picture>,
 }
 type ChatColumns = (
     BigInt,
@@ -57,7 +59,17 @@ type ChatColumns = (
     Bool,
     Nullable<PersonColumns>,
     Nullable<PreviewColumns>,
+    Nullable<(Nullable<Text>, BigInt)>,
 );
+
+/// A chat's profile photo as far as the list shows it: the file in the avatars folder, if any, and
+/// when WhatsApp was last asked.
+#[derive(Clone, PartialEq, Eq, Queryable)]
+#[cfg_attr(test, derive(Debug))]
+pub(crate) struct Picture {
+    pub(crate) local_path: Option<String>,
+    pub(crate) asked_ms: i64,
+}
 
 /// The newest message, as far as a row of the list shows it. The app puts it into words.
 #[derive(Clone, PartialEq, Eq, Queryable)]
@@ -98,12 +110,14 @@ fn select(rest: &str) -> String {
                 coalesce(c.avatar_id, p.avatar_id), c.unread, c.marked_unread, c.muted_until_ms, c.ephemeral_expiry_s,
                 c.history_complete, {},
                 m.msg_id, m.kind, substr(coalesce(m.text, m.caption), 1, 300), f.file_name, f.duration_ms, m.revoked,
-                m.ack, m.send_error, {}
+                m.ack, m.send_error, {},
+                v.local_path, v.asked_ms
          FROM chat AS c
          LEFT JOIN person AS p ON p.person_id = c.person_id
          LEFT JOIN message AS m ON m.msg_id = c.last_msg_id
          LEFT JOIN media AS f ON f.msg_id = c.last_msg_id
          LEFT JOIN person AS s ON s.person_id = m.sender_key
+         LEFT JOIN picture AS v ON v.kind = iif(c.kind = 0, 0, 1) AND v.owner_id = iif(c.kind = 0, c.person_id, c.chat_id)
          {rest}",
         person("p.person_id", "p"),
         person("m.sender_key", "s"),
