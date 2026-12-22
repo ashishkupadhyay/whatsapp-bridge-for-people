@@ -23,6 +23,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 pub(crate) use status::{End, Phase, Status};
+#[cfg(test)]
+pub(crate) use status::Logout;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::timeout;

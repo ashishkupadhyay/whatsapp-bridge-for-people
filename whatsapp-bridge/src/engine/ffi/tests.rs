@@ -5,7 +5,7 @@ use super::messages::{pe_mark_read, pe_message_changes, pe_message_page, pe_open
 use super::*;
 use crate::engine::ingest::tests::{ANA, BEN, ME_PN, archive, contact, joins, message, play, text};
 use crate::engine::session::tests::{Nowhere, nowhere};
-use crate::engine::session::{End, Phase, Status};
+use crate::engine::session::{End, Logout, Phase, Status};
 use crate::engine::testing::Folder;
 use crate::tests::{next_request_id, setup_completions, wait_for_completion};
 use serde_json::Value;
@@ -247,8 +247,10 @@ fn the_status_says_what_the_app_shows() {
     assert_eq!((&catching_up["phase"], &catching_up["catchingUp"]), (&"connected".into(), &240.into()));
     let banned = json(Status { phase: Phase::Ended(End::Banned(Duration::from_secs(3))), catching_up: 0 });
     assert_eq!((&banned["end"], &banned["bannedForMs"]), (&"banned".into(), &3000.into()));
-    let removed = json(Status { phase: Phase::Ended(End::LoggedOut), catching_up: 0 });
+    let why = Logout { code: 516, on_connect: false, device_removed: true };
+    let removed = json(Status { phase: Phase::Ended(End::LoggedOut(why)), catching_up: 0 });
     assert_eq!((&removed["phase"], &removed["end"]), (&"ended".into(), &"loggedOut".into()));
+    assert_eq!((&removed["logoutCode"], &removed["onConnect"], &removed["deviceRemoved"]), (&516.into(), &false.into(), &true.into()));
     let rev: Value = serde_json::from_str(&rows::committed(7)).expect("JSON");
     assert_eq!((&rev["type"], &rev["rev"]), (&"engineRev".into(), &7.into()));
 }

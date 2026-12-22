@@ -244,7 +244,7 @@ pub(crate) struct Opening {
     /// Read up to here: the "unread messages" line goes after it.
     pub(crate) read: Place,
     pub(crate) unread: i64,
-    /// A group's members, for its header: saved names first.
+    /// A group's members, for its header: saved names first, the user last ("Ana, Ben, You", as on the phone).
     pub(crate) members: Vec<Person>,
     /// The chat became part of this one.
     pub(crate) moved_to: Option<i64>,
@@ -264,8 +264,8 @@ pub(crate) fn opening(c: &mut SqliteConnection, chat: i64) -> Result<Option<Open
         c,
         &format!(
             "SELECT {} FROM member AS g JOIN person AS p ON p.person_id = g.person_id
-             WHERE g.chat_id = ? AND g.person_id <> 0
-             ORDER BY p.saved_name IS NULL, coalesce(p.saved_name, p.verified_name, p.push_name, p.pn) LIMIT ?",
+             WHERE g.chat_id = ?
+             ORDER BY g.person_id = 0, p.saved_name IS NULL, coalesce(p.saved_name, p.verified_name, p.push_name, p.pn) LIMIT ?",
             person("p.person_id", "p"),
         ),
         &[chat.into(), HEADER_MEMBERS.into()],

@@ -338,7 +338,7 @@ fn words(message: &wa::Message) -> Found<'_> {
         // The map picture the sender attached; nothing is fetched from a map service (SEC-FILE-09).
         let body = Body { thumbnail: jpeg(&m.jpeg_thumbnail), ..Body::of(Kind::Location) }.with_details(json!({
             "latitude": m.degrees_latitude, "longitude": m.degrees_longitude,
-            "name": filled(&m.name, MAX_LABEL), "address": filled(&m.address, MAX_LABEL),
+            "name": filled(&m.name, MAX_LABEL), "address": filled(&m.address, MAX_LABEL), "url": filled(&m.url, MAX_LABEL),
         }));
         return Some((body, m.context_info.as_option()));
     }

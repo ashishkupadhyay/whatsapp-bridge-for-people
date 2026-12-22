@@ -215,7 +215,7 @@ fn say_status(status: &Status, say: &mut impl FnMut(String)) {
         // Not what the code is.
         Phase::Linking { valid, .. } => format!("STATUS a code to scan, valid for {} s", valid.as_secs()),
         Phase::Connected => format!("STATUS connected, {} waiting on the server", status.catching_up),
-        Phase::Ended(super::status::End::LoggedOut) => {
+        Phase::Ended(super::status::End::LoggedOut(_)) => {
             "STATUS ended: this device was removed on the phone. Delete this folder with -Remove, then start again.".into()
         }
         Phase::Ended(end) => format!("STATUS ended: {end:?}"),

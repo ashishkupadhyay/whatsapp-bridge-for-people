@@ -31,7 +31,7 @@ pub(crate) enum End {
     /// Nobody scanned the codes in time, or linking failed. A new session gives new codes.
     NotLinked,
     /// Unlinked on the phone. This PC has to be linked again.
-    LoggedOut,
+    LoggedOut(Logout),
     /// Another program connected as this device.
     Replaced,
     /// WhatsApp blocked the account for so long.
@@ -40,6 +40,27 @@ pub(crate) enum End {
     Outdated,
     /// WhatsApp refused the connection for another reason.
     Refused,
+}
+
+/// Why WhatsApp ended the link, for the app's log (C3a test: the reason wasn't kept). Codes only,
+/// nothing of the account (SEC-LOG-01).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Logout {
+    /// The server's code: 401 logged out, 403 locked, 406 unknown, 516 or another for a removal.
+    pub(crate) code: i32,
+    /// Refused while connecting, rather than ended while connected.
+    pub(crate) on_connect: bool,
+    /// A `<conflict type="device_removed">`: the phone, or another linked device, removed this one.
+    pub(crate) device_removed: bool,
+}
+
+impl Logout {
+    fn of(event: &whatsapp_rust::types::events::LoggedOut) -> Self {
+        let device_removed = event.raw.as_ref().is_some_and(|raw| {
+            raw.get_children_by_tag("conflict").any(|conflict| conflict.attrs().optional_string("type").as_deref() == Some("device_removed"))
+        });
+        Self { code: event.reason.code(), on_connect: event.on_connect, device_removed }
+    }
 }
 
 impl Status {
@@ -81,7 +102,7 @@ impl Status {
             // Linked. The library connects again, as this device.
             Event::PairSuccess(_) => self.phase = Phase::Connecting,
             Event::PairError(_) | Event::PairingQrCodesExhausted(_) => self.end(End::NotLinked),
-            Event::LoggedOut(_) => self.end(End::LoggedOut),
+            Event::LoggedOut(e) => self.end(End::LoggedOut(Logout::of(e))),
             Event::StreamReplaced(_) => self.end(End::Replaced),
             Event::TemporaryBan(e) => self.end(End::Banned(e.expire.to_std().unwrap_or_default())),
             Event::ClientOutdated(_) => self.end(End::Outdated),
@@ -158,7 +179,7 @@ mod tests {
         let logged_out = e::LoggedOut::builder().on_connect(false).reason(Reason::LoggedOut).build();
         let logged_out = Event::LoggedOut(Box::new(logged_out));
         let ended = after(&[connected(), logged_out.clone()]);
-        assert_eq!(ended.phase, Phase::Ended(End::LoggedOut));
+        assert_eq!(ended.phase, Phase::Ended(End::LoggedOut(Logout { code: 401, on_connect: false, device_removed: false })));
         // What still comes afterwards says nothing new.
         assert_eq!(after(&[connected(), logged_out, preview(1), connected()]), ended);
     }

@@ -55,6 +55,8 @@ const LOOKS: &[(&str, &str)] = &[
         GROUP BY p.lid IS NOT NULL, p.pn IS NOT NULL, (SELECT count(*) FROM person_jid AS j WHERE j.person_id = p.person_id)"),
     ("live messages of unnamed group senders: kind ts_source", "SELECT printf('%d %d', m.kind, m.ts_source) FROM message AS m JOIN chat AS c ON c.chat_id = m.chat_id JOIN person AS p ON p.person_id = m.sender_key
         WHERE c.kind = 1 AND p.person_id <> 0 AND p.saved_name IS NULL AND p.verified_name IS NULL AND p.push_name IS NULL AND m.ts_ms >= ((SELECT min(day) FROM counter) + 1) * 86400000"),
+    // C3a test: whether "Getting your chats from your phone" ended by itself (it shows while pieces wait).
+    ("history pieces waiting", "SELECT printf('%d', count(*)) FROM history_chunk"),
     ("group members: named unnamed", "SELECT printf('%d %d', sum(p.saved_name IS NOT NULL OR p.push_name IS NOT NULL OR p.verified_name IS NOT NULL), sum(p.saved_name IS NULL AND p.push_name IS NULL AND p.verified_name IS NULL)) FROM (SELECT DISTINCT person_id FROM member) AS g JOIN person AS p ON p.person_id = g.person_id"),
 ];
 

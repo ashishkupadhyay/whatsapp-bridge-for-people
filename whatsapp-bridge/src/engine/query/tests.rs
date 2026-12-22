@@ -363,7 +363,10 @@ async fn a_chat_opens_with_where_it_was_read_and_who_is_in_it() {
     let opening = read(&ingest, move |c| messages::opening(c, group)).await.expect("opens");
     assert_eq!((opening.unread, opening.read, opening.moved_to), (2, Place { ts_ms: 0, id: 0 }, None));
     let first = |name: &str| (Some(name.to_owned()), name.split(' ').next().map(str::to_owned));
-    assert_eq!(members(opening), [first("Ana from work"), first("Ben Ito")], "saved names first, without the user");
+    assert_eq!(opening.members.last().map(|person| person.id), Some(0), "the user last, as the phone has it (C3a test)");
+    let mut saved = members(opening);
+    saved.pop();
+    assert_eq!(saved, [first("Ana from work"), first("Ben Ito")], "saved names first");
 
     // The phone read Ana's chat up to A4: the line goes after it.
     let opening = read(&ingest, move |c| messages::opening(c, ana)).await.expect("opens");

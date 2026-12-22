@@ -89,7 +89,9 @@ pub(super) fn status(status: &Status) -> String {
 fn ended(end: &End) -> Value {
     match end {
         End::NotLinked => json!({ "end": "notLinked" }),
-        End::LoggedOut => json!({ "end": "loggedOut" }),
+        End::LoggedOut(why) => json!({
+            "end": "loggedOut", "logoutCode": why.code, "onConnect": why.on_connect, "deviceRemoved": why.device_removed,
+        }),
         End::Replaced => json!({ "end": "replaced" }),
         End::Banned(left) => {
             json!({ "end": "banned", "bannedForMs": u64::try_from(left.as_millis()).unwrap_or(u64::MAX) })
