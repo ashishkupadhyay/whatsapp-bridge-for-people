@@ -32,10 +32,14 @@ pub(crate) struct Person {
 }
 type PersonColumns = (BigInt, Nullable<Text>, Nullable<Text>, Bool, Nullable<Text>);
 
-/// The columns of a `Person`: `id` is where the ID comes from, `p` the joined `person` row.
+/// The columns of a `Person`: `id` is where the ID comes from, `p` the joined `person` row. The user's
+/// own name is the profile name they chose, as the phone shows it ("Name (You)"), before any name
+/// their own number has in their contacts (C3b retest 1).
 fn person(id: &str, p: &str) -> String {
     format!(
-        "{id}, coalesce({p}.pn, {p}.lid), coalesce({p}.saved_name, {p}.verified_name, {p}.push_name),
+        "{id}, coalesce({p}.pn, {p}.lid),
+         CASE WHEN {p}.person_id = 0 THEN coalesce({p}.push_name, {p}.saved_name, {p}.verified_name)
+              ELSE coalesce({p}.saved_name, {p}.verified_name, {p}.push_name) END,
          {p}.saved_name IS NOT NULL, CASE WHEN {p}.saved_name IS NOT NULL THEN {p}.first_name END"
     )
 }

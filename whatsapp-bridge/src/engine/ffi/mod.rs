@@ -21,6 +21,8 @@ use crate::{
     ffi_guard, spawn_request,
 };
 use account::{Engine, Running, Slot, folder_path, forget, start};
+#[cfg(test)]
+pub(super) use account::forget as forget_account;
 use std::ffi::{c_char, c_int, c_void};
 use std::sync::Arc;
 use std::time::Duration;
@@ -238,7 +240,7 @@ pub unsafe extern "C" fn pe_forget(engine: *mut c_void, folder: *const c_char, r
             Ok(completion) => completion,
             Err(status) => return status,
         };
-        let result = forget(&folder);
+        let result = forget(&folder, account::ENTROPY);
         drop(slot);
         spawn_request(&engine.runtime, completion, async move { result });
         WA_OK

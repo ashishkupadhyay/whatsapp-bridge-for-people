@@ -421,3 +421,23 @@ async fn pages_come_from_their_index_without_sorting() {
         assert!(uses && !plan.contains("SCAN") && !plan.contains("TEMP B-TREE"), "{index}: {plan}");
     }
 }
+
+/// The user's own name is the profile name, before what their own number is saved as (C3b retest 1).
+#[tokio::test]
+async fn the_users_own_name_is_the_profile_name() {
+    use crate::engine::identity::{self, ME, Name};
+    let (_folder, ingest) = start("query-own-name").await;
+    let naming = |b: &mut crate::engine::batch::Batch| {
+        identity::set_name(b, ME, Name::Saved, Some("@handle"))?;
+        identity::set_name(b, ME, Name::Push, Some("Sam Lee"))?;
+        let ana = identity::person(b, &crate::engine::identity::Ids::parse([Some(ANA)]))?.expect("Ana");
+        identity::set_name(b, ana, Name::Saved, Some("Ana Saved"))?;
+        identity::set_name(b, ana, Name::Push, Some("Ana Chosen"))
+    };
+    ingest.write(naming).await.expect("named");
+    let sql = format!("SELECT {} FROM person AS p ORDER BY p.person_id", super::person("p.person_id", "p"));
+    let people: Vec<super::Person> =
+        read(&ingest, move |c| crate::engine::store::sql::rows::<super::PersonColumns, _>(c, &sql, &[])).await;
+    let names: Vec<_> = people.iter().map(|person| person.name.as_deref()).collect();
+    assert_eq!(names, [Some("Sam Lee"), Some("Ana Saved")], "the user: their profile name; others: the saved name first");
+}

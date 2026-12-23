@@ -5,6 +5,9 @@ mod batch;
 mod ffi;
 mod identity;
 pub(crate) mod media;
+mod names;
+#[cfg(test)]
+mod names_tests;
 mod outbox;
 #[cfg(test)]
 mod outbox_tests;

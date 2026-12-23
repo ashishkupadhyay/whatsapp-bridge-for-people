@@ -48,6 +48,16 @@ impl Ids {
     pub(crate) fn is_empty(&self) -> bool {
         self.lid.is_none() && self.pn.is_none()
     }
+
+    /// The same account: the LIDs agree where both are known, else the numbers do. A number can
+    /// pass to someone else; a LID never does.
+    pub(crate) fn same_account(&self, other: &Ids) -> bool {
+        match (&self.lid, &other.lid, &self.pn, &other.pn) {
+            (Some(a), Some(b), _, _) => a == b,
+            (_, _, Some(a), Some(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -158,6 +168,33 @@ pub(crate) fn set_name(b: &mut Batch, person: i64, source: Name, name: Option<&s
         touch_chat_of(b, person)?;
     }
     Ok(())
+}
+
+/// A name the person chose, kept from before "Link again" (`names.rs`). It only fills a missing name
+/// and changes no ID: what the new link learned is newer. `false` if nothing changed.
+pub(crate) fn fill_push_name(b: &mut Batch, ids: &Ids, name: &str) -> Result<bool, StoreError> {
+    let name = clip(name.trim(), MAX_NAME);
+    if name.is_empty() {
+        return Ok(false);
+    }
+    let who = match (find(b, ids.lid.as_deref())?, find(b, ids.pn.as_deref())?) {
+        // The new link put these IDs on two people: it knows better.
+        (Some(a), Some(p)) if a != p => return Ok(false),
+        (Some(known), _) | (None, Some(known)) => known,
+        (None, None) => match person(b, ids)? {
+            Some(added) => added,
+            None => return Ok(false),
+        },
+    };
+    if who == ME {
+        return Ok(false);
+    }
+    let set = "UPDATE person SET push_name = ?, rev = ? WHERE person_id = ? AND push_name IS NULL";
+    let filled = sql!(b.c, set, name, b.rev, who)? > 0;
+    if filled {
+        touch_chat_of(b, who)?;
+    }
+    Ok(filled)
 }
 
 /// The chat with this ID, added if new; `alt` is the same person's other ID. `None` for what isn't

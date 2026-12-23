@@ -3,7 +3,8 @@
 
 use super::rows;
 use crate::engine::session::{DATABASE, DEVICE_DATABASE, KEY_FILE, Network, Session, SessionError, Status};
-use crate::engine::store::{Store, StoreError};
+use crate::engine::names;
+use crate::engine::store::{Key, Store, StoreError};
 use crate::{
     Completion, LockOrRecover, TaskResult, WA_ERR_IO, WA_ERR_KEY_LOST, WA_ERR_NO_CLIENT, WA_ERR_TOO_NEW, WA_OK, events,
     owned_str, spawn_request,
@@ -18,7 +19,7 @@ use whatsapp_rust::http::HttpClient;
 use whatsapp_rust::transport::TransportFactory;
 
 /// Binds the store's key to this app (SEC-DATA-07). Never change it: the key couldn't be read.
-const ENTROPY: &[u8] = b"People.v1 engine";
+pub(super) const ENTROPY: &[u8] = b"People.v1 engine";
 
 pub(crate) struct Engine {
     pub(super) runtime: Runtime,
@@ -134,7 +135,9 @@ pub(super) unsafe fn folder_path(folder: *const c_char) -> Option<PathBuf> {
 }
 
 /// Deletes the account's files in `folder`, and nothing else there: the folder came from the app.
-pub(super) fn forget(folder: &Path) -> TaskResult {
+/// The names people chose go to their own file first, for the next link of the same account.
+pub(crate) fn forget(folder: &Path, entropy: &[u8]) -> TaskResult {
+    keep_names(folder, entropy);
     let mut files = Vec::new();
     for database in [DATABASE, DEVICE_DATABASE] {
         for end in ["", "-wal", "-shm", "-journal"] {
@@ -155,4 +158,20 @@ pub(super) fn forget(folder: &Path) -> TaskResult {
         let _ = std::fs::remove_dir(keys);
     }
     Ok(String::new())
+}
+
+/// Nothing here stops the delete: linking again matters more than the names.
+fn keep_names(folder: &Path, entropy: &[u8]) {
+    let (key_file, database, device) = (folder.join(KEY_FILE), folder.join(DATABASE), folder.join(DEVICE_DATABASE));
+    // Without both there is nothing to read, and no key may be made here.
+    if !key_file.exists() || !database.exists() {
+        return;
+    }
+    let kept = Key::load_or_create(&key_file, &[&database, &device], entropy).and_then(|key| names::keep(folder, &key));
+    match kept {
+        Ok(true) => crate::bridge_log(crate::BRIDGE_LOG_INFO, "names: kept for the next link"),
+        Ok(false) => {}
+        // The kind only (SEC-LOG-01).
+        Err(error) => crate::bridge_log(crate::BRIDGE_LOG_WARNING, &format!("names: not kept ({error})")),
+    }
 }

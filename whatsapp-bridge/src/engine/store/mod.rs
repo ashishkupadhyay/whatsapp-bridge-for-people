@@ -198,7 +198,8 @@ fn in_transaction<T>(
     result
 }
 
-fn connect(path: &Path, key: &Key) -> Result<SqliteConnection, StoreError> {
+/// A connection to an encrypted database, unlocked with `key`. Also for the kept names (`names.rs`).
+pub(crate) fn connect(path: &Path, key: &Key) -> Result<SqliteConnection, StoreError> {
     let path = path.to_str().ok_or(StoreError::File(std::io::ErrorKind::InvalidInput))?;
     let mut connection =
         SqliteConnection::establish(path).map_err(|_| StoreError::File(std::io::ErrorKind::Other))?;

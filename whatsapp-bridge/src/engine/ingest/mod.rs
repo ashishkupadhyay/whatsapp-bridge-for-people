@@ -27,6 +27,7 @@ use super::store::sql::sql;
 use super::store::{Store, StoreError};
 use content::{Body, Content, Kind};
 use messages::Arrival;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
@@ -46,6 +47,8 @@ pub(crate) struct Ingest {
     store: Arc<Store>,
     /// The user's IDs, as far as the store knows them.
     me: Mutex<Ids>,
+    /// The folder whose kept names wait for the account to be known (`names.rs`).
+    names: Mutex<Option<PathBuf>>,
     /// The newest revision on the disk. Whoever shows data reads what changed since the revision
     /// they have (REL-INGEST-06).
     committed: watch::Sender<i64>,
@@ -129,7 +132,7 @@ async fn name_recipient(client: &Client, message: &mut InboundMessage) {
 
 impl Ingest {
     pub(crate) fn new(store: Arc<Store>) -> Self {
-        Self { store, me: Mutex::default(), committed: watch::Sender::new(0) }
+        Self { store, me: Mutex::default(), names: Mutex::default(), committed: watch::Sender::new(0) }
     }
 
     pub(crate) fn committed(&self) -> watch::Receiver<i64> {
@@ -235,6 +238,11 @@ impl Ingest {
         }
     }
 
+    /// The names kept in `folder` before "Link again" are given to the account once it is known.
+    pub(crate) fn restore_names_from(&self, folder: PathBuf) {
+        *self.names.lock().unwrap_or_else(PoisonError::into_inner) = Some(folder);
+    }
+
     async fn learn_me(&self, me: Ids) -> Result<(), StoreError> {
         let known = || self.me.lock().unwrap_or_else(PoisonError::into_inner);
         if me.is_empty() || *known() == me {
@@ -242,6 +250,10 @@ impl Ingest {
         }
         let ids = me.clone();
         self.write(move |b| identity::set_me(b, &ids)).await?;
+        let waiting = self.names.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(folder) = waiting {
+            super::names::restore(self, folder, &me).await;
+        }
         *known() = me;
         Ok(())
     }

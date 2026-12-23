@@ -123,6 +123,9 @@ impl Session {
         let store = Arc::new(store);
         let library = Arc::new(device_store::open(&device_database, key).await?);
         let ingest = Arc::new(Ingest::new(store.clone()));
+        if folder.join(super::names::FILE).exists() {
+            ingest.restore_names_from(folder.to_owned());
+        }
         recover::compare(&ingest, &*library).await?;
 
         let (inbox, events) = Ingest::inbox();
