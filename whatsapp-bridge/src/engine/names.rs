@@ -73,6 +73,8 @@ fn copy(c: &mut SqliteConnection) -> Result<(), StoreError> {
         LONGEST,
         MOST,
     );
+    // A hidden number kept as a name before version 6 is gone by now; no other can be stored
+    // (identity::masked_number), and `restore` refuses one too.
     let committed = copied.and_then(|_| Ok(c.batch_execute("COMMIT")?));
     if committed.is_err() {
         let _ = c.batch_execute("ROLLBACK");

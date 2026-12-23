@@ -11,9 +11,12 @@
 //!   can be downloaded again while the phone has them.
 //! * The download itself, its stall timeout and the request to the phone to upload an expired file
 //!   again are the old core's (`media_fetch`), unchanged.
-//! * A file WhatsApp no longer had is asked for again when the user asks for it, at most every
-//!   `ASK_AGAIN` (C3b): the request goes to the phone, which may have the file now. The app never
-//!   asks for an expired file by itself.
+//! * A file that failed for good (`files::lasting`: the phone no longer has it, or its new copy
+//!   can't be opened) answers with that at once, even after a restart, until the user asks for it
+//!   `again` (C3b retest 3: a click a few seconds after the automatic try sent the phone the same
+//!   request again, which it never answered, and the app said the phone was off). Asked again, the
+//!   request goes to the phone no sooner than `AGAIN_AFTER_MS` after its last answer. The app never
+//!   asks for such a file by itself. A network failure or an unanswered request is never remembered.
 //! * Without a network, a download ends at once with `WA_ERR_NETWORK`: the app hears from Windows
 //!   within a second, while the connection itself notices only after a minute or more (C3a retest).
 
@@ -41,8 +44,10 @@ const AT_ONCE: usize = 3;
 pub(crate) const FOLDER_LIMIT: i64 = 5 * 1024 * 1024 * 1024;
 /// A file shown again within this time isn't written down as shown again.
 const TOUCH_EVERY_MS: i64 = 60 * 60 * 1000;
-/// An expired file the phone didn't have is asked for again after this, not before (C3b).
-const ASK_AGAIN: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// A request to upload a file again goes to the phone no sooner than this after the phone's last
+/// answer about it: one sent 2 to 7 s after an answer was never answered, one 20 s or more after was
+/// (C3b retest 3, the tester's log; why WhatsApp ignores it isn't known).
+pub(crate) const AGAIN_AFTER_MS: i64 = 30 * 1000;
 
 /// The file's path, or why it isn't here: a `WA_ERR_` status.
 pub(crate) type Outcome = Result<PathBuf, c_int>;
@@ -106,8 +111,6 @@ pub(crate) struct Downloads {
     queue: Mutex<Queue>,
     /// Windows has no network: no download starts.
     offline: AtomicBool,
-    /// When this run last heard that WhatsApp and the phone don't have a file, by message.
-    expired: Mutex<HashMap<i64, std::time::Instant>>,
 }
 
 #[derive(Default)]
@@ -129,25 +132,38 @@ struct Job {
 
 impl Downloads {
     pub(crate) fn new(ingest: Arc<Ingest>, fetcher: Box<dyn Fetcher>, limit: i64) -> Self {
-        Self { ingest, fetcher, limit, queue: Mutex::default(), offline: AtomicBool::new(false), expired: Mutex::default() }
+        Self { ingest, fetcher, limit, queue: Mutex::default(), offline: AtomicBool::new(false) }
     }
 
-    /// Message `id`'s file in `folder`: there already, or once it has come.
-    pub(crate) async fn get(self: &Arc<Self>, id: i64, folder: PathBuf) -> Outcome {
+    /// Message `id`'s file in `folder`: there already, or once it has come. `again`: the user asked to
+    /// try a file that failed for good once more.
+    pub(crate) async fn get(self: &Arc<Self>, id: i64, folder: PathBuf, again: bool) -> Outcome {
         let file = self.ingest.store().read(move |c| files::wanted(c, id)).await.map_err(|_| WA_ERR_IO)?;
         let Some(file) = file else { return Err(WA_ERR_NOT_FOUND) };
         if let Some(path) = file.here(&folder) {
             self.touch(id);
             return Ok(path);
         }
-        if file.state == files::EXPIRED && self.expired.lock_or_recover().get(&id).is_some_and(|at| at.elapsed() < ASK_AGAIN) {
-            return Err(WA_ERR_NOT_FOUND);
+        let lasting = files::lasting(file.state);
+        if let Some(status) = lasting.filter(|_| !again) {
+            return Err(status);
         }
         let Some(params) = file.params() else { return Err(WA_ERR_NOT_FOUND) };
         if self.offline.load(Ordering::SeqCst) {
             return Err(WA_ERR_NETWORK);
         }
-        self.job(id, |cancel| self.run(id, &file, &params, &folder, cancel)).await
+        let wait = if lasting.is_some() { (file.failed_ms + AGAIN_AFTER_MS - now_ms()).clamp(0, AGAIN_AFTER_MS) } else { 0 };
+        self.job(id, |cancel| async move {
+            // Inside the job, so that a cancel stops the wait too; the ring turns meanwhile.
+            if wait > 0 {
+                tokio::select! {
+                    () = tokio::time::sleep(std::time::Duration::from_millis(wait.unsigned_abs())) => {}
+                    () = crate::media_fetch::stopped(&cancel) => return Err(WA_ERR_CANCELLED),
+                }
+            }
+            self.run(id, &file, &params, &folder, cancel).await
+        })
+        .await
     }
 
     /// Message `id`'s larger preview in `folder` (a link's or a document's): there already, or once
@@ -274,15 +290,16 @@ impl Downloads {
         };
         let Err(status) = outcome else { return outcome };
         let _ = tokio::fs::remove_file(&part).await;
-        let state = match status {
-            WA_ERR_CANCELLED => return outcome,
-            WA_ERR_NOT_FOUND => {
-                self.expired.lock_or_recover().insert(id, std::time::Instant::now());
-                files::EXPIRED
-            }
-            _ => files::FAILED,
-        };
-        let _ = self.ingest.write(move |b| files::failed(b, id, state)).await;
+        if status == WA_ERR_CANCELLED {
+            return outcome;
+        }
+        let state = files::failed_state(status);
+        // Asked again, an unanswered request or a failed network leaves the phone's last answer as it was.
+        if files::lasting(state).is_none() && files::lasting(file.state).is_some() {
+            return outcome;
+        }
+        let now = now_ms();
+        let _ = self.ingest.write(move |b| files::failed(b, id, state, now)).await;
         outcome
     }
 

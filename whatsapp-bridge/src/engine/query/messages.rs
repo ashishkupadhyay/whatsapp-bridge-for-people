@@ -88,7 +88,7 @@ type QuoteColumns = (Text, Nullable<BigInt>, Nullable<Text>, Nullable<PersonColu
 #[derive(Clone, PartialEq, Eq, Queryable)]
 #[cfg_attr(test, derive(Debug))]
 pub(crate) struct Media {
-    /// 0 remote, 1 downloading, 2 here, 3 failed, 4 expired.
+    /// 0 remote, 1 downloading, 2 here, 3 failed, 4 expired, 5 its copy can't be opened.
     pub(crate) state: i64,
     pub(crate) hd: bool,
     pub(crate) mime: Option<String>,

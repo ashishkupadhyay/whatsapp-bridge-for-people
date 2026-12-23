@@ -216,3 +216,32 @@ async fn the_file_is_encrypted_and_a_store_it_cant_read_is_still_forgotten() {
     forget_account(&folder.0, b"another entropy").expect("forgotten");
     assert!(!kept(&folder) && !folder.database().exists() && !folder.key_file().exists());
 }
+
+/// C3b retest 3: WhatsApp's server sent a group member's partly hidden number as their name, and the
+/// chat showed it with "~". It is never stored as a name, from anywhere, nor kept across "Link again".
+#[tokio::test]
+async fn a_hidden_number_is_never_kept_as_a_name() {
+    for masked in ["+91·······61", "~+91 •••• ••61", "+44\u{00A0}∙∙∙∙ ∙∙07", "(+1) ●●●-●●●-1234"] {
+        assert!(identity::masked_number(masked), "{masked}");
+    }
+    for name in ["Ana", "Ana · Work", "2024", "•", "Ana 07 ••", "★ 12 ★", "+91 98765 43210"] {
+        assert!(!identity::masked_number(name), "{name}");
+    }
+
+    let folder = Folder::new("names-masked");
+    let ingest = open(&folder);
+    link(&ingest, &ME).await;
+    add(&ingest, &[(&ANA, "+91·······61"), (&[BEN], "Ben")]).await;
+    add(&ingest, &[(&[BEN], "+49 ••••22")]).await;
+    assert_eq!(names(&ingest).await, ["491111@s.whatsapp.net=-", "492222@s.whatsapp.net=Ben"], "a real name stays");
+    let query = "SELECT coalesce(pn, lid) || '=' || coalesce(hidden_number, '-') FROM person WHERE person_id <> 0 ORDER BY 1";
+    let hidden = ingest.store().read(|c| rows::<Text, String>(c, query, &[])).await.expect("read");
+    assert_eq!(hidden, ["491111@s.whatsapp.net=+91·······61", "492222@s.whatsapp.net=+49 ••••22"], "kept apart, to show only without a name");
+    let shown = format!("SELECT {} FROM person AS p WHERE p.person_id <> 0 ORDER BY p.person_id", super::query::person("p.person_id", "p"));
+    let people = ingest.store().read(move |c| rows::<super::query::PersonColumns, super::query::Person>(c, &shown, &[])).await.expect("read");
+    let hidden: Vec<_> = people.iter().map(|person| person.hidden_number.as_deref()).collect();
+    assert_eq!(hidden, [Some("+91·······61"), None], "Ben has a name");
+    let filled = ingest.write(|b| identity::fill_push_name(b, &ids(&ANA), "+91·······61")).await.expect("written");
+    assert!(!filled, "nor from the names file");
+    ingest.store().close().await;
+}

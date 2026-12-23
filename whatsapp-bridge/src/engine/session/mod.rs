@@ -202,9 +202,9 @@ impl Session {
     }
 
     /// Message `id`'s file in the media folder `folder`: there already, or once it has come.
-    pub(crate) fn download(&self, id: i64, folder: PathBuf) -> impl Future<Output = Outcome> + Send + 'static {
+    pub(crate) fn download(&self, id: i64, folder: PathBuf, again: bool) -> impl Future<Output = Outcome> + Send + 'static {
         let media = self.media.clone();
-        async move { media.get(id, folder).await }
+        async move { media.get(id, folder, again).await }
     }
 
     /// Message `id`'s larger preview (a link's or a document's), in `folder` as received files are.

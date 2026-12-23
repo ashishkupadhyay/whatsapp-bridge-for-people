@@ -4,9 +4,9 @@
 
 use super::*;
 use crate::engine::ingest::tests::{ANA, GROUP, ME_PN, message, play, start};
-use crate::engine::store::sql::row;
+use crate::engine::store::sql::{row, sql};
 use crate::engine::testing::Folder;
-use crate::{WA_ERR_NETWORK, WA_ERR_TIMEOUT};
+use crate::{WA_ERR_NETWORK, WA_ERR_REMOTE, WA_ERR_TIMEOUT};
 use diesel::sql_types::{BigInt, Nullable, Text};
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -104,7 +104,20 @@ impl Setup {
     }
 
     async fn get(&self, wa_id: &'static str) -> Outcome {
-        self.downloads.get(self.id(wa_id).await, self.media.clone()).await
+        self.downloads.get(self.id(wa_id).await, self.media.clone(), false).await
+    }
+
+    /// The user's "Try again".
+    async fn again(&self, wa_id: &'static str) -> Outcome {
+        self.downloads.get(self.id(wa_id).await, self.media.clone(), true).await
+    }
+
+    /// As if the phone's last answer about the file came `ms` ago.
+    async fn answered_ago(&self, wa_id: &'static str, ms: i64) {
+        let id = self.id(wa_id).await;
+        let at = now_ms() - ms;
+        let set = self.ingest.write(move |b| sql!(b.c, "UPDATE media SET failed_ms = ? WHERE msg_id = ?", at, id).map(|_| ()));
+        set.await.expect("set");
     }
 
     /// The file's state, name and its message's revision.
@@ -122,7 +135,7 @@ impl Setup {
 
     fn spawn(&self, id: i64) -> tokio::task::JoinHandle<Outcome> {
         let (downloads, media) = (self.downloads.clone(), self.media.clone());
-        tokio::spawn(async move { downloads.get(id, media).await })
+        tokio::spawn(async move { downloads.get(id, media, false).await })
     }
 
     fn waiting(&self) -> usize {
@@ -209,15 +222,56 @@ async fn a_failed_download_leaves_nothing_and_the_chat_says_why() {
     *s.fake.fail.lock_or_recover() = Some(WA_ERR_NOT_FOUND);
     assert_eq!(s.get("P2").await, Err(WA_ERR_NOT_FOUND));
     assert_eq!(s.row("P2").await.0, files::EXPIRED, "the phone no longer has it");
-    assert_eq!(s.get("P2").await, Err(WA_ERR_NOT_FOUND), "not asked for again so soon");
+    assert_eq!(s.get("P2").await, Err(WA_ERR_NOT_FOUND), "not asked for again");
     assert_eq!(s.fake.started(), ["P1", "P1", "P2"]);
 
-    // C3b: later (here, the next run) the user's ask goes to the phone again, which has it now.
+    // The user's "Try again" goes to the phone, which has it now.
     *s.fake.fail.lock_or_recover() = None;
-    let later = Arc::new(Downloads::new(s.ingest.clone(), Box::new(s.fake.clone()), FOLDER_LIMIT));
-    assert!(later.get(s.id("P2").await, s.media.clone()).await.is_ok(), "the phone uploaded it again");
+    s.answered_ago("P2", AGAIN_AFTER_MS).await;
+    assert!(s.again("P2").await.is_ok(), "the phone uploaded it again");
     assert_eq!(s.row("P2").await.0, files::HERE);
     assert_eq!(s.fake.started(), ["P1", "P1", "P2", "P2"]);
+}
+
+/// C3b retest 3: the automatic try ended with a copy that can't be opened, and a click a few
+/// seconds later sent the phone the same request again. The phone never answered that one, and after
+/// 35 s the app said it was off. Now the answer is remembered, after a restart too, and only "Try
+/// again" asks the phone, no sooner than 30 s after its last answer.
+#[tokio::test]
+async fn a_copy_that_cant_be_opened_is_remembered_and_tried_again_only_when_asked() {
+    let s = setup("media-unreadable", 1, 100, FOLDER_LIMIT, Fake::open()).await;
+    *s.fake.fail.lock_or_recover() = Some(WA_ERR_REMOTE);
+    assert_eq!(s.get("P1").await, Err(WA_ERR_REMOTE), "the automatic try");
+    assert_eq!(s.row("P1").await.0, files::UNREADABLE);
+    assert_eq!(s.get("P1").await, Err(WA_ERR_REMOTE), "the click: the same words at once");
+    let later = Arc::new(Downloads::new(s.ingest.clone(), Box::new(s.fake.clone()), FOLDER_LIMIT));
+    assert_eq!(later.get(s.id("P1").await, s.media.clone(), false).await, Err(WA_ERR_REMOTE), "after a restart too");
+    assert_eq!(s.fake.started(), ["P1"], "the phone was asked once");
+
+    // "Try again" at once waits out the 30 s, and a cancel stops the wait.
+    let waiting = {
+        let (downloads, media, id) = (s.downloads.clone(), s.media.clone(), s.id("P1").await);
+        tokio::spawn(async move { downloads.get(id, media, true).await })
+    };
+    until("waiting", || s.downloads.queue.lock_or_recover().jobs.len() == 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(s.fake.started(), ["P1"], "not sent so soon after the answer");
+    assert!(s.downloads.cancel(s.id("P1").await));
+    assert_eq!(waiting.await.expect("joined"), Err(WA_ERR_CANCELLED));
+
+    // Later, it goes to the phone. No answer or no network keeps what the phone said last.
+    s.answered_ago("P1", AGAIN_AFTER_MS).await;
+    *s.fake.fail.lock_or_recover() = Some(WA_ERR_TIMEOUT);
+    assert_eq!(s.again("P1").await, Err(WA_ERR_TIMEOUT));
+    assert_eq!(s.row("P1").await.0, files::UNREADABLE, "an unanswered request is never remembered");
+    assert_eq!(s.get("P1").await, Err(WA_ERR_REMOTE));
+    *s.fake.fail.lock_or_recover() = Some(WA_ERR_NETWORK);
+    assert_eq!(s.again("P1").await, Err(WA_ERR_NETWORK));
+    assert_eq!(s.row("P1").await.0, files::UNREADABLE);
+    *s.fake.fail.lock_or_recover() = None;
+    assert!(s.again("P1").await.is_ok(), "the phone sent one that opens");
+    assert_eq!(s.row("P1").await.0, files::HERE);
+    assert_eq!(s.fake.started(), ["P1", "P1", "P1", "P1"]);
 }
 
 #[tokio::test]
@@ -440,5 +494,6 @@ fn wanted() -> Wanted {
         file_enc_sha256: None,
         state: 0,
         local_path: None,
+        failed_ms: 0,
     }
 }

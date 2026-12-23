@@ -29,17 +29,20 @@ pub(crate) struct Person {
     pub(crate) saved: bool,
     /// The first name from the phone's contacts, for group previews.
     pub(crate) first_name: Option<String>,
+    /// The partly hidden number WhatsApp's server shows for them, only without a name (C3b retest 3).
+    pub(crate) hidden_number: Option<String>,
 }
-type PersonColumns = (BigInt, Nullable<Text>, Nullable<Text>, Bool, Nullable<Text>);
+pub(crate) type PersonColumns = (BigInt, Nullable<Text>, Nullable<Text>, Bool, Nullable<Text>, Nullable<Text>);
 
 /// The columns of a `Person`: `id` is where the ID comes from, `p` the joined `person` row. The user's
 /// own name is the profile name they chose, as the phone shows it ("Name (You)"), before any name
 /// their own number has in their contacts (C3b retest 1).
-fn person(id: &str, p: &str) -> String {
+pub(crate) fn person(id: &str, p: &str) -> String {
     format!(
         "{id}, coalesce({p}.pn, {p}.lid),
          CASE WHEN {p}.person_id = 0 THEN coalesce({p}.push_name, {p}.saved_name, {p}.verified_name)
               ELSE coalesce({p}.saved_name, {p}.verified_name, {p}.push_name) END,
-         {p}.saved_name IS NOT NULL, CASE WHEN {p}.saved_name IS NOT NULL THEN {p}.first_name END"
+         {p}.saved_name IS NOT NULL, CASE WHEN {p}.saved_name IS NOT NULL THEN {p}.first_name END,
+         CASE WHEN coalesce({p}.saved_name, {p}.verified_name, {p}.push_name) IS NULL THEN {p}.hidden_number END"
     )
 }

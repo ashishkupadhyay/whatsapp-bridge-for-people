@@ -156,7 +156,29 @@ pub(crate) fn number_changed(b: &mut Batch, old: &Ids, new: &Ids) -> Result<(), 
 
 /// `None` takes the name away. Each source has its own column, so none can overwrite another; which
 /// one is shown is decided when it is read (ADR-006).
+/// The characters WhatsApp hides a number's digits with when it sends it in place of a name.
+const MASKS: &[char] = &['\u{00B7}', '\u{2022}', '\u{2219}', '\u{25CF}', '\u{2026}', '*'];
+
+/// A partly hidden phone number ("+91·······61"), which WhatsApp's server sends as the name of a
+/// group member whose number is hidden from the user (C3b retest 3). It is no name: never stored as
+/// one, and a name it would replace stays: it goes to `hidden_number`, shown only for someone with no
+/// name and no number the app knows. Two digits or more, a mask, and nothing but a number's
+/// signs and spaces besides; `schema_v6.sql` clears the stored ones by the same rule.
+pub(crate) fn masked_number(name: &str) -> bool {
+    let sign = |c: char| c.is_ascii_digit() || c.is_whitespace() || "+~()-".contains(c) || MASKS.contains(&c);
+    name.chars().filter(char::is_ascii_digit).count() >= 2 && name.chars().any(|c| MASKS.contains(&c)) && name.chars().all(sign)
+}
+
 pub(crate) fn set_name(b: &mut Batch, person: i64, source: Name, name: Option<&str>) -> Result<(), StoreError> {
+    if let Some(hidden) = name.filter(|name| matches!(source, Name::Push | Name::Verified) && masked_number(name)) {
+        b.count("masked_numbers");
+        let hidden = clip(hidden.trim_matches(|c: char| c == '~' || c.is_whitespace()), MAX_NAME);
+        let set = "UPDATE person SET hidden_number = ?, rev = ? WHERE person_id = ? AND hidden_number IS NOT ?";
+        if sql!(b.c, set, hidden, b.rev, person, hidden)? > 0 {
+            touch_chat_of(b, person)?;
+        }
+        return Ok(());
+    }
     let name = name.map(|name| clip(name.trim(), MAX_NAME)).filter(|name| !name.is_empty());
     let set = match source {
         Name::Saved => "UPDATE person SET saved_name = ?, rev = ? WHERE person_id = ? AND saved_name IS NOT ?",
@@ -174,7 +196,7 @@ pub(crate) fn set_name(b: &mut Batch, person: i64, source: Name, name: Option<&s
 /// and changes no ID: what the new link learned is newer. `false` if nothing changed.
 pub(crate) fn fill_push_name(b: &mut Batch, ids: &Ids, name: &str) -> Result<bool, StoreError> {
     let name = clip(name.trim(), MAX_NAME);
-    if name.is_empty() {
+    if name.is_empty() || masked_number(name) {
         return Ok(false);
     }
     let who = match (find(b, ids.lid.as_deref())?, find(b, ids.pn.as_deref())?) {
@@ -326,11 +348,11 @@ fn merge_people(b: &mut Batch, a: i64, p: i64) -> Result<i64, StoreError> {
     }
     sql!(
         b.c,
-        "UPDATE person SET (lid, pn, saved_name, first_name, verified_name, push_name, avatar_id) = (
+        "UPDATE person SET (lid, pn, saved_name, first_name, verified_name, push_name, avatar_id, hidden_number) = (
              SELECT coalesce(person.lid, f.lid), coalesce(person.pn, f.pn), coalesce(person.saved_name, f.saved_name),
                     CASE WHEN person.saved_name IS NULL THEN f.first_name ELSE person.first_name END,
                     coalesce(person.verified_name, f.verified_name), coalesce(person.push_name, f.push_name),
-                    coalesce(person.avatar_id, f.avatar_id)
+                    coalesce(person.avatar_id, f.avatar_id), coalesce(person.hidden_number, f.hidden_number)
              FROM person AS f WHERE f.person_id = ?), rev = ?
          WHERE person_id = ?",
         from,

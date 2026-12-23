@@ -8,7 +8,7 @@ use crate::engine::session::{End, Phase, Status};
 use serde_json::{Value, json};
 
 pub(super) fn person(person: &Person) -> Value {
-    json!({ "id": person.id, "jid": person.jid, "name": person.name, "saved": person.saved, "firstName": person.first_name })
+    json!({ "id": person.id, "jid": person.jid, "name": person.name, "saved": person.saved, "firstName": person.first_name, "hiddenNumber": person.hidden_number })
 }
 
 fn preview(preview: &Preview) -> Value {

@@ -161,16 +161,18 @@ pub unsafe extern "C" fn pe_mark_played(engine: *mut c_void, id: i64, request_id
 /// Fails with `WA_ERR_NOT_FOUND` when the file can't be had (the sender's phone no longer has it, or
 /// the message lacks what a download needs), `WA_ERR_TIMEOUT` when the phone didn't answer the request
 /// to upload it again, `WA_ERR_REMOTE` when the phone's new copy can't be opened, `WA_ERR_CANCELLED`
-/// after `pe_cancel_download` or a stop, and `WA_ERR_NETWORK` or `WA_ERR_IO` otherwise.
+/// after `pe_cancel_download` or a stop, and `WA_ERR_NETWORK` or `WA_ERR_IO` otherwise. The first two
+/// and `WA_ERR_REMOTE` are remembered: they come again at once, after a restart too, unless `again`
+/// is 1, the user's "Try again" (C3b retest 3).
 ///
 /// SAFETY: see `engine` in `mod.rs`; `folder` is null or a NUL-terminated string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pe_download(engine: *mut c_void, id: i64, folder: *const c_char, request_id: u64) -> c_int {
+pub unsafe extern "C" fn pe_download(engine: *mut c_void, id: i64, folder: *const c_char, again: c_int, request_id: u64) -> c_int {
     ffi_guard("pe_download", WA_ERR_PANIC, || {
         let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
         let (Some(folder), true) = (unsafe { folder_path(folder) }, id > 0) else { return WA_ERR_INVALID_ARGUMENT };
         let downloading = match engine.slot.lock_or_recover().running() {
-            Some(running) => running.session.download(id, folder),
+            Some(running) => running.session.download(id, folder, again == 1),
             None => return WA_ERR_NO_CLIENT,
         };
         let completion = match Completion::try_new(request_id) {

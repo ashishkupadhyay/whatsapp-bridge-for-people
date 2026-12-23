@@ -323,7 +323,39 @@ async fn version_5_adds_previews_and_pictures_and_keeps_the_rest() {
         ]
         .map(|sql| number(c, sql).expect(sql)))
     });
-    assert_eq!(checks.await.expect("read"), [5, 1, 0, 0]);
+    assert_eq!(checks.await.expect("read"), [newest(), 1, 0, 0]);
+    store.close().await;
+}
+
+/// Version 6 (C3b retest 3): a file the phone no longer had is remembered from now on, and a
+/// partly hidden number kept as a chosen name moves to `hidden_number`; real names stay.
+#[tokio::test]
+async fn version_6_remembers_lost_files_and_drops_hidden_numbers_kept_as_names() {
+    let folder = Folder::new("schema-v6");
+    let mut c = connect(&folder.database(), &folder.key().expect("key")).expect("open");
+    migrate(&mut c, &MIGRATIONS[..5]).expect("version 5");
+    let filled = "INSERT INTO person (person_id, push_name) VALUES (1, '+91·······61'), (2, '~ +44 •••• •••• 07'), (3, 'Ana · Work'),
+            (4, 'Ana'), (5, '2024'), (6, '★ 12 ★'), (7, '•'), (8, '+91\u{00A0}·····61');
+        INSERT INTO chat (chat_id, kind, person_id) VALUES (1, 0, 4);
+        INSERT INTO message (msg_id, chat_id, sender_key, wa_id, local_ts_ms, kind) VALUES (1, 1, 4, 'A', 1, 2), (2, 1, 4, 'B', 1, 2);
+        INSERT INTO media (msg_id, state) VALUES (1, 4), (2, 3);";
+    c.batch_execute(filled).expect("filled");
+    drop(c);
+
+    let store = folder.open();
+    let checks = store.read(|c| {
+        Ok([
+            "SELECT user_version FROM pragma_user_version",
+            "SELECT group_concat(person_id) FROM (SELECT person_id FROM person WHERE push_name IS NULL AND person_id <> 0 ORDER BY person_id)",
+            "SELECT count(*) FROM media WHERE failed_ms > 0 AND state = 4",
+            "SELECT count(*) FROM media WHERE failed_ms = 0 AND state = 3",
+            "SELECT count(*) FROM person WHERE hidden_number IS NOT NULL",
+            "SELECT hidden_number FROM person WHERE person_id = 2",
+        ]
+        .map(|sql| diesel::dsl::sql::<Text>(&format!("SELECT CAST(({sql}) AS TEXT)")).get_result::<String>(c).ok()))
+    });
+    let expected = [newest().to_string().as_str(), "1,2,8", "1", "1", "3", "+44 •••• •••• 07"].map(|text| Some(text.to_owned()));
+    assert_eq!(checks.await.expect("read"), expected, "only the hidden numbers go, to show only without a name");
     store.close().await;
 }
 

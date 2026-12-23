@@ -11,6 +11,7 @@ use crate::engine::store::sql::{row, rows, sql};
 use diesel::Queryable;
 use diesel::sql_types::{BigInt, Binary, Bool, Nullable, Text};
 use diesel::sqlite::SqliteConnection;
+use std::ffi::c_int;
 use std::path::{Path, PathBuf};
 
 /// `media.state`.
@@ -20,6 +21,29 @@ pub(crate) const HERE: i64 = 2;
 pub(crate) const FAILED: i64 = 3;
 /// The sender's phone no longer has it.
 pub(crate) const EXPIRED: i64 = 4;
+/// The sender's phone sent it again, but its copy can't be opened with the message's key (2d retest 4;
+/// C3b retest 3: remembered, as the old core's `KnownDownloadFailures` did).
+pub(crate) const UNREADABLE: i64 = 5;
+
+/// A state that another try soon would only repeat, and the status it answers with: the phone no
+/// longer has the file, or its copy can't be opened. A failed network or an unanswered request is not
+/// one: those can pass.
+pub(crate) fn lasting(state: i64) -> Option<c_int> {
+    match state {
+        EXPIRED => Some(crate::WA_ERR_NOT_FOUND),
+        UNREADABLE => Some(crate::WA_ERR_REMOTE),
+        _ => None,
+    }
+}
+
+/// The state a failed download leaves, from its status.
+pub(crate) fn failed_state(status: c_int) -> i64 {
+    match status {
+        crate::WA_ERR_NOT_FOUND => EXPIRED,
+        crate::WA_ERR_REMOTE => UNREADABLE,
+        _ => FAILED,
+    }
+}
 
 /// What a download needs, from the store.
 #[derive(Clone, Debug, Queryable)]
@@ -42,6 +66,8 @@ pub(crate) struct Wanted {
     pub(crate) file_enc_sha256: Option<Vec<u8>>,
     pub(crate) state: i64,
     pub(crate) local_path: Option<String>,
+    /// When it last failed for good (`lasting`), Unix ms; 0 never.
+    pub(crate) failed_ms: i64,
 }
 type WantedColumns = (
     Text,
@@ -59,6 +85,7 @@ type WantedColumns = (
     Nullable<Binary>,
     BigInt,
     Nullable<Text>,
+    BigInt,
 );
 
 /// Message `id`'s file, if it has one that is still to be shown.
@@ -66,7 +93,7 @@ pub(crate) fn wanted(c: &mut SqliteConnection, id: i64) -> Result<Option<Wanted>
     let found = rows::<WantedColumns, Wanted>(
         c,
         "SELECT m.wa_id, m.kind, c.kind = 1, coalesce(c.jid, p.lid, p.pn), m.sender_key = 0, coalesce(s.lid, s.pn),
-                f.mime, f.file_name, f.size, f.direct_path, f.media_key, f.file_sha256, f.file_enc_sha256, f.state, f.local_path
+                f.mime, f.file_name, f.size, f.direct_path, f.media_key, f.file_sha256, f.file_enc_sha256, f.state, f.local_path, f.failed_ms
          FROM media AS f
          JOIN message AS m ON m.msg_id = f.msg_id
          JOIN chat AS c ON c.chat_id = m.chat_id
@@ -182,11 +209,15 @@ pub(crate) fn here(b: &mut Batch, id: i64, name: &str, direct_path: Option<&str>
     Ok(())
 }
 
-/// It didn't come: `FAILED` or `EXPIRED`.
-pub(crate) fn failed(b: &mut Batch, id: i64, state: i64) -> Result<(), StoreError> {
-    sql!(b.c, "UPDATE media SET state = ?, local_path = NULL WHERE msg_id = ?", state, id)?;
+/// It didn't come: `FAILED`, or for good (`EXPIRED`, `UNREADABLE`) since `now_ms`.
+pub(crate) fn failed(b: &mut Batch, id: i64, state: i64, now_ms: i64) -> Result<(), StoreError> {
+    sql!(b.c, "UPDATE media SET state = ?, local_path = NULL, failed_ms = ? WHERE msg_id = ?", state, now_ms, id)?;
     sql!(b.c, "UPDATE message SET rev = ? WHERE msg_id = ?", b.rev, id)?;
-    b.count(if state == EXPIRED { "media_expired" } else { "media_failed" });
+    b.count(match state {
+        EXPIRED => "media_expired",
+        UNREADABLE => "media_unreadable",
+        _ => "media_failed",
+    });
     Ok(())
 }
 
