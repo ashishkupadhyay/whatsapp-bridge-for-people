@@ -159,7 +159,7 @@ impl DownloadWatch {
 pub(crate) enum AttemptFailure {
     /// No byte moved for `STALL_TIMEOUT`.
     Stalled,
-    /// Stopped by a sign-out or quit.
+    /// Stopped: the user cancelled it, the network went, or a sign-out or quit.
     Shutdown,
     /// The media server refused it, a hash didn't match, or the connection broke. An expired
     /// link looks like this too, which is when the re-upload request helps.
@@ -195,7 +195,8 @@ impl AttemptFailure {
     pub(crate) fn describe(self) -> &'static str {
         match self {
             AttemptFailure::Stalled => "no data for 30 s",
-            AttemptFailure::Shutdown => "stopped by sign-out or quit",
+            // C3b retest: a cancel read as a sign-out in the log.
+            AttemptFailure::Shutdown => "stopped (cancelled, the network went, or a sign-out or quit)",
             AttemptFailure::Failed => "the download failed",
             AttemptFailure::Refused => "the whole file arrived, but it didn't check out",
             AttemptFailure::Unreadable => "it can't be opened with the message's key",

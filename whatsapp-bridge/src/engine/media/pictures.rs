@@ -193,7 +193,17 @@ impl Pictures {
         let Ok(_turn) = self.at_once.acquire().await else { return Err(WA_ERR_CANCELLED) };
         let known = o.picture_id.as_deref().filter(|_| kept.is_some());
         let (kind, owner) = (o.kind, o.owner);
-        match self.looker.look(jid, kind == GROUP, known).await {
+        let look = self.looker.look(jid, kind == GROUP, known).await;
+        // Who and what only, never the ID or the address (SEC-LOG-01): the C3b retest showed no group photos.
+        let what = match &look {
+            Look::Found { .. } => "a photo",
+            Look::Unchanged => "unchanged",
+            Look::None => "none or hidden",
+            Look::Limited => "too many asks",
+            Look::Failed => "no answer",
+        };
+        crate::bridge_log(crate::BRIDGE_LOG_INFO, &format!("pe_picture: {}: {what}", if kind == GROUP { "a group" } else { "a person" }));
+        match look {
             Look::Found { id, url } => {
                 let fetched = if url.starts_with("https://") { self.looker.fetch(&url).await } else { Err(WA_ERR_REMOTE) };
                 let bytes = match fetched {
