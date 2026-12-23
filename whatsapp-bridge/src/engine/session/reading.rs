@@ -62,7 +62,13 @@ pub(super) async fn keep_sending(
             let went = send(sender, &reads).await;
             if went {
                 let count: usize = reads.messages.iter().map(|(_, ids)| ids.len()).sum();
-                receipt_log(&format!("read receipts went for {count} messages in a {}", if reads.group { "group" } else { "chat of two" }));
+                let kind = if reads.group { "group" } else { "chat of two" };
+                // A chat read on the PC with no one else's message to tell of sends nothing (C3c retest log).
+                if count == 0 {
+                    receipt_log(&format!("a {kind} was read here with nothing to tell its senders; no receipt went"));
+                } else {
+                    receipt_log(&format!("read receipts went for {count} messages in a {kind}"));
+                }
             }
             if !note(ingest, reads.outbox_id, went).await {
                 going = false;
