@@ -417,7 +417,9 @@ fn add_files(b: &mut Batch, id: i64, body: &Body) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// The HD copy replaces the standard one, in either order (UX-CHAT-35).
+/// The HD copy replaces the standard one, in either order (UX-CHAT-35). The standard copy's file
+/// keeps its name, though it is not here any more: the next download, or the media folder's first
+/// clean-up after a start, deletes it with its video frame (`media::Downloads::sweep`).
 fn add_media(b: &mut Batch, id: i64, media: &Media, hd: bool) -> Result<(), StoreError> {
     sql!(
         b.c,
@@ -428,7 +430,7 @@ fn add_media(b: &mut Batch, id: i64, media: &Media, hd: bool) -> Result<(), Stor
              mime = excluded.mime, size = excluded.size, width = excluded.width, height = excluded.height,
              duration_ms = excluded.duration_ms, hd = excluded.hd, direct_path = excluded.direct_path,
              media_key = excluded.media_key, file_sha256 = excluded.file_sha256,
-             file_enc_sha256 = excluded.file_enc_sha256, local_path = NULL, state = 0
+             file_enc_sha256 = excluded.file_enc_sha256, frame_size = 0, state = 0
          WHERE excluded.hd > hd",
         id,
         media.mime,

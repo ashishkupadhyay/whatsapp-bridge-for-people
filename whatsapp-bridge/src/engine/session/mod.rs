@@ -225,6 +225,12 @@ impl Session {
         async move { media.free_chat(chat, folder).await }
     }
 
+    /// The app kept video `id`'s first frame, `bytes` long, in the media folder `folder`.
+    pub(crate) fn frame_kept(&self, id: i64, bytes: i64, folder: PathBuf) -> impl Future<Output = Result<bool, std::ffi::c_int>> + Send + 'static {
+        let media = self.media.clone();
+        async move { media.frame_kept(id, bytes, folder).await }
+    }
+
     /// Chat `chat`'s profile photo in the avatars folder `folder`, asked for when due (C3b).
     pub(crate) fn picture(&self, chat: i64, folder: PathBuf) -> impl Future<Output = Result<Option<PathBuf>, std::ffi::c_int>> + Send + 'static {
         let pictures = self.pictures.clone();

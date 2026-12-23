@@ -254,6 +254,30 @@ pub unsafe extern "C" fn pe_chat_media(engine: *mut c_void, chat: i64, request_i
     })
 }
 
+/// The app kept received video `id`'s first frame beside it in the media folder `folder`
+/// ("<file>.frame.jpg"), `bytes` long (plan-09 performance, 2026-12-23): it counts towards the folder's
+/// limit and goes with the video. Answers `{"marked": …}`; `false`: the video is no longer here, so
+/// the app deletes the frame.
+///
+/// SAFETY: see `engine` in `mod.rs`; `folder` is null or a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_frame_kept(engine: *mut c_void, id: i64, bytes: i64, folder: *const c_char, request_id: u64) -> c_int {
+    ffi_guard("pe_frame_kept", WA_ERR_PANIC, || {
+        let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
+        let (Some(folder), true) = (unsafe { folder_path(folder) }, id > 0 && bytes > 0) else { return WA_ERR_INVALID_ARGUMENT };
+        let keeping = match engine.slot.lock_or_recover().running() {
+            Some(running) => running.session.frame_kept(id, bytes, folder),
+            None => return WA_ERR_NO_CLIENT,
+        };
+        let completion = match Completion::try_new(request_id) {
+            Ok(completion) => completion,
+            Err(status) => return status,
+        };
+        spawn_request(&engine.runtime, completion, async move { keeping.await.map(rows::marked) });
+        WA_OK
+    })
+}
+
 /// Free up space (UX-CHAT-52): deletes chat `chat`'s downloaded files from the media folder `folder`
 /// and answers what went, as `pe_chat_media` does. The messages stay; the files download again when
 /// shown, while WhatsApp or the phone has them.

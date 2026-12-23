@@ -274,6 +274,30 @@ async fn a_copy_that_cant_be_opened_is_remembered_and_tried_again_only_when_aske
     assert_eq!(s.fake.started(), ["P1", "P1", "P1", "P1"]);
 }
 
+/// Ashish, after C3b retest 3: no "Try again" when the answer is final. A WhatsApp update could fix
+/// a copy that can't be opened, so 30 days later a click asks the phone once more; "the phone no
+/// longer has it" stays.
+#[tokio::test]
+async fn a_copy_that_cant_be_opened_is_asked_for_again_on_a_click_30_days_later() {
+    let s = setup("media-unreadable-later", 2, 100, FOLDER_LIMIT, Fake::open()).await;
+    *s.fake.fail.lock_or_recover() = Some(WA_ERR_REMOTE);
+    assert_eq!(s.get("P1").await, Err(WA_ERR_REMOTE));
+    *s.fake.fail.lock_or_recover() = Some(WA_ERR_NOT_FOUND);
+    assert_eq!(s.get("P2").await, Err(WA_ERR_NOT_FOUND));
+    s.answered_ago("P1", files::UNREADABLE_FOR_MS - 60_000).await;
+    s.answered_ago("P2", files::UNREADABLE_FOR_MS * 12).await;
+    assert_eq!(s.get("P1").await, Err(WA_ERR_REMOTE), "29 days on: still remembered");
+    assert_eq!(s.get("P2").await, Err(WA_ERR_NOT_FOUND), "gone stays gone");
+    assert_eq!(s.fake.started(), ["P1", "P2"]);
+
+    s.answered_ago("P1", files::UNREADABLE_FOR_MS).await;
+    *s.fake.fail.lock_or_recover() = Some(WA_ERR_REMOTE);
+    assert_eq!(s.get("P1").await, Err(WA_ERR_REMOTE), "the click asked the phone");
+    assert_eq!(s.fake.started(), ["P1", "P2", "P1"]);
+    assert_eq!(s.get("P1").await, Err(WA_ERR_REMOTE), "remembered again, for 30 more days");
+    assert_eq!(s.fake.started(), ["P1", "P2", "P1"]);
+}
+
 #[tokio::test]
 async fn a_cancelled_download_ends_and_keeps_its_state() {
     let s = setup("media-cancel", 4, 100, FOLDER_LIMIT, Fake::closed(0)).await;
@@ -370,6 +394,109 @@ async fn freeing_a_chat_deletes_its_files_and_keeps_its_messages() {
     assert_eq!(s.downloads.chat_size(group).await, Ok((0, 0)));
     let messages = s.ingest.store().read(|c| row!(c, BigInt, "SELECT count(*) FROM message WHERE wa_id LIKE 'P%'")).await;
     assert_eq!(messages.expect("read"), Some(3), "the messages stay");
+}
+
+/// The app's frame of a video (the photos stand in for videos: the core treats them alike).
+fn frame(path: &std::path::Path) -> std::path::PathBuf {
+    let name = path.file_name().and_then(|n| n.to_str()).expect("name");
+    path.with_file_name(files::frame_name(name))
+}
+
+#[tokio::test]
+async fn a_videos_frame_counts_towards_the_limit_and_goes_with_its_video() {
+    // 100 bytes each and a 30-byte frame for the first: the limit is 250, so the frame makes it 230,
+    // and the third file is too many for both.
+    let s = setup("media-frame", 3, 100, 250, Fake::open()).await;
+    let first = s.get("P1").await.expect("P1");
+    std::fs::write(frame(&first), [0u8; 30]).expect("frame");
+    assert_eq!(s.downloads.frame_kept(s.id("P1").await, 30, s.media.clone()).await, Ok(true));
+    let second = s.get("P2").await.expect("P2");
+    let group = s.ingest.store().read(|c| row!(c, BigInt, "SELECT chat_id FROM message WHERE wa_id = 'P1'")).await.expect("read").expect("the chat");
+    assert_eq!(s.downloads.chat_size(group).await, Ok((2, 230)), "Free up space counts the frame");
+
+    let third = s.get("P3").await.expect("P3");
+    assert!(!first.exists() && !frame(&first).exists(), "the oldest went with its frame");
+    assert!(second.exists() && third.exists());
+    let kept = s.ingest.store().read(|c| row!(c, BigInt, "SELECT sum(frame_size) FROM media")).await.expect("read");
+    assert_eq!(kept, Some(0), "the frame is out of the count");
+    assert_eq!(s.downloads.frame_kept(s.id("P1").await, 30, s.media.clone()).await, Ok(false), "no video, no frame");
+
+    std::fs::write(frame(&second), [0u8; 30]).expect("frame");
+    assert_eq!(s.downloads.frame_kept(s.id("P2").await, 30, s.media.clone()).await, Ok(true));
+    assert_eq!(s.downloads.free_chat(group, s.media.clone()).await, Ok((2, 230)));
+    assert!(!second.exists() && !frame(&second).exists(), "Free up space deletes the frame too");
+}
+
+impl Setup {
+    /// As the ingest does when an HD copy replaces the standard one: not here, the name kept.
+    async fn replaced_by_hd(&self, wa_id: &'static str) {
+        let id = self.id(wa_id).await;
+        let set = self.ingest.write(move |b| sql!(b.c, "UPDATE media SET state = 0, frame_size = 0, hd = 1 WHERE msg_id = ?", id).map(|_| ()));
+        set.await.expect("set");
+    }
+
+    /// A frame beside `video`, counted by the store.
+    async fn with_frame(&self, wa_id: &'static str, video: &Path) {
+        std::fs::write(frame(video), [0u8; 30]).expect("frame");
+        assert_eq!(self.downloads.frame_kept(self.id(wa_id).await, 30, self.media.clone()).await, Ok(true));
+    }
+}
+
+#[tokio::test]
+async fn a_failed_download_deletes_the_frame_of_the_file_it_had() {
+    let s = setup("media-frame-failed", 1, 100, FOLDER_LIMIT, Fake::open()).await;
+    let video = s.get("P1").await.expect("P1");
+    s.with_frame("P1", &video).await;
+    std::fs::remove_file(&video).expect("deleted outside the app");
+
+    *s.fake.fail.lock_or_recover() = Some(WA_ERR_NETWORK);
+    assert_eq!(s.get("P1").await, Err(WA_ERR_NETWORK));
+    assert!(!frame(&video).exists(), "no frame without its video");
+    let counted = s.ingest.store().read(|c| row!(c, BigInt, "SELECT frame_size FROM media")).await.expect("read");
+    assert_eq!(counted, Some(0));
+}
+
+#[tokio::test]
+async fn an_hd_copy_deletes_the_standard_copys_frame_and_file() {
+    let s = setup("media-frame-hd", 1, 100, FOLDER_LIMIT, Fake::open()).await;
+    let video = s.get("P1").await.expect("P1");
+    s.with_frame("P1", &video).await;
+    s.replaced_by_hd("P1").await;
+
+    assert_eq!(s.get("P1").await, Ok(video.clone()), "the HD copy, under the same name");
+    assert!(!frame(&video).exists(), "the standard copy's frame went; the app makes the HD one's");
+
+    // A failed download of the HD copy deletes the standard copy and its frame.
+    s.with_frame("P1", &video).await;
+    s.replaced_by_hd("P1").await;
+    *s.fake.fail.lock_or_recover() = Some(WA_ERR_NETWORK);
+    assert_eq!(s.get("P1").await, Err(WA_ERR_NETWORK));
+    assert!(!video.exists() && !frame(&video).exists(), "neither is left");
+}
+
+#[tokio::test]
+async fn the_first_download_of_a_run_cleans_the_folder_of_frames_without_a_video() {
+    let s = setup("media-frame-sweep", 3, 100, FOLDER_LIMIT, Fake::open()).await;
+    let (one, two) = (s.get("P1").await.expect("P1"), s.get("P2").await.expect("P2"));
+    s.with_frame("P1", &one).await;
+    s.with_frame("P2", &two).await;
+    s.replaced_by_hd("P2").await;
+    let stray = s.media.join("12345.mp4.frame.jpg");
+    let part = s.media.join("12346.mp4.frame.jpg.part");
+    let other = s.media.join("notes.txt");
+    for path in [&stray, &part, &other] {
+        std::fs::write(path, b"x").expect("file");
+    }
+
+    // The next start: a new run of downloads.
+    let later = Arc::new(Downloads::new(s.ingest.clone(), Box::new(s.fake.clone()), FOLDER_LIMIT));
+    later.get(s.id("P3").await, s.media.clone(), false).await.expect("P3");
+
+    assert!(one.exists() && frame(&one).exists(), "a video that is here keeps its frame");
+    assert!(!two.exists() && !frame(&two).exists(), "the replaced standard copy went with its frame");
+    assert!(!stray.exists() && !part.exists(), "frames without a video went");
+    assert!(other.exists(), "a file it doesn't know stays");
+    assert_eq!(s.row("P2").await.1, None, "the store forgot the replaced copy");
 }
 
 fn link(with_preview: bool) -> wa::Message {

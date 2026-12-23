@@ -11,6 +11,7 @@ use crate::engine::store::sql::{row, rows, sql};
 use diesel::Queryable;
 use diesel::sql_types::{BigInt, Binary, Bool, Nullable, Text};
 use diesel::sqlite::SqliteConnection;
+use std::collections::HashSet;
 use std::ffi::c_int;
 use std::path::{Path, PathBuf};
 
@@ -34,6 +35,18 @@ pub(crate) fn lasting(state: i64) -> Option<c_int> {
         UNREADABLE => Some(crate::WA_ERR_REMOTE),
         _ => None,
     }
+}
+
+/// How long "its copy can't be opened" is remembered: a WhatsApp update could fix such copies, so
+/// after 30 days a click asks the phone once more. Never by itself: the app doesn't download a file
+/// in a remembered state (UX-CHAT-34). "The phone no longer has it" is final and stays remembered.
+pub(crate) const UNREADABLE_FOR_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+/// The remembered answer a click gets at once, without asking the phone: `lasting`, except a copy that
+/// couldn't be opened `UNREADABLE_FOR_MS` or more ago.
+pub(crate) fn remembered(state: i64, failed_ms: i64, now_ms: i64) -> Option<c_int> {
+    let status = lasting(state)?;
+    (state != UNREADABLE || now_ms - failed_ms < UNREADABLE_FOR_MS).then_some(status)
 }
 
 /// The state a failed download leaves, from its status.
@@ -211,7 +224,7 @@ pub(crate) fn here(b: &mut Batch, id: i64, name: &str, direct_path: Option<&str>
 
 /// It didn't come: `FAILED`, or for good (`EXPIRED`, `UNREADABLE`) since `now_ms`.
 pub(crate) fn failed(b: &mut Batch, id: i64, state: i64, now_ms: i64) -> Result<(), StoreError> {
-    sql!(b.c, "UPDATE media SET state = ?, local_path = NULL, failed_ms = ? WHERE msg_id = ?", state, now_ms, id)?;
+    sql!(b.c, "UPDATE media SET state = ?, local_path = NULL, frame_size = 0, failed_ms = ? WHERE msg_id = ?", state, now_ms, id)?;
     sql!(b.c, "UPDATE message SET rev = ? WHERE msg_id = ?", b.rev, id)?;
     b.count(match state {
         EXPIRED => "media_expired",
@@ -228,17 +241,51 @@ pub(crate) fn touch(c: &mut SqliteConnection, id: i64, now_ms: i64, every_ms: i6
     Ok(())
 }
 
+/// The video's first frame, made by the app beside the file `name`, is called this (plan-09
+/// performance, 2026-12-23). It goes with its video.
+pub(crate) fn frame_name(name: &str) -> String {
+    format!("{name}.frame.jpg")
+}
+
+/// The media folder's clean-up (`Downloads::sweep`): the names of the files that are here, and the
+/// files the store no longer counts but still names (a standard copy an HD copy replaced), which it
+/// forgets now. The caller deletes those, with their frames.
+pub(crate) fn sweep(b: &mut Batch) -> Result<(HashSet<String>, Vec<String>), StoreError> {
+    let here = rows::<(Text,), (String,)>(b.c, "SELECT local_path FROM media WHERE state = ? AND local_path IS NOT NULL", &[HERE.into()])?;
+    let left = rows::<(BigInt, Text), (i64, String)>(b.c, "SELECT msg_id, local_path FROM media WHERE state <> ? AND local_path IS NOT NULL", &[HERE.into()])?;
+    for (id, _) in &left {
+        sql!(b.c, "UPDATE media SET local_path = NULL WHERE msg_id = ?", *id)?;
+    }
+    if !left.is_empty() {
+        b.count("media_left_files_deleted");
+    }
+    Ok((here.into_iter().map(|(name,)| name).collect(), left.into_iter().map(|(_, name)| name).collect()))
+}
+
+/// Video `id`'s first frame was kept, `bytes` long: it counts towards the folder's limit. False when
+/// the video is no longer here (freed meanwhile): the app deletes the frame then.
+pub(crate) fn frame_kept(b: &mut Batch, id: i64, bytes: i64) -> Result<bool, StoreError> {
+    let found = rows::<(BigInt,), (i64,)>(b.c, "SELECT msg_id FROM media WHERE msg_id = ? AND state = ?", &[id.into(), HERE.into()])?;
+    if found.is_empty() {
+        return Ok(false);
+    }
+    sql!(b.c, "UPDATE media SET frame_size = ? WHERE msg_id = ?", bytes.max(0), id)?;
+    b.count("media_frame_kept");
+    Ok(true)
+}
+
 /// Brings the folder under `limit` bytes, to nine tenths of it, dropping the files shown longest ago,
-/// never `keep`. Returns the names of the files to delete; they are forgotten already.
+/// never `keep`. Returns the names of the files to delete; they are forgotten already. A video's
+/// frame counts with it and goes with it (`frame_name`).
 pub(crate) fn trim(b: &mut Batch, limit: i64, keep: i64) -> Result<Vec<String>, StoreError> {
-    let total: Option<i64> = row!(b.c, Nullable<BigInt>, "SELECT sum(size) FROM media WHERE state = ?", HERE)?.flatten();
+    let total: Option<i64> = row!(b.c, Nullable<BigInt>, "SELECT sum(size + frame_size) FROM media WHERE state = ?", HERE)?.flatten();
     let mut over = total.unwrap_or_default() - limit / 10 * 9;
     if total.unwrap_or_default() <= limit {
         return Ok(Vec::new());
     }
     let oldest = rows::<(BigInt, Nullable<Text>, BigInt), (i64, Option<String>, i64)>(
         b.c,
-        "SELECT msg_id, local_path, coalesce(size, 0) FROM media WHERE state = ? AND msg_id <> ? ORDER BY used_ms, msg_id LIMIT 500",
+        "SELECT msg_id, local_path, coalesce(size, 0) + frame_size FROM media WHERE state = ? AND msg_id <> ? ORDER BY used_ms, msg_id LIMIT 500",
         &[HERE.into(), keep.into()],
     )?;
     let mut dropped = Vec::new();
@@ -247,7 +294,7 @@ pub(crate) fn trim(b: &mut Batch, limit: i64, keep: i64) -> Result<Vec<String>, 
             break;
         }
         over -= size;
-        sql!(b.c, "UPDATE media SET state = ?, local_path = NULL WHERE msg_id = ?", REMOTE, id)?;
+        sql!(b.c, "UPDATE media SET state = ?, local_path = NULL, frame_size = 0 WHERE msg_id = ?", REMOTE, id)?;
         sql!(b.c, "UPDATE message SET rev = ? WHERE msg_id = ?", b.rev, id)?;
         b.count("media_dropped_for_space");
         dropped.extend(name);
@@ -259,7 +306,7 @@ pub(crate) fn trim(b: &mut Batch, limit: i64, keep: i64) -> Result<Vec<String>, 
 pub(crate) fn chat_size(c: &mut SqliteConnection, chat: i64) -> Result<(i64, i64), StoreError> {
     let found = rows::<(BigInt, BigInt), (i64, i64)>(
         c,
-        "SELECT count(*), coalesce(sum(f.size), 0) FROM media AS f JOIN message AS m ON m.msg_id = f.msg_id
+        "SELECT count(*), coalesce(sum(f.size + f.frame_size), 0) FROM media AS f JOIN message AS m ON m.msg_id = f.msg_id
          WHERE m.chat_id = ? AND f.state = ?",
         &[chat.into(), HERE.into()],
     )?;
@@ -271,13 +318,13 @@ pub(crate) fn chat_size(c: &mut SqliteConnection, chat: i64) -> Result<(i64, i64
 pub(crate) fn free_chat(b: &mut Batch, chat: i64) -> Result<(Vec<String>, i64), StoreError> {
     let here = rows::<(BigInt, Nullable<Text>, BigInt), (i64, Option<String>, i64)>(
         b.c,
-        "SELECT f.msg_id, f.local_path, coalesce(f.size, 0) FROM media AS f JOIN message AS m ON m.msg_id = f.msg_id
+        "SELECT f.msg_id, f.local_path, coalesce(f.size, 0) + f.frame_size FROM media AS f JOIN message AS m ON m.msg_id = f.msg_id
          WHERE m.chat_id = ? AND f.state = ?",
         &[chat.into(), HERE.into()],
     )?;
     let (mut names, mut bytes) = (Vec::with_capacity(here.len()), 0);
     for (id, name, size) in here {
-        sql!(b.c, "UPDATE media SET state = ?, local_path = NULL WHERE msg_id = ?", REMOTE, id)?;
+        sql!(b.c, "UPDATE media SET state = ?, local_path = NULL, frame_size = 0 WHERE msg_id = ?", REMOTE, id)?;
         sql!(b.c, "UPDATE message SET rev = ? WHERE msg_id = ?", b.rev, id)?;
         b.count("media_freed");
         names.extend(name);

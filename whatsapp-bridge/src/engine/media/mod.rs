@@ -17,6 +17,12 @@
 //!   request again, which it never answered, and the app said the phone was off). Asked again, the
 //!   request goes to the phone no sooner than `AGAIN_AFTER_MS` after its last answer. The app never
 //!   asks for such a file by itself. A network failure or an unanswered request is never remembered.
+//! * A video's first frame is made once by the app and kept beside it (`files::frame_name`, plan-09
+//!   performance, 2026-12-23). The app says how large it is (`frame_kept`), so it counts towards the
+//!   limit, and it is deleted with its video by the limit and by Free up space. A download that
+//!   fails, or a new copy of the file, deletes the frame of the file it replaces, and an HD copy's
+//!   download deletes the standard copy's file. Once a run, before the first download, the folder's
+//!   clean-up (`sweep`) deletes frames whose video isn't here and files the store no longer counts.
 //! * Without a network, a download ends at once with `WA_ERR_NETWORK`: the app hears from Windows
 //!   within a second, while the connection itself notices only after a minute or more (C3a retest).
 
@@ -111,6 +117,8 @@ pub(crate) struct Downloads {
     queue: Mutex<Queue>,
     /// Windows has no network: no download starts.
     offline: AtomicBool,
+    /// The folder's clean-up ran this run.
+    swept: tokio::sync::OnceCell<()>,
 }
 
 #[derive(Default)]
@@ -132,12 +140,13 @@ struct Job {
 
 impl Downloads {
     pub(crate) fn new(ingest: Arc<Ingest>, fetcher: Box<dyn Fetcher>, limit: i64) -> Self {
-        Self { ingest, fetcher, limit, queue: Mutex::default(), offline: AtomicBool::new(false) }
+        Self { ingest, fetcher, limit, queue: Mutex::default(), offline: AtomicBool::new(false), swept: tokio::sync::OnceCell::new() }
     }
 
     /// Message `id`'s file in `folder`: there already, or once it has come. `again`: the user asked to
     /// try a file that failed for good once more.
     pub(crate) async fn get(self: &Arc<Self>, id: i64, folder: PathBuf, again: bool) -> Outcome {
+        self.swept.get_or_init(|| self.sweep(folder.clone())).await;
         let file = self.ingest.store().read(move |c| files::wanted(c, id)).await.map_err(|_| WA_ERR_IO)?;
         let Some(file) = file else { return Err(WA_ERR_NOT_FOUND) };
         if let Some(path) = file.here(&folder) {
@@ -145,7 +154,7 @@ impl Downloads {
             return Ok(path);
         }
         let lasting = files::lasting(file.state);
-        if let Some(status) = lasting.filter(|_| !again) {
+        if let Some(status) = files::remembered(file.state, file.failed_ms, now_ms()).filter(|_| !again) {
             return Err(status);
         }
         let Some(params) = file.params() else { return Err(WA_ERR_NOT_FOUND) };
@@ -196,9 +205,47 @@ impl Downloads {
         let (names, bytes) = self.ingest.write(move |b| files::free_chat(b, chat)).await.map_err(|_| WA_ERR_IO)?;
         let count = names.len() as i64;
         for name in names {
-            let _ = tokio::fs::remove_file(folder.join(name)).await;
+            remove(&folder, &name).await;
         }
         Ok((count, bytes))
+    }
+
+    /// The app kept video `id`'s first frame in `folder`, `bytes` long: it counts towards the limit,
+    /// which may drop the files shown longest ago. False when the video was freed meanwhile; the frame
+    /// is deleted then.
+    pub(crate) async fn frame_kept(&self, id: i64, bytes: i64, folder: PathBuf) -> Result<bool, c_int> {
+        let limit = self.limit;
+        let kept = move |b: &mut Batch| -> Result<(bool, Vec<String>), _> {
+            if !files::frame_kept(b, id, bytes)? {
+                return Ok((false, Vec::new()));
+            }
+            Ok((true, files::trim(b, limit, id)?))
+        };
+        let (here, dropped) = self.ingest.write(kept).await.map_err(|_| WA_ERR_IO)?;
+        for old in dropped {
+            remove(&folder, &old).await;
+        }
+        Ok(here)
+    }
+
+    /// The folder's clean-up, once a run before the first download: deletes the files the store no
+    /// longer counts but still names (a standard copy an HD copy replaced) with their frames, and
+    /// every frame, whole or part, whose video isn't here. Nothing else: a file it doesn't know stays.
+    async fn sweep(&self, folder: PathBuf) {
+        let Ok((here, left)) = self.ingest.write(files::sweep).await else { return };
+        for name in &left {
+            remove(&folder, name).await;
+        }
+        let Ok(mut entries) = tokio::fs::read_dir(&folder).await else { return };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let video = name.strip_suffix(".frame.jpg").or_else(|| name.strip_suffix(".frame.jpg.part"));
+            let Some(video) = video else { continue };
+            if !here.contains(video) || !folder.join(video).is_file() {
+                let _ = tokio::fs::remove_file(entry.path()).await;
+            }
+        }
     }
 
     /// One job per key: a second ask waits for the first one's answer.
@@ -284,12 +331,20 @@ impl Downloads {
         let name = files::name(id, file);
         let part = folder.join(format!("{name}.part"));
         let fetched = self.fetcher.fetch(file, params, &part, &id.to_string(), cancel).await;
+        // A copy the store no longer counts (an HD copy replaced it), with its frame.
+        let old = file.local_path.clone().filter(|old| *old != name && file.state != files::HERE);
         let outcome = match fetched {
-            Ok(direct_path) => self.keep(id, &part, folder, name, direct_path).await,
+            Ok(direct_path) => self.keep(id, &part, folder, name.clone(), direct_path).await,
             Err(status) => Err(status),
         };
+        if let Some(old) = old {
+            remove(folder, &old).await;
+        }
         let Err(status) = outcome else { return outcome };
         let _ = tokio::fs::remove_file(&part).await;
+        // The file isn't here: the frame of an earlier copy goes, and the copy too if the store had
+        // stopped counting it (an HD copy replaced it).
+        remove(folder, &name).await;
         if status == WA_ERR_CANCELLED {
             return outcome;
         }
@@ -345,6 +400,8 @@ impl Downloads {
         // Before it has its name, so the file never shows without it (SEC-FILE-01).
         let marked = files::mark_from_internet(part);
         let target = folder.join(&name);
+        // An earlier copy's frame: the app makes the new copy's.
+        let _ = tokio::fs::remove_file(folder.join(files::frame_name(&name))).await;
         tokio::fs::rename(part, &target).await.map_err(|_| WA_ERR_IO)?;
         let limit = self.limit;
         let kept = move |b: &mut Batch| {
@@ -353,7 +410,7 @@ impl Downloads {
         };
         let dropped = self.ingest.write(kept).await.map_err(|_| WA_ERR_IO)?;
         for old in dropped {
-            let _ = tokio::fs::remove_file(folder.join(old)).await;
+            remove(folder, &old).await;
         }
         Ok(target)
     }
@@ -421,4 +478,11 @@ impl Drop for Turn<'_> {
         }
         queue.running -= 1;
     }
+}
+
+/// Deletes the file `name` in `folder` and its video frame, if it has one. A file that can't be deleted
+/// now (open in another app) stays; it is out of the folder's count all the same.
+async fn remove(folder: &Path, name: &str) {
+    let _ = tokio::fs::remove_file(folder.join(name)).await;
+    let _ = tokio::fs::remove_file(folder.join(files::frame_name(name))).await;
 }
