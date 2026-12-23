@@ -1,6 +1,8 @@
 //! Profile photos (plan-09 C3b): the small photo of the person or group of a chat, asked for only when
 //! the app shows that chat, at most once a day unless WhatsApp said it changed (`ingest` then sets
-//! `asked_ms` back to 0). The photo comes from WhatsApp's own servers by the address WhatsApp gives,
+//! `asked_ms` back to 0). C3c: also a person who isn't a chat of the user's, by their ID: a group's
+//! sender beside their messages, and a shared contact's number (`Pictures::person`), with the same
+//! rules and the same `picture` rows, so a person's photo is asked for once for all of them. The photo comes from WhatsApp's own servers by the address WhatsApp gives,
 //! into the avatars folder as `<owner>-<time>.jpg`, written as a `.part` with Mark-of-the-Web and
 //! renamed. A new photo gets a new name, so the app never shows an old copy it decoded before.
 //!
@@ -10,10 +12,11 @@
 
 use super::files;
 use crate::engine::batch::Batch;
+use crate::engine::identity::{self, Ids};
 use crate::engine::ingest::{Ingest, now_ms};
 use crate::engine::store::StoreError;
-use crate::engine::store::sql::{rows, sql};
-use crate::{LockOrRecover, WA_ERR_CANCELLED, WA_ERR_IO, WA_ERR_NETWORK, WA_ERR_NOT_FOUND, WA_ERR_REMOTE, WA_ERR_TIMEOUT};
+use crate::engine::store::sql::{row, rows, sql};
+use crate::{LockOrRecover, WA_ERR_CANCELLED, WA_ERR_INVALID_ARGUMENT, WA_ERR_IO, WA_ERR_NETWORK, WA_ERR_NOT_FOUND, WA_ERR_REMOTE, WA_ERR_TIMEOUT};
 use diesel::Queryable;
 use diesel::sql_types::{BigInt, Nullable, Text};
 use diesel::sqlite::SqliteConnection;
@@ -104,15 +107,24 @@ struct Owner {
     picture_id: Option<String>,
     local_path: Option<String>,
     asked_ms: i64,
+    /// The chat the chat list shows the photo in: the group, or the person's chat with the user.
+    chat: Option<i64>,
 }
-type OwnerColumns = (BigInt, BigInt, Nullable<Text>, Nullable<Text>, Nullable<Text>, BigInt);
+type OwnerColumns = (BigInt, BigInt, Nullable<Text>, Nullable<Text>, Nullable<Text>, BigInt, Nullable<BigInt>);
+
+/// A person's photo, and their chat with the user if there is one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PersonPicture {
+    pub(crate) path: Option<PathBuf>,
+    pub(crate) chat: Option<i64>,
+}
 
 /// A person's chat has the person's photo; a group or community its own. A broadcast list has none.
 fn owner(c: &mut SqliteConnection, chat: i64) -> Result<Option<Owner>, StoreError> {
     let found = rows::<OwnerColumns, Owner>(
         c,
         "SELECT iif(c.kind = 0, 0, 1), iif(c.kind = 0, c.person_id, c.chat_id), coalesce(c.jid, p.pn, p.lid),
-                v.picture_id, v.local_path, coalesce(v.asked_ms, 0)
+                v.picture_id, v.local_path, coalesce(v.asked_ms, 0), c.chat_id
          FROM chat AS c
          LEFT JOIN person AS p ON p.person_id = c.person_id
          LEFT JOIN picture AS v ON v.kind = iif(c.kind = 0, 0, 1) AND v.owner_id = iif(c.kind = 0, c.person_id, c.chat_id)
@@ -122,8 +134,32 @@ fn owner(c: &mut SqliteConnection, chat: i64) -> Result<Option<Owner>, StoreErro
     Ok(found.into_iter().next())
 }
 
+/// Person `person`, as `owner` gives a chat's. The user's own photo is their chat's.
+fn person_owner(c: &mut SqliteConnection, person: i64) -> Result<Option<Owner>, StoreError> {
+    let found = rows::<OwnerColumns, Owner>(
+        c,
+        "SELECT 0, p.person_id, coalesce(p.pn, p.lid), v.picture_id, v.local_path, coalesce(v.asked_ms, 0),
+                (SELECT c.chat_id FROM chat AS c WHERE c.kind = 0 AND c.person_id = p.person_id ORDER BY c.chat_id LIMIT 1)
+         FROM person AS p
+         LEFT JOIN picture AS v ON v.kind = 0 AND v.owner_id = p.person_id
+         WHERE p.person_id = ?",
+        &[person.into()],
+    )?;
+    Ok(found.into_iter().next())
+}
+
+/// The person known by `ids`, if the store knows them.
+fn known_person(c: &mut SqliteConnection, ids: &Ids) -> Result<Option<i64>, StoreError> {
+    for jid in ids.jids() {
+        if let Some(person) = row!(c, BigInt, "SELECT person_id FROM person_jid WHERE jid = ?", jid)? {
+            return Ok(Some(person));
+        }
+    }
+    Ok(None)
+}
+
 /// Writes WhatsApp's answer down, and has the chat list read the chat again when its photo changed.
-fn answered(b: &mut Batch, chat: i64, kind: i64, owner: i64, picture_id: Option<&str>, name: Option<&str>, changed: bool) -> Result<(), StoreError> {
+fn answered(b: &mut Batch, chat: Option<i64>, kind: i64, owner: i64, picture_id: Option<&str>, name: Option<&str>, changed: bool) -> Result<(), StoreError> {
     sql!(
         b.c,
         "INSERT INTO picture (kind, owner_id, picture_id, local_path, asked_ms) VALUES (?, ?, ?, ?, ?)
@@ -135,7 +171,7 @@ fn answered(b: &mut Batch, chat: i64, kind: i64, owner: i64, picture_id: Option<
         name,
         now_ms()
     )?;
-    if changed {
+    if let (true, Some(chat)) = (changed, chat) {
         b.touch(chat);
     }
     Ok(())
@@ -173,6 +209,29 @@ impl Pictures {
     pub(crate) async fn get(&self, chat: i64, folder: PathBuf) -> Result<Option<PathBuf>, c_int> {
         let found = self.ingest.store().read(move |c| owner(c, chat)).await.map_err(|_| WA_ERR_IO)?;
         let Some(o) = found else { return Ok(None) };
+        self.owned(o, folder).await
+    }
+
+    /// The photo of the person WhatsApp knows by `jid` (a phone number's or a LID), with their chat.
+    /// A number the store doesn't know yet (a shared contact's) becomes a person, without a name.
+    pub(crate) async fn person(&self, jid: String, folder: PathBuf) -> Result<PersonPicture, c_int> {
+        let ids = Ids::parse([Some(jid.as_str())]);
+        if ids.is_empty() {
+            return Err(WA_ERR_INVALID_ARGUMENT);
+        }
+        let looked = ids.clone();
+        let known = self.ingest.store().read(move |c| known_person(c, &looked)).await.map_err(|_| WA_ERR_IO)?;
+        let person = match known {
+            Some(person) => person,
+            None => self.ingest.write(move |b| identity::person(b, &ids)).await.map_err(|_| WA_ERR_IO)?.ok_or(WA_ERR_INVALID_ARGUMENT)?,
+        };
+        let found = self.ingest.store().read(move |c| person_owner(c, person)).await.map_err(|_| WA_ERR_IO)?;
+        let Some(o) = found else { return Ok(PersonPicture { path: None, chat: None }) };
+        let chat = o.chat;
+        Ok(PersonPicture { path: self.owned(o, folder).await?, chat })
+    }
+
+    async fn owned(&self, o: Owner, folder: PathBuf) -> Result<Option<PathBuf>, c_int> {
         let kept = o.local_path.as_deref().map(|name| folder.join(name)).filter(|path| path.is_file());
         let due = now_ms() - o.asked_ms >= DAY_MS || (o.local_path.is_some() && kept.is_none());
         let limited = self.limited_until.lock_or_recover().is_some_and(|until| Instant::now() < until);
@@ -181,12 +240,12 @@ impl Pictures {
         if !self.asking.lock_or_recover().insert((o.kind, o.owner)) {
             return Ok(kept);
         }
-        let asked = self.ask(chat, &o, &jid, &folder, kept.clone()).await;
+        let asked = self.ask(o.chat, &o, &jid, &folder, kept.clone()).await;
         self.asking.lock_or_recover().remove(&(o.kind, o.owner));
         asked
     }
 
-    async fn ask(&self, chat: i64, o: &Owner, jid: &str, folder: &Path, kept: Option<PathBuf>) -> Result<Option<PathBuf>, c_int> {
+    async fn ask(&self, chat: Option<i64>, o: &Owner, jid: &str, folder: &Path, kept: Option<PathBuf>) -> Result<Option<PathBuf>, c_int> {
         if !self.connected().await {
             return Ok(kept);
         }

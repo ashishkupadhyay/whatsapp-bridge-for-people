@@ -60,6 +60,10 @@ pub(super) async fn keep_sending(
         let mut going = true;
         for reads in due {
             let went = send(sender, &reads).await;
+            if went {
+                let count: usize = reads.messages.iter().map(|(_, ids)| ids.len()).sum();
+                receipt_log(&format!("read receipts went for {count} messages in a {}", if reads.group { "group" } else { "chat of two" }));
+            }
             if !note(ingest, reads.outbox_id, went).await {
                 going = false;
                 break;
@@ -67,7 +71,15 @@ pub(super) async fn keep_sending(
         }
         let played = if going { ingest.store().read(|c| outbox::due_played(c, now_ms())).await.unwrap_or_default() } else { Vec::new() };
         for note_played in played {
-            let went = send_played(sender, &note_played).await;
+            let outcome = send_played(sender, &note_played).await;
+            let went = outcome != Played::Failed;
+            if outcome == Played::Went {
+                // The library sends "played", or "played-self" when the user's read receipts are off.
+                // The server's ack to a receipt doesn't reach the core; "went" is the socket taking it.
+                receipt_log(&format!("a played receipt went, apart from the read ones, in a {}", if note_played.group { "group" } else { "chat of two" }));
+            } else if outcome == Played::Failed {
+                receipt_log("a played receipt didn't go; it is tried again later");
+            }
             if !note(ingest, note_played.outbox_id, went).await {
                 break;
             }
@@ -87,22 +99,43 @@ pub(super) async fn keep_sending(
     }
 }
 
+/// One line in the app's log per receipt sent (C3b retest: whether "played" goes as well as "read"),
+/// with counts and kinds only (SEC-LOG-01).
+fn receipt_log(line: &str) {
+    crate::bridge_log(crate::BRIDGE_LOG_INFO, &format!("receipts: {line}"));
+}
+
 /// Takes a receipt out of the outbox or keeps it for later. `false`: stop for now.
 async fn note(ingest: &Ingest, id: i64, went: bool) -> bool {
     let noted = ingest.write(move |b| if went { outbox::sent(b, id) } else { outbox::later(b, id) }).await;
     went && noted.is_ok()
 }
 
-/// One played receipt, or `false`. One that can't be addressed counts as gone.
-async fn send_played(sender: &impl Sender, played: &outbox::Played) -> bool {
-    let Ok(chat) = played.chat.parse::<Jid>() else { return true };
+/// What became of one played receipt.
+#[derive(Debug, PartialEq, Eq)]
+enum Played {
+    Went,
+    /// It can't be addressed: it counts as gone, and the log says why.
+    Dropped,
+    /// Not now: the outbox keeps it.
+    Failed,
+}
+
+/// One played receipt.
+async fn send_played(sender: &impl Sender, played: &outbox::Played) -> Played {
+    let dropped = |why: &str| {
+        receipt_log(&format!("a played receipt was dropped: {why}"));
+        Played::Dropped
+    };
+    let Ok(chat) = played.chat.parse::<Jid>() else { return dropped("the chat's ID isn't a JID") };
     let who = match played.sender.as_deref().map(str::parse::<Jid>) {
         Some(Ok(who)) => Some(who),
-        Some(Err(_)) => return true,
-        None if played.group || played.wa_id.is_empty() => return true,
+        Some(Err(_)) => return dropped("the sender's ID isn't a JID"),
+        None if played.group => return dropped("a group's note without its sender"),
+        None if played.wa_id.is_empty() => return dropped("the note is gone"),
         None => None,
     };
-    sender.mark_played(&chat, who.as_ref(), &[played.wa_id.as_str()]).await.is_ok()
+    if sender.mark_played(&chat, who.as_ref(), &[played.wa_id.as_str()]).await.is_ok() { Played::Went } else { Played::Failed }
 }
 
 /// All of a chat's receipts, or `false`. Sending some twice does no harm.

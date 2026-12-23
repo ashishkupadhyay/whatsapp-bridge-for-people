@@ -231,6 +231,33 @@ pub unsafe extern "C" fn pe_picture(engine: *mut c_void, chat: i64, folder: *con
     })
 }
 
+/// The photo of the person WhatsApp knows by `jid` (a phone number's or a LID; C3c), as `{"path": …,
+/// "chat": …}`: a group's sender, or a shared contact's number, which becomes a person if new.
+/// Asked for when due, as `pe_picture`; `chat` is their chat with the user, or null.
+///
+/// SAFETY: see `engine` in `mod.rs`; `jid` and `folder` are null or NUL-terminated strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_person_picture(engine: *mut c_void, jid: *const c_char, folder: *const c_char, request_id: u64) -> c_int {
+    ffi_guard("pe_person_picture", WA_ERR_PANIC, || {
+        let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
+        let jid = (unsafe { crate::owned_str(jid) }).filter(|jid| jid.len() <= MAX_JID && jid.contains('@'));
+        let (Some(jid), Some(folder)) = (jid, unsafe { folder_path(folder) }) else { return WA_ERR_INVALID_ARGUMENT };
+        let fetching = match engine.slot.lock_or_recover().running() {
+            Some(running) => running.session.person_picture(jid, folder),
+            None => return WA_ERR_NO_CLIENT,
+        };
+        let completion = match Completion::try_new(request_id) {
+            Ok(completion) => completion,
+            Err(status) => return status,
+        };
+        spawn_request(&engine.runtime, completion, async move { fetching.await.map(|picture| rows::person_picture(&picture)) });
+        WA_OK
+    })
+}
+
+/// A JID is short: a number or a LID, and the server's name.
+const MAX_JID: usize = 128;
+
 /// Chat `chat`'s downloaded files, as `{"files": …, "bytes": …}`: what "Free up space" frees.
 ///
 /// SAFETY: see `engine` in `mod.rs`.

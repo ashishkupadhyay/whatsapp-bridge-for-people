@@ -131,6 +131,11 @@ pub(super) fn chat_media((files, bytes): (i64, i64)) -> String {
     json!({ "files": files, "bytes": bytes }).to_string()
 }
 
+/// A person's photo's path and their chat with the user, each null when there is none (C3c).
+pub(super) fn person_picture(picture: &crate::engine::media::pictures::PersonPicture) -> String {
+    json!({ "path": picture.path.as_deref().map(|path| path.to_string_lossy()), "chat": picture.chat }).to_string()
+}
+
 /// A profile photo's path, or null when there is none to show.
 pub(super) fn picture(path: Option<&Path>) -> String {
     json!({ "path": path.map(|path| path.to_string_lossy()) }).to_string()

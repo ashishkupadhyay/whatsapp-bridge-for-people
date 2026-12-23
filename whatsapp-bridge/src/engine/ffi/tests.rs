@@ -52,6 +52,7 @@ fn exports_refuse_what_they_cant_use() {
         assert_eq!(pe_message_changes(null, 1, 0, 0, 0, 1), WA_ERR_NO_CLIENT);
         assert_eq!(pe_thumbnail(null, 1, 1), WA_ERR_NO_CLIENT);
         assert_eq!(pe_mark_read(null, 1, 0, 0, 1), WA_ERR_NO_CLIENT);
+        assert_eq!(pe_chat(null, 1, 1), WA_ERR_NO_CLIENT);
         pe_destroy(null);
     }
 
@@ -80,7 +81,10 @@ fn exports_refuse_what_they_cant_use() {
             assert_eq!(pe_mark_read(engine, chat, ts_ms, id.min(rev), 1), WA_ERR_INVALID_ARGUMENT);
         }
         assert_eq!(pe_thumbnail(engine, 0, 1), WA_ERR_INVALID_ARGUMENT);
+        assert_eq!(pe_chat(engine, 0, 1), WA_ERR_INVALID_ARGUMENT);
+        assert_eq!(pe_chat(engine, -1, 1), WA_ERR_INVALID_ARGUMENT);
         // Not started yet.
+        assert_eq!(pe_chat(engine, 1, 1), WA_ERR_NO_CLIENT);
         assert_eq!(pe_chat_page(engine, 1, 0, 0, 0, 0, 50, 1), WA_ERR_NO_CLIENT);
         assert_eq!(pe_changes(engine, 0, 1), WA_ERR_NO_CLIENT);
         assert_eq!(pe_unread(engine, 1), WA_ERR_NO_CLIENT);
@@ -125,6 +129,14 @@ fn an_engine_reads_what_was_stored_and_what_changed() {
     assert_eq!(list[0]["preview"]["sender"]["jid"], ANA);
     let archived = page(raw, 2);
     assert_eq!(archived["chats"][0]["person"]["jid"], BEN);
+    // C3c: one chat by its ID, archived too, whether or not the list read it.
+    let ben = archived["chats"][0]["id"].as_i64().expect("an id");
+    let one = ask(|request| unsafe { pe_chat(raw, ben, request) });
+    assert_eq!(one["chats"].as_array().map(Vec::len), Some(1));
+    assert_eq!(one["chats"][0]["person"]["jid"], BEN);
+    assert_eq!(one["chats"][0]["folder"], 2, "it says it is archived");
+    let none = ask(|request| unsafe { pe_chat(raw, 999_999, request) });
+    assert_eq!(none["chats"], Value::Array(Vec::new()), "no such chat: none");
     let unread = ask(|request| unsafe { pe_unread(raw, request) });
     let in_archive = (unread["archived"].as_i64(), unread["archivedUnread"].as_i64());
     assert_eq!(in_archive, (Some(1), Some(1)), "one archived chat, with Ben's unread message");

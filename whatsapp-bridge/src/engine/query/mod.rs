@@ -31,8 +31,11 @@ pub(crate) struct Person {
     pub(crate) first_name: Option<String>,
     /// The partly hidden number WhatsApp's server shows for them, only without a name (C3b retest 3).
     pub(crate) hidden_number: Option<String>,
+    /// A business whose name WhatsApp checked (the blue badge, UX-CHAT-61): without a saved name, `name`
+    /// is that checked name.
+    pub(crate) verified: bool,
 }
-pub(crate) type PersonColumns = (BigInt, Nullable<Text>, Nullable<Text>, Bool, Nullable<Text>, Nullable<Text>);
+pub(crate) type PersonColumns = (BigInt, Nullable<Text>, Nullable<Text>, Bool, Nullable<Text>, Nullable<Text>, Bool);
 
 /// The columns of a `Person`: `id` is where the ID comes from, `p` the joined `person` row. The user's
 /// own name is the profile name they chose, as the phone shows it ("Name (You)"), before any name
@@ -43,6 +46,7 @@ pub(crate) fn person(id: &str, p: &str) -> String {
          CASE WHEN {p}.person_id = 0 THEN coalesce({p}.push_name, {p}.saved_name, {p}.verified_name)
               ELSE coalesce({p}.saved_name, {p}.verified_name, {p}.push_name) END,
          {p}.saved_name IS NOT NULL, CASE WHEN {p}.saved_name IS NOT NULL THEN {p}.first_name END,
-         CASE WHEN coalesce({p}.saved_name, {p}.verified_name, {p}.push_name) IS NULL THEN {p}.hidden_number END"
+         CASE WHEN coalesce({p}.saved_name, {p}.verified_name, {p}.push_name) IS NULL THEN {p}.hidden_number END,
+         coalesce({p}.verified_level = 2 AND {p}.verified_name IS NOT NULL AND {p}.person_id <> 0, 0)"
     )
 }

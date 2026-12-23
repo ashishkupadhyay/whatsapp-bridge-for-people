@@ -49,6 +49,11 @@ impl Ids {
         self.lid.is_none() && self.pn.is_none()
     }
 
+    /// The LID, then the number, as `person_jid` keeps them.
+    pub(crate) fn jids(&self) -> impl Iterator<Item = &str> {
+        [self.lid.as_deref(), self.pn.as_deref()].into_iter().flatten()
+    }
+
     /// The same account: the LIDs agree where both are known, else the numbers do. A number can
     /// pass to someone else; a LID never does.
     pub(crate) fn same_account(&self, other: &Ids) -> bool {
@@ -190,6 +195,47 @@ pub(crate) fn set_name(b: &mut Batch, person: i64, source: Name, name: Option<&s
         touch_chat_of(b, person)?;
     }
     Ok(())
+}
+
+/// How far WhatsApp checked a business's name, from the envelope of a live message: "high" is the blue
+/// badge (UX-CHAT-61). Counted by level, so that the logs show what arrives (numbers only).
+pub(crate) fn set_verified(b: &mut Batch, person: i64, level: &str) -> Result<(), StoreError> {
+    let level: i64 = match level {
+        "high" => {
+            b.count("business_verified_high");
+            2
+        }
+        "low" => {
+            b.count("business_verified_low");
+            1
+        }
+        _ => {
+            b.count("business_verified_other");
+            0
+        }
+    };
+    let set = "UPDATE person SET verified_level = ?, rev = ? WHERE person_id = ? AND verified_level IS NOT ?";
+    if sql!(b.c, set, level, b.rev, person, level)? > 0 {
+        touch_chat_of(b, person)?;
+    }
+    Ok(())
+}
+
+/// WhatsApp says a business changed: no longer a business, or a new checked name. Neither is taken as
+/// verified until a live message says so again, as a new name can lose the badge (UX-CHAT-61).
+pub(crate) fn business_changed(b: &mut Batch, person: i64, removed: bool, name: Option<&str>) -> Result<(), StoreError> {
+    let name = name.map(|name| clip(name.trim(), MAX_NAME)).filter(|name| !name.is_empty());
+    if removed || name.is_some() {
+        let unset = "UPDATE person SET verified_level = 0, rev = ?
+                     WHERE person_id = ? AND verified_level <> 0 AND (? OR verified_name IS NOT ?)";
+        if sql!(b.c, unset, b.rev, person, removed, name)? > 0 {
+            touch_chat_of(b, person)?;
+        }
+    }
+    match name {
+        Some(name) => set_name(b, person, Name::Verified, Some(name)),
+        None => Ok(()),
+    }
 }
 
 /// A name the person chose, kept from before "Link again" (`names.rs`). It only fills a missing name
@@ -348,11 +394,12 @@ fn merge_people(b: &mut Batch, a: i64, p: i64) -> Result<i64, StoreError> {
     }
     sql!(
         b.c,
-        "UPDATE person SET (lid, pn, saved_name, first_name, verified_name, push_name, avatar_id, hidden_number) = (
+        "UPDATE person SET (lid, pn, saved_name, first_name, verified_name, push_name, avatar_id, hidden_number, verified_level) = (
              SELECT coalesce(person.lid, f.lid), coalesce(person.pn, f.pn), coalesce(person.saved_name, f.saved_name),
                     CASE WHEN person.saved_name IS NULL THEN f.first_name ELSE person.first_name END,
                     coalesce(person.verified_name, f.verified_name), coalesce(person.push_name, f.push_name),
-                    coalesce(person.avatar_id, f.avatar_id), coalesce(person.hidden_number, f.hidden_number)
+                    coalesce(person.avatar_id, f.avatar_id), coalesce(person.hidden_number, f.hidden_number),
+                    CASE WHEN person.verified_name IS NULL THEN f.verified_level ELSE person.verified_level END
              FROM person AS f WHERE f.person_id = ?), rev = ?
          WHERE person_id = ?",
         from,

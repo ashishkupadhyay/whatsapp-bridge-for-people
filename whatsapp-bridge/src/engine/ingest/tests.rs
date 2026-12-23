@@ -543,6 +543,18 @@ async fn a_group_message_is_read_once_every_member_read_it() {
     assert_eq!(one(&ingest, "SELECT count(*) FROM message WHERE kind = 16").await, 2, "each notice once");
 }
 
+/// A received voice note the user played on the phone shows played here too (its microphone turns blue),
+/// whichever of the two receipts the phone sends; someone else's played receipt for it changes nothing.
+#[tokio::test]
+async fn a_voice_note_played_on_the_phone_shows_played() {
+    let (_folder, ingest) = start("played-on-phone").await;
+    play(&ingest, &[message(ANA, ANA, "V1", 10, voice()), message(ANA, ANA, "V2", 11, voice()), message(GROUP, BEN, "V3", 12, voice())]).await;
+    play(&ingest, &[receipt(ANA, ME_PN, &["V1"], ReceiptType::Played, 13), receipt(ANA, ME_PN, &["V2"], ReceiptType::PlayedSelf, 14)]).await;
+    play(&ingest, &[receipt(GROUP, ANA, &["V3"], ReceiptType::Played, 15)]).await;
+    assert_eq!(one(&ingest, "SELECT count(*) FROM message WHERE wa_id IN ('V1', 'V2') AND ack = 4").await, 2);
+    assert_eq!(one(&ingest, "SELECT ack FROM message WHERE wa_id = 'V3'").await, 0, "only the user's own devices play a received note");
+}
+
 /// The phone shows what the user sent to themselves as read: no receipt ever comes for it (C2 test).
 #[tokio::test]
 async fn a_message_to_oneself_is_read() {

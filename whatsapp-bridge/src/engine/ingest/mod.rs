@@ -6,6 +6,8 @@
 
 pub(crate) mod app_state;
 #[cfg(test)]
+mod business_tests;
+#[cfg(test)]
 mod clock_tests;
 #[cfg(test)]
 mod complete_tests;
@@ -32,7 +34,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use whatsapp_rust::types::events::{
-    DecryptFailMode, Event, EventHandler, EventInterest, EventKind, InboundMessage, UnavailableType,
+    BusinessUpdateType, DecryptFailMode, Event, EventHandler, EventInterest, EventKind, InboundMessage, UnavailableType,
     UndecryptableMessage,
 };
 use whatsapp_rust::types::message::{EditAttribute, MessageInfo};
@@ -320,6 +322,11 @@ fn received(b: &mut Batch, message: &InboundMessage) -> Result<(), StoreError> {
 fn learn_names(b: &mut Batch, sender: i64, info: &MessageInfo) -> Result<(), StoreError> {
     if let Some(name) = info.verified_name.as_ref().and_then(|verified| verified.name.as_deref()) {
         identity::set_name(b, sender, Name::Verified, Some(name))?;
+        // Only a live message says how far WhatsApp checked the name (UX-CHAT-61); history doesn't.
+        // One without the level says nothing either way.
+        if let Some(level) = info.verified_level.as_deref() {
+            identity::set_verified(b, sender, level)?;
+        }
     }
     if !info.push_name.is_empty() {
         identity::set_name(b, sender, Name::Push, Some(&info.push_name))?;
@@ -399,8 +406,9 @@ fn happened(b: &mut Batch, event: &Event) -> Result<(), StoreError> {
         }
         Event::BusinessStatusUpdate(e) => {
             let person = identity::person(b, &Ids::of([e.target_jid.as_ref().unwrap_or(&e.jid)]))?;
-            if let (Some(person), Some(name)) = (person, &e.verified_name) {
-                identity::set_name(b, person, Name::Verified, Some(name))?;
+            if let Some(person) = person {
+                let removed = matches!(e.update_type, BusinessUpdateType::RemovedAsBusiness);
+                identity::business_changed(b, person, removed, e.verified_name.as_deref())?;
             }
         }
         Event::SelfPushNameUpdated(e) => identity::set_name(b, ME, Name::Push, Some(&e.new_name))?,

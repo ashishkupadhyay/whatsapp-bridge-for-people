@@ -151,3 +151,39 @@ async fn the_chat_list_shows_the_photo_and_when_it_is_due() {
     assert_eq!(picture.local_path.as_deref(), path.file_name().and_then(|n| n.to_str()));
     assert!(now_ms() - picture.asked_ms < DAY_MS, "not due again today");
 }
+
+/// C3c: a group's sender beside their messages, and a shared contact's number, share the photo
+/// rows of the chat list, so one person is asked for once a day wherever they show.
+#[tokio::test]
+async fn a_senders_photo_is_the_one_of_their_chat_and_asked_for_once() {
+    let s = setup("pictures-sender").await;
+    let ana = s.chat("A1").await;
+    s.fake.will(found("1"));
+    let got = s.pictures.person(ANA.to_owned(), s.avatars.clone()).await.expect("no error");
+    assert!(got.path.as_ref().is_some_and(|path| path.is_file()), "the photo came");
+    assert_eq!(got.chat, Some(ana), "their chat with the user, for Message");
+    assert_eq!(s.get(ana).await, got.path, "the chat list shows the same one, not asked again");
+    let again = s.pictures.person(ANA.to_owned(), s.avatars.clone()).await.expect("no error");
+    assert_eq!(again, got);
+    assert_eq!(s.fake.asked().len(), 1);
+}
+
+#[tokio::test]
+async fn a_shared_contacts_new_number_becomes_a_person_with_a_photo() {
+    let s = setup("pictures-contact").await;
+    let number = "495555@s.whatsapp.net";
+    s.fake.will(found("5"));
+    let got = s.pictures.person(number.to_owned(), s.avatars.clone()).await.expect("no error");
+    assert!(got.path.is_some());
+    assert_eq!(got.chat, None, "no chat with them yet");
+    assert_eq!(s.fake.asked(), [(number.to_owned(), false, None)]);
+    let people = s.ingest.store().read(|c| row!(c, BigInt, "SELECT count(*) FROM person_jid WHERE jid = '495555@s.whatsapp.net'")).await;
+    assert_eq!(people.expect("read"), Some(1), "one person, found again next time");
+    let again = s.pictures.person(number.to_owned(), s.avatars.clone()).await.expect("no error");
+    assert_eq!(again, got);
+
+    for bad in [GROUP_JID, "not an id", "@s.whatsapp.net"] {
+        assert_eq!(s.pictures.person(bad.to_owned(), s.avatars.clone()).await, Err(WA_ERR_INVALID_ARGUMENT), "{bad}");
+    }
+    assert_eq!(s.fake.asked().len(), 1);
+}

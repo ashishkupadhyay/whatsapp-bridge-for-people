@@ -237,6 +237,16 @@ impl Session {
         async move { pictures.get(chat, folder).await }
     }
 
+    /// The photo of the person known by `jid`, and their chat with the user (C3c).
+    pub(crate) fn person_picture(
+        &self,
+        jid: String,
+        folder: PathBuf,
+    ) -> impl Future<Output = Result<crate::engine::media::pictures::PersonPicture, std::ffi::c_int>> + Send + 'static {
+        let pictures = self.pictures.clone();
+        async move { pictures.person(jid, folder).await }
+    }
+
     /// Stops message id's download. False when there was none.
     pub(crate) fn cancel_download(&self, id: i64) -> bool {
         self.media.cancel(id)

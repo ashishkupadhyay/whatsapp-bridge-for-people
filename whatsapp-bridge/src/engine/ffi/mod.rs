@@ -31,7 +31,8 @@ use std::time::Duration;
 // 2: `archivedUnread` in `pe_unread` (C1 retest). 3: the open chat's exports and `firstName` (C2).
 // 4: `pe_download` and `pe_cancel_download` (C3a). 5: `pe_network` (C3a retest) and C3b's exports.
 // 6: `again` in `pe_download` (C3b retest 3). 7: `pe_frame_kept` (plan-09 performance, 2026-12-23).
-pub const PE_ABI_VERSION: u32 = 7;
+// 8: `pe_person_picture` and `pe_chat` (C3c).
+pub const PE_ABI_VERSION: u32 = 8;
 
 /// Chats or messages one page may ask for.
 const MAX_PAGE: c_int = 500;
@@ -123,6 +124,25 @@ pub unsafe extern "C" fn pe_chat_page(
         engine.read(request_id, move |c| {
             let rev = chats::rev(c)?;
             Ok(rows::page(rev, &chats::page(c, folder, after, i64::from(count))?))
+        })
+    })
+}
+
+/// One chat by its ID, in any folder (C3c: a contact card's "Message" opens a chat that isn't loaded
+/// in the list, archived ones too): `{rev, chats}` as a page, with that chat, or the one it became part
+/// of, or none.
+///
+/// SAFETY: see `engine`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_chat(engine: *mut c_void, chat: i64, request_id: u64) -> c_int {
+    ffi_guard("pe_chat", WA_ERR_PANIC, || {
+        let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
+        if chat <= 0 {
+            return WA_ERR_INVALID_ARGUMENT;
+        }
+        engine.read(request_id, move |c| {
+            let rev = chats::rev(c)?;
+            Ok(rows::page(rev, chats::by_id(c, chat)?.as_slice()))
         })
     })
 }

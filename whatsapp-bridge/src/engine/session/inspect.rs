@@ -239,3 +239,60 @@ async fn old_names() {
     println!("unnamed group senders {}: old_push_name {by_push} old_saved_name {by_saved} old_message_name {by_message} any {}", unnamed.len(), any.len());
     println!("push-named group senders {}: old_same {same} old_differs {differs} old_has_none {missing}", named.len());
 }
+
+/// Whether the store has a chosen name for some unsaved people of chats of two (C3b retest: the
+/// header showed their number without "~name"). The numbers come from `PEOPLE_INSPECT_NUMBERS`
+/// (digits, comma-separated) and are never printed: each line is the number's place in that list
+/// and flags or counts. Then the same flags over all unsaved people with a chat of two.
+#[tokio::test]
+#[ignore = "looks at a copy of the app's store; see the file's comment"]
+async fn unsaved_people() {
+    let numbers = std::env::var("PEOPLE_INSPECT_NUMBERS").unwrap_or_default();
+    let numbers: Vec<String> = numbers.split(',').map(|n| n.chars().filter(char::is_ascii_digit).collect()).filter(|n: &String| n.len() >= 8).collect();
+    let store = open_copy();
+    let report = store
+        .read(move |c: &mut SqliteConnection| {
+            let live = "((SELECT min(day) FROM counter) + 1) * 86400000";
+            let flags = format!(
+                "printf('people %d saved %d first %d push %d verified %d hidden %d lid %d pn %d chats %d incoming %d incoming_live %d newest_incoming_days %d push_in_history_names %d',
+                    count(DISTINCT p.person_id), sum(p.saved_name IS NOT NULL), sum(p.first_name IS NOT NULL), sum(p.push_name IS NOT NULL),
+                    sum(p.verified_name IS NOT NULL), sum(p.hidden_number IS NOT NULL), sum(p.lid IS NOT NULL), sum(p.pn IS NOT NULL),
+                    (SELECT count(*) FROM chat AS c WHERE c.person_id IN (SELECT person_id FROM s)),
+                    (SELECT count(*) FROM message AS m WHERE m.sender_key IN (SELECT person_id FROM s)),
+                    (SELECT count(*) FROM message AS m WHERE m.sender_key IN (SELECT person_id FROM s) AND m.ts_ms >= {live}),
+                    coalesce((SELECT (CAST(unixepoch('subsec') * 1000 AS INTEGER) - max(m.ts_ms)) / 86400000 FROM message AS m WHERE m.sender_key IN (SELECT person_id FROM s)), -1),
+                    (SELECT count(*) FROM counter WHERE name = 'history_push_names'))"
+            );
+            let mut out = String::new();
+            for (place, number) in numbers.iter().enumerate() {
+                let sql = format!(
+                    "WITH s AS (SELECT DISTINCT j.person_id FROM person_jid AS j WHERE j.jid LIKE '{number}@%' OR j.jid LIKE '{number}:%'
+                                UNION SELECT person_id FROM person WHERE pn LIKE '{number}@%')
+                     SELECT {flags} FROM person AS p WHERE p.person_id IN (SELECT person_id FROM s)"
+                );
+                for line in rows::<Text, String>(c, &sql, &[])? {
+                    out.push_str(&format!("number {place}: {line}\n"));
+                }
+            }
+            let all = format!(
+                "WITH s AS (SELECT c.person_id FROM chat AS c JOIN person AS p ON p.person_id = c.person_id WHERE c.kind = 0 AND p.person_id <> 0 AND p.saved_name IS NULL)
+                 SELECT printf('unsaved with a chat of two: %d, push %d, verified %d, hidden %d, none %d, none_with_incoming %d, none_with_incoming_live %d',
+                    count(*), sum(p.push_name IS NOT NULL), sum(p.verified_name IS NOT NULL), sum(p.hidden_number IS NOT NULL),
+                    sum(p.push_name IS NULL AND p.verified_name IS NULL),
+                    sum(p.push_name IS NULL AND p.verified_name IS NULL AND EXISTS (SELECT 1 FROM message AS m WHERE m.sender_key = p.person_id)),
+                    sum(p.push_name IS NULL AND p.verified_name IS NULL AND EXISTS (SELECT 1 FROM message AS m WHERE m.sender_key = p.person_id AND m.ts_ms >= {live})))
+                 FROM person AS p WHERE p.person_id IN (SELECT person_id FROM s)"
+            );
+            for line in rows::<Text, String>(c, &all, &[])? {
+                out.push_str(&format!("{line}\n"));
+            }
+            for line in rows::<Text, String>(c, "SELECT printf('counter %s %d', name, sum(value)) FROM counter WHERE name IN ('history_push_names', 'phone_changes', 'played_on_pc', 'masked_numbers') GROUP BY name", &[])? {
+                out.push_str(&format!("{line}\n"));
+            }
+            Ok::<_, StoreError>(out)
+        })
+        .await
+        .expect("read");
+    println!("{report}");
+    store.close().await;
+}
