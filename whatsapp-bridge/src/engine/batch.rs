@@ -84,12 +84,14 @@ impl<'c> Batch<'c> {
     }
 
     /// The preview is the newest message there is to show, whatever happened to the ones before
-    /// it. Notices (kind 16) and rows that wait for their message (kind 0) don't count.
+    /// it. Notices (kind 16) and rows that wait for their message (kind 0) don't count, but calls do,
+    /// as on the phone (C4 retest: a chat whose newest thing was a call showed an older message).
     fn settle(&mut self, chat: i64) -> Result<(), StoreError> {
         let newest: Option<(i64, i64)> = row!(
             self.c,
             (BigInt, BigInt),
-            "SELECT msg_id, ts_ms FROM message WHERE chat_id = ? AND kind NOT IN (0, 16) AND deleted_for_me = 0
+            "SELECT msg_id, ts_ms FROM message WHERE chat_id = ? AND deleted_for_me = 0
+                 AND (kind NOT IN (0, 16) OR (kind = 16 AND lower(json_extract(details, '$.type')) GLOB 'call_*'))
              ORDER BY ts_ms DESC, msg_id DESC LIMIT 1",
             chat,
         )?;

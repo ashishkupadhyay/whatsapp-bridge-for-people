@@ -4,8 +4,9 @@
 //! People can't answer a call yet (plan-07), so a call that rings is kept as a notice the moment its
 //! offer arrives, as a missed call ("CALL_MISSED_VOICE" and the others, the names the history uses).
 //! If another of the user's devices answers it, WhatsApp ends the call here with "accepted_elsewhere"
-//! and the notice becomes "call_answered_…". One the phone declined stays a missed call: the library
-//! tells declined apart, but not yet what the phone then shows (not checked).
+//! and the notice becomes "call_answered_…"; one it declined ends with "rejected_elsewhere" and becomes
+//! "call_declined_…" (C4 retest: an icon for each case). What the phone itself shows for a declined
+//! call isn't checked yet. A call's end may carry its length, kept as "seconds" (not seen yet).
 //!
 //! An offer replayed from the offline queue comes without its kind (voice or video) and is kept as
 //! "call_missed". Records of the phone's call log (`CallLogSync`) are counted, not kept yet: only one
@@ -26,8 +27,9 @@ fn wa_id(call_id: &str) -> String {
     format!("call-{call_id}")
 }
 
-/// What the library calls a call that another of the user's devices answered.
+/// What the library calls a call that another of the user's devices answered, or declined.
 const ANSWERED_ELSEWHERE: &str = "accepted_elsewhere";
+const DECLINED_ELSEWHERE: &str = "rejected_elsewhere";
 
 pub(super) fn incoming(b: &mut Batch, call: &IncomingCall) -> Result<(), StoreError> {
     match &call.action {
@@ -38,8 +40,18 @@ pub(super) fn incoming(b: &mut Batch, call: &IncomingCall) -> Result<(), StoreEr
             let at = call.timestamp.timestamp_millis();
             keep(b, call_id, caller, group_jid.as_ref(), &format!("CALL_MISSED_{group}{kind}"), at)
         }
-        CallAction::Terminate { call_id, reason, .. } if reason.as_deref() == Some(ANSWERED_ELSEWHERE) => {
-            answered(b, call_id)
+        CallAction::Terminate { call_id, reason, duration, .. } => {
+            match reason.as_deref() {
+                Some(ANSWERED_ELSEWHERE) => ended_elsewhere(b, call_id, "CALL_ANSWERED_", "calls_answered_elsewhere")?,
+                Some(DECLINED_ELSEWHERE) => ended_elsewhere(b, call_id, "CALL_DECLINED_", "calls_declined_elsewhere")?,
+                _ => {}
+            }
+            // Its length, when WhatsApp tells a linked device (C4 retest: the phone shows "8 secs"). Not
+            // seen yet: the count says whether it ever comes.
+            match duration.filter(|&seconds| seconds > 0) {
+                Some(seconds) => lasted(b, call_id, seconds),
+                None => Ok(()),
+            }
         }
         _ => Ok(()),
     }
@@ -84,21 +96,40 @@ fn keep<'a>(
     messages::apply(b, &arrival, Content::Message(Body { details: notice(kind, &[]), ..Body::of(Kind::System) }))
 }
 
-/// Another of the user's devices answered the call: its notice says so.
-fn answered(b: &mut Batch, call_id: &str) -> Result<(), StoreError> {
+/// Another of the user's devices answered or declined the call: its notice says so ("call_answered_voice").
+fn ended_elsewhere(b: &mut Batch, call_id: &str, prefix: &str, counter: &'static str) -> Result<(), StoreError> {
     let chat = row!(
         b.c,
         BigInt,
-        "UPDATE message SET details = json_set(details, '$.type', lower(replace(json_extract(details, '$.type'), 'CALL_MISSED_', 'CALL_ANSWERED_'))),
+        "UPDATE message SET details = json_set(details, '$.type', lower(replace(json_extract(details, '$.type'), 'CALL_MISSED_', ?))),
              rev = ?
          WHERE wa_id = ? AND kind = ? AND json_extract(details, '$.type') LIKE 'CALL\\_MISSED\\_%' ESCAPE '\\'
          RETURNING chat_id",
+        prefix,
         b.rev,
         &wa_id(call_id),
         Kind::System as i64,
     )?;
     if let Some(chat) = chat {
-        b.count("calls_answered_elsewhere");
+        b.count(counter);
+        b.touch(chat);
+    }
+    Ok(())
+}
+
+/// The call's length in seconds, on its notice: `"seconds"` in the details.
+fn lasted(b: &mut Batch, call_id: &str, seconds: u32) -> Result<(), StoreError> {
+    let chat = row!(
+        b.c,
+        BigInt,
+        "UPDATE message SET details = json_set(details, '$.seconds', ?), rev = ? WHERE wa_id = ? AND kind = ? RETURNING chat_id",
+        i64::from(seconds),
+        b.rev,
+        &wa_id(call_id),
+        Kind::System as i64,
+    )?;
+    if let Some(chat) = chat {
+        b.count("call_lengths");
         b.touch(chat);
     }
     Ok(())
@@ -132,11 +163,15 @@ mod tests {
     }
 
     fn end(id: &str, reason: &str) -> CallAction {
+        lasting(id, reason, None)
+    }
+
+    fn lasting(id: &str, reason: &str, seconds: Option<u32>) -> CallAction {
         CallAction::Terminate {
             call_id: id.into(),
             call_creator: jid(ANA),
             reason: Some(reason.into()),
-            duration: None,
+            duration: seconds,
             audio_duration: None,
         }
     }
@@ -151,6 +186,10 @@ mod tests {
             call("S4", end("C2", "accepted_elsewhere"), 55),
             // The same offer again changes nothing.
             call("S5", offer("C1", false), 60),
+            // The answered call's end, with its length, if WhatsApp sends it to this device.
+            call("S6", lasting("C2", "hangup", Some(8)), 70),
+            call("S7", offer("C3", false), 80),
+            call("S8", end("C3", "rejected_elsewhere"), 85),
         ];
         play(&ingest, &steps).await;
         let types = ingest
@@ -158,14 +197,16 @@ mod tests {
             .read(|c| {
                 rows::<Text, String>(
                     c,
-                    "SELECT wa_id || ' ' || json_extract(details, '$.type') FROM message ORDER BY wa_id",
+                    "SELECT wa_id || ' ' || json_extract(details, '$.type') || coalesce(' ' || json_extract(details, '$.seconds'), '') FROM message ORDER BY wa_id",
                     &[],
                 )
             })
             .await
             .expect("read");
-        assert_eq!(types, ["call-C1 CALL_MISSED_VOICE", "call-C2 call_answered_video"]);
+        assert_eq!(types, ["call-C1 CALL_MISSED_VOICE", "call-C2 call_answered_video 8", "call-C3 call_declined_voice"]);
         let chats: Vec<String> = shown(&ingest).await.into_iter().filter(|line| line.starts_with("chat ")).collect();
         assert_eq!(chats.len(), 1, "{chats:?}");
+        // The newest call is the chat's line and time, as on the phone (C4 retest).
+        assert!(chats[0].ends_with(" at=80000 last=call-C3"), "{chats:?}");
     }
 }

@@ -359,6 +359,48 @@ async fn version_6_remembers_lost_files_and_drops_hidden_numbers_kept_as_names()
     store.close().await;
 }
 
+/// Version 9 (C4 retest): the history's group notices stored as the user's own say they don't know who;
+/// live ones, joins named in their values, one-to-one chats and other people's notices stay.
+#[tokio::test]
+async fn version_9_marks_group_notices_whose_person_is_unknown() {
+    let folder = Folder::new("schema-v9");
+    let mut c = connect(&folder.database(), &folder.key().expect("key")).expect("open");
+    migrate(&mut c, &MIGRATIONS[..8]).expect("version 8");
+    let filled = r#"INSERT INTO person (person_id) VALUES (1);
+        INSERT INTO chat (chat_id, kind, person_id, jid) VALUES (1, 1, NULL, 'g@g.us'), (2, 0, 1, NULL);
+        INSERT INTO message (msg_id, chat_id, sender_key, wa_id, local_ts_ms, kind, details) VALUES
+            (1, 1, 0, 'A', 1, 16, '{"type":"GROUP_CREATE","values":["Trip"]}'),
+            (2, 1, 0, 'B', 1, 16, '{"type":"GROUP_PARTICIPANT_ADD","values":["1@lid"]}'),
+            (3, 1, 0, 'C', 1, 16, '{"type":"GROUP_PARTICIPANT_INVITE","values":["1@lid"]}'),
+            (4, 1, 0, 'D', 1, 16, '{"type":"add","values":["1@lid"]}'),
+            (5, 1, 1, 'E', 1, 16, '{"type":"GROUP_CHANGE_SUBJECT","values":["New","Old"]}'),
+            (6, 2, 0, 'F', 1, 16, '{"type":"CHANGE_EPHEMERAL_SETTING","values":["86400"]}'),
+            (7, 1, 0, 'G', 1, 1, NULL);
+        INSERT INTO message (msg_id, chat_id, sender_key, wa_id, local_ts_ms, ts_ms, kind, details) VALUES
+            (8, 2, 1, 'H', 1, 50, 1, NULL),
+            (9, 2, 1, 'call-1', 1, 60, 16, '{"type":"CALL_MISSED_VOICE","values":[]}'),
+            (10, 1, 1, 'call-2', 1, 0, 16, '{"type":"call_missed","values":[]}');
+        UPDATE chat SET last_msg_id = 8, last_ts_ms = 50 WHERE chat_id = 2;
+        UPDATE chat SET last_msg_id = 7 WHERE chat_id = 1;"#;
+    c.batch_execute(filled).expect("filled");
+    drop(c);
+
+    let store = folder.open();
+    let checks = store.read(|c| {
+        Ok([
+            "SELECT user_version FROM pragma_user_version",
+            "SELECT group_concat(msg_id) FROM (SELECT msg_id FROM message WHERE json_extract(details, '$.by') = 'unknown' ORDER BY msg_id)",
+            "SELECT json_extract(details, '$.values[0]') FROM message WHERE msg_id = 1",
+            "SELECT group_concat(chat_id || '=' || last_msg_id || '@' || last_ts_ms) FROM (SELECT * FROM chat ORDER BY chat_id)",
+        ]
+        .map(|sql| diesel::dsl::sql::<Text>(&format!("SELECT CAST(({sql}) AS TEXT)")).get_result::<String>(c).ok()))
+    });
+    // A call newer than the chat's line becomes it; one older (or as old) doesn't.
+    let expected = [newest().to_string().as_str(), "1,2", "Trip", "1=7@0,2=9@60"].map(|text| Some(text.to_owned()));
+    assert_eq!(checks.await.expect("read"), expected, "only the history's group notices that name who did it; newer calls");
+    store.close().await;
+}
+
 const BATCH: i64 = 25;
 
 /// Not a test of its own: the process that `a_killed_app_keeps_every_confirmed_message` kills.

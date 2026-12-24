@@ -17,6 +17,24 @@ use diesel::sql_types::{BigInt, Bool, Nullable, Text};
 /// Rows the app asks for at once, at most.
 const MAX_ROWS: i64 = 500;
 
+/// The `meta` key that says whether the user's read receipts are off on the phone (1) or on (0);
+/// missing until People first learns it (`session::privacy`).
+pub(crate) const READ_RECEIPTS_OFF: &str = "read_receipts_off";
+
+/// The ack the app shows for message `m` (C4 retest, ticks): as stored, except that while the user's
+/// read receipts are off the user's own messages in a chat of two show at most delivered, as on the
+/// phone, also those read while they were on. The stored ack stays, so turning them on again shows
+/// them read. Groups always show read (WhatsApp always sends read receipts there), and so does the
+/// chat with oneself.
+pub(crate) fn shown_ack(m: &str) -> String {
+    format!(
+        "CASE WHEN {m}.sender_key = 0 AND {m}.ack > 2
+                   AND (SELECT value FROM meta WHERE key = '{READ_RECEIPTS_OFF}') = 1
+                   AND (SELECT person_id FROM chat WHERE chat_id = {m}.chat_id) > 0
+              THEN 2 ELSE {m}.ack END"
+    )
+}
+
 #[derive(Clone, PartialEq, Eq, Queryable)]
 #[cfg_attr(test, derive(Debug))]
 pub(crate) struct Person {

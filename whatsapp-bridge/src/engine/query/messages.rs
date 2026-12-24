@@ -158,7 +158,7 @@ pub(crate) struct Page {
 
 fn select(rest: &str) -> String {
     format!(
-        "SELECT m.msg_id, m.wa_id, m.ts_ms, m.ts_source, m.kind, m.text, m.caption, m.details, m.forwarded, m.ack,
+        "SELECT m.msg_id, m.wa_id, m.ts_ms, m.ts_source, m.kind, m.text, m.caption, m.details, m.forwarded, {ack},
                 m.send_error, m.edited_ts_ms, m.expires_ms, m.revoked, m.starred,
                 EXISTS (SELECT 1 FROM thumbnail AS t WHERE t.msg_id = m.msg_id),
                 {}, m.quoted_wa_id, m.quoted_kind, m.quoted_preview, {},
@@ -172,6 +172,7 @@ fn select(rest: &str) -> String {
          WHERE m.kind <> 0 AND m.deleted_for_me = 0 AND {rest}",
         person("m.sender_key", "s"),
         person("m.quoted_sender_key", "q"),
+        ack = super::shown_ack("m"),
     )
 }
 

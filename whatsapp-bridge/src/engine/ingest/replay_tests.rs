@@ -450,3 +450,150 @@ async fn recordings_end_the_same_however_they_are_played() {
             expected.len(), got.len(), different.first());
     }
 }
+/// Where a group notice in the history names who did it (C4 retest: every one read "You"). Numbers
+/// only. Run with `--ignored --nocapture`.
+#[test]
+#[ignore = "a look at this PC's recordings"]
+fn who_group_notices_name() {
+    use std::collections::BTreeMap;
+    let is_jid = |value: &str| value.contains('@');
+    for recording in recordings() {
+        let mut report = BTreeMap::<String, i64>::new();
+        let me: Vec<String> = recording.me.jids().map(|jid| jid.split('@').next().unwrap_or_default().to_owned()).collect();
+        let mine = |jid: &str| me.iter().any(|user| !user.is_empty() && jid.split(['@', ':']).next() == Some(user.as_str()));
+        for bytes in &recording.history {
+            let history = history_sync_decode(bytes).expect("a chunk");
+            for conversation in history.conversations.iter().filter(|c| c.id.ends_with("@g.us")) {
+                for message in conversation.messages.iter().filter_map(|m| m.message.as_option()) {
+                    let Some(stub) = message.message_stub_type.filter(|&stub| stub != StubType::UNKNOWN) else { continue };
+                    let Some(key) = message.key.as_option() else { continue };
+                    let name = format!("{stub:?}");
+                    let mut add = |what: &str, yes: bool| *report.entry(format!("{name}: {what}")).or_default() += i64::from(yes);
+                    add("count", true);
+                    add("from_me", key.from_me.unwrap_or_default());
+                    add("message.participant", message.participant.as_deref().is_some_and(|p| !p.is_empty()));
+                    add("key.participant", key.participant.as_deref().is_some_and(|p| !p.is_empty()));
+                    add("a participant that is the user", message.participant.as_deref().or(key.participant.as_deref()).is_some_and(mine));
+                    add("values", !message.message_stub_parameters.is_empty());
+                    add("first value an ID", message.message_stub_parameters.first().is_some_and(|v| is_jid(v)));
+                    add("first value the user", message.message_stub_parameters.first().is_some_and(|v| is_jid(v) && mine(v)));
+                    add("values >1", message.message_stub_parameters.len() > 1);
+                    let values = &message.message_stub_parameters;
+                    let name_now = conversation.name.as_deref();
+                    add("first value the group's name now", name_now.is_some() && values.first().map(String::as_str) == name_now);
+                    add("second value the group's name now", name_now.is_some() && values.get(1).map(String::as_str) == name_now);
+                    add("participant a LID", message.participant.as_deref().is_some_and(|p| p.ends_with("@lid")));
+                    add("first value a LID", values.first().is_some_and(|v| v.ends_with("@lid")));
+                    add("third value", values.len() > 2);
+                    add("first value the participant", message.message_stub_parameters.first().is_some_and(|v| {
+                        message.participant.as_deref().or(key.participant.as_deref()).is_some_and(|p| p.split([':', '@']).next() == v.split([':', '@']).next())
+                    }));
+                }
+            }
+        }
+        // The order of a name change's two values: is one change's old name the previous change's new one?
+        for bytes in &recording.history {
+            let history = history_sync_decode(bytes).expect("a chunk");
+            for conversation in history.conversations.iter().filter(|c| c.id.ends_with("@g.us")) {
+                let mut changes: Vec<(u64, Vec<String>)> = conversation
+                    .messages
+                    .iter()
+                    .filter_map(|m| m.message.as_option())
+                    .filter(|m| m.message_stub_type == Some(StubType::GROUP_CHANGE_SUBJECT))
+                    .map(|m| (m.message_timestamp.unwrap_or_default(), m.message_stub_parameters.clone()))
+                    .collect();
+                changes.sort_by_key(|(at, _)| *at);
+                for pair in changes.windows(2) {
+                    let (before, after) = (&pair[0].1, &pair[1].1);
+                    let mut add = |what: &str, yes: bool| *report.entry(format!("subject pairs: {what}")).or_default() += i64::from(yes);
+                    add("count", true);
+                    add("later second = earlier first", after.get(1).is_some() && after.get(1) == before.first());
+                    add("later first = earlier second", after.first().is_some() && after.first() == before.get(1));
+                }
+                for (_, values) in &changes {
+                    let mut add = |what: &str, yes: bool| *report.entry(format!("subject values: {what}")).or_default() += i64::from(yes);
+                    add("second has @", values.get(1).is_some_and(|v| v.contains('@')));
+                    add("second digits", values.get(1).is_some_and(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_digit())));
+                    add("second empty", values.get(1).is_some_and(String::is_empty));
+                }
+            }
+        }
+        println!("== {}", recording.name);
+        report.iter().for_each(|(key, n)| println!("{key}: {n}"));
+    }
+}
+
+/// Where the chats the phone archived end up (C4 retest: Archived counted 98 here and 113 on the
+/// phone). Counts from the recording's newest archive change per chat, then from the store after
+/// playing it. Numbers only. Run with `--ignored --nocapture`.
+#[tokio::test]
+#[ignore = "a look at this PC's recordings"]
+async fn where_archived_chats_go() {
+    use std::collections::HashMap;
+    for recording in recordings() {
+        let mut newest = HashMap::<String, (i64, bool)>::new();
+        for step in &recording.steps {
+            let Step::Event(event) = step else { continue };
+            let Event::ArchiveUpdate(e) = &**event else { continue };
+            let at = e.action_timestamp.unwrap_or(e.timestamp).timestamp_millis();
+            let archived = e.action.archived.unwrap_or_default();
+            let entry = newest.entry(e.jid.to_string()).or_insert((at, archived));
+            if at >= entry.0 {
+                *entry = (at, archived);
+            }
+        }
+        if newest.is_empty() {
+            continue;
+        }
+        let archived = newest.values().filter(|(_, archived)| *archived).count();
+        let by_server = |want: &str| newest.iter().filter(|(jid, (_, a))| *a && jid.ends_with(want)).count();
+        println!(
+            "{}: {} chats changed, {archived} archived last ({} @s.whatsapp.net, {} @lid, {} @g.us, {} other)",
+            recording.name,
+            newest.len(),
+            by_server("@s.whatsapp.net"),
+            by_server("@lid"),
+            by_server("@g.us"),
+            archived - by_server("@s.whatsapp.net") - by_server("@lid") - by_server("@g.us"),
+        );
+        let (_folder, ingest) = play(&recording, Way { per_commit: 256, history_at_once: false, times: 1 }).await;
+        let report = ids(
+            &ingest,
+            "SELECT 'archived chats in folder ' || folder || ': ' || count(*) || ' (no message ' || sum(last_msg_id IS NULL)
+                 || ', deleted ' || sum(deleted_ms > 0) || ', locked ' || sum(locked) || ', kind ' || group_concat(DISTINCT kind) || ')'
+             FROM chat WHERE archived GROUP BY folder ORDER BY folder",
+        )
+        .await;
+        report.iter().for_each(|line| println!("  {line}"));
+        let counted = ids(
+            &ingest,
+            "SELECT 'the list counts ' || count(*) || ', the Archived row ' || sum(unread > 0 OR marked_unread = 1)
+                 || ' (unread from the history only ' || sum(unread > 0 AND unread = unread_older) || ')' FROM chat WHERE folder = 2",
+        )
+        .await;
+        counted.iter().for_each(|line| println!("  {line}"));
+        // What the history says is unread in the chats that end archived: the phone's number then.
+        // A conversation comes in several chunks: the largest count wins, as the core keeps it.
+        let mut conversations = HashMap::<String, (bool, u32, bool)>::new();
+        for bytes in &recording.history {
+            let history = history_sync_decode(bytes).expect("a chunk");
+            for conversation in &history.conversations {
+                let archived = newest.get(&conversation.id).map(|(_, a)| *a).or(conversation.archived).unwrap_or_default();
+                let entry = conversations.entry(conversation.id.clone()).or_insert((archived, 0, false));
+                entry.0 |= archived;
+                entry.1 = entry.1.max(conversation.unread_count.unwrap_or_default());
+                entry.2 |= conversation.marked_as_unread.unwrap_or_default();
+            }
+        }
+        let archived: Vec<_> = conversations.values().filter(|(archived, _, _)| *archived).collect();
+        let unread = archived.iter().filter(|(_, count, marked)| *count > 0 || *marked).count();
+        let by = |want: &str| conversations.iter().filter(|(id, (a, n, m))| *a && (*n > 0 || *m) && id.ends_with(want)).count();
+        println!(
+            "  history: {} archived conversations, {unread} unread ({} @lid, {} @s.whatsapp.net, {} @g.us)",
+            archived.len(),
+            by("@lid"),
+            by("@s.whatsapp.net"),
+            by("@g.us"),
+        );
+    }
+}

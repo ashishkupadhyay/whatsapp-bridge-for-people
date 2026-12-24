@@ -333,3 +333,54 @@ async fn ingest_speed() {
     ingest.write(move |b| identity::person(b, &Ids::of([&jid(one_id), &jid(other_id)])).map(drop)).await.expect("merged");
     println!("two people become one, 5000 messages, {} in the store: {:?}", one(&ingest, "SELECT count(*) FROM message").await, begin.elapsed());
 }
+
+/// The history marks every group notice "from me" (C4 retest). Who did it is the participant; without
+/// one it says so, and a notice stored before this (schema 9) gets its person when it comes again.
+#[tokio::test]
+async fn a_group_notice_from_the_history_names_who_did_it() {
+    use wa::web_message_info::StubType;
+    let folder = Folder::new("notice-person");
+    let ingest = start(&folder).await;
+    let notice = |id: &str, participant: Option<&str>, stub: StubType, value: &str| {
+        let mut notice = old(id, true, participant, 200, wa::Message::default());
+        notice.message_stub_type = Some(stub);
+        notice.message_stub_parameters.push(value.into());
+        notice
+    };
+    let notices = || {
+        vec![
+            notice("N1", Some(BEN), StubType::GROUP_CREATE, "Trip"),
+            notice("N2", None, StubType::GROUP_CHANGE_ICON, "x"),
+            notice("N3", Some(ME_PN), StubType::GROUP_CHANGE_SUBJECT, "Trip 2"),
+            notice("N4", Some(BEN), StubType::GROUP_CHANGE_DESCRIPTION, "x"),
+        ]
+    };
+    // N4 as C4 stored it, and as schema 9 marked it.
+    ingest.events(vec![chunk(&wa::HistorySync { conversations: vec![conversation(GROUP, 0, vec![])], ..Default::default() })]).await;
+    finish_history(&ingest).await;
+    ingest
+        .store
+        .write(|c| {
+            Ok(sql!(
+                c,
+                r#"INSERT INTO message (msg_id, chat_id, sender_key, wa_id, local_ts_ms, kind, details)
+                   SELECT 9000, chat_id, 0, 'N4', 1, 16, '{"type":"GROUP_CHANGE_DESCRIPTION","values":["x"],"by":"unknown"}' FROM chat WHERE kind = 1"#
+            )
+            .map(drop)?)
+        })
+        .await
+        .expect("old row");
+    for _ in 0..2 {
+        ingest.events(vec![chunk(&wa::HistorySync { conversations: vec![conversation(GROUP, 0, notices())], ..Default::default() })]).await;
+        finish_history(&ingest).await;
+        assert_eq!(one(&ingest, "SELECT count(*) FROM message WHERE kind = 16").await, 4, "each once");
+        let by = "SELECT count(*) FROM message AS m JOIN person_jid AS j ON j.person_id = m.sender_key WHERE j.jid = '{BEN}' AND m.wa_id IN ('N1', 'N4')";
+        let by = by.replace("{BEN}", BEN);
+        assert_eq!(ingest.store.read(move |c| number(c, &by)).await.expect("Ben"), 2, "Ben made the group and changed its description");
+        let unknown = "SELECT count(*) FROM message WHERE wa_id = 'N2' AND sender_key = 0 AND json_extract(details, '$.by') = 'unknown'";
+        assert_eq!(one(&ingest, unknown).await, 1, "nobody named: not the user either");
+        let mine = "SELECT count(*) FROM message WHERE wa_id = 'N3' AND sender_key = 0 AND json_extract(details, '$.by') IS NULL";
+        assert_eq!(one(&ingest, mine).await, 1, "the user renamed it");
+        assert_eq!(one(&ingest, "SELECT count(*) FROM message WHERE wa_id = 'N4' AND json_extract(details, '$.by') IS NULL").await, 1);
+    }
+}

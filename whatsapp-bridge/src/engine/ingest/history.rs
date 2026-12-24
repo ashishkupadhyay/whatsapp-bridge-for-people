@@ -255,12 +255,21 @@ fn message(b: &mut Batch, chat: i64, peer: Option<i64>, message: &wa::WebMessage
     let Some((key, wa_id)) = message.key.as_option().and_then(|key| Some((key, key.id.as_deref()?))) else {
         return Ok(());
     };
-    let from_me = key.from_me.unwrap_or_default();
+    let stub = message.message_stub_type.filter(|&stub| stub != StubType::UNKNOWN);
+    // The history marks every group notice "from me", whoever did it (C4 retest: all 1281 joins by
+    // link, all 25 groups made); who did it is the `participant`. Deleted and unreadable messages say
+    // it right.
+    let group_notice = peer.is_none() && stub.is_some_and(|stub| !matches!(stub, StubType::REVOKE | StubType::CIPHERTEXT));
+    let from_me = key.from_me.unwrap_or_default() && !group_notice;
     let participant = message.participant.as_deref().or(key.participant.as_deref());
+    let mut by_unknown = false;
     let sender = match person_of(b, peer, from_me, participant)? {
         Some(sender) => sender,
-        // Notices in a group can be without one.
-        None if message.message_stub_type.is_some_and(|stub| stub != StubType::UNKNOWN) => ME,
+        // A notice in a group can be without one: it says so, rather than that the user did it.
+        None if stub.is_some() => {
+            by_unknown = group_notice;
+            ME
+        }
         None => {
             b.count("skipped_without_sender");
             return Ok(());
@@ -299,7 +308,10 @@ fn message(b: &mut Batch, chat: i64, peer: Option<i64>, message: &wa::WebMessage
         }
         Some(StubType::CIPHERTEXT) => Content::Message(Body::of(Kind::Undecryptable)),
         Some(stub) if stub != StubType::UNKNOWN => {
-            let details = notice(stub.proto_name(), &message.message_stub_parameters);
+            let details = notice_by(stub.proto_name(), &message.message_stub_parameters, by_unknown);
+            if group_notice {
+                stored_as_unknown(b, &arrival, details.as_deref())?;
+            }
             Content::Message(Body { details, ..Body::of(Kind::System) })
         }
         _ => message.message.as_option().map_or(Content::Nothing("skipped_empty"), content::read),
@@ -340,6 +352,40 @@ fn extras(
                 receipts::received(b, arrival.chat, arrival.wa_id, reader, kind, at.saturating_mul(1000))?;
             }
         }
+    }
+    Ok(())
+}
+
+/// A notice's details; `"by": "unknown"` when the history doesn't say who did it (UX-CHAT-68).
+fn notice_by(name: &str, values: &[String], by_unknown: bool) -> Option<String> {
+    if !by_unknown {
+        return notice(name, values);
+    }
+    Some(serde_json::json!({ "type": name, "values": values, "by": "unknown" }).to_string())
+}
+
+/// A group notice stored before the C4 retest (schema 9 marked those "by unknown") gets its person when
+/// the history brings it again, rather than being added a second time under them.
+fn stored_as_unknown(b: &mut Batch, arrival: &Arrival, details: Option<&str>) -> Result<(), StoreError> {
+    let fixed = sql!(
+        b.c,
+        "UPDATE message SET sender_key = ?, details = ?, rev = ?
+         WHERE chat_id = ? AND wa_id = ? AND sender_key = 0 AND kind = ? AND json_extract(details, '$.by') = 'unknown'
+           AND (? = 0 OR NOT EXISTS (SELECT 1 FROM message WHERE chat_id = ? AND sender_key = ? AND wa_id = ?))",
+        arrival.sender,
+        details,
+        b.rev,
+        arrival.chat,
+        arrival.wa_id,
+        Kind::System as i64,
+        arrival.sender,
+        arrival.chat,
+        arrival.sender,
+        arrival.wa_id,
+    )?;
+    if fixed > 0 {
+        b.touch(arrival.chat);
+        b.count("notices_given_their_person");
     }
     Ok(())
 }

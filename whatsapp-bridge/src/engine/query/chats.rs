@@ -118,17 +118,29 @@ fn reaction_sql() -> String {
     format!(
         "(SELECT iif(max(r.ts_ms) IS NULL, NULL, json_object('emoji', r.emoji,
                  'byMe', json(iif(r.sender_key = 0, 'true', 'false')), 'kind', rm.kind,
-                 'text', substr(coalesce(rm.text, rm.caption), 1, 100),
+                 'text', substr({}, 1, 100), 'fileName', rf.file_name, 'durationMs', rf.duration_ms,
                  'name', CASE WHEN r.sender_key <> 0 THEN coalesce(rp.first_name, rp.saved_name, rp.verified_name, rp.push_name) END))
           FROM message AS rm
           JOIN reaction AS r ON r.msg_id = rm.msg_id
+          LEFT JOIN media AS rf ON rf.msg_id = rm.msg_id
           LEFT JOIN person AS rp ON rp.person_id = r.sender_key
           WHERE rm.chat_id = c.chat_id
                 AND rm.ts_ms >= coalesce((SELECT ts_ms FROM message WHERE chat_id = c.chat_id
                                           ORDER BY ts_ms DESC LIMIT 1 OFFSET {}), 0)
                 AND r.emoji <> '' AND r.ts_ms > c.last_ts_ms AND rm.revoked = 0 AND rm.deleted_for_me = 0
                 AND (r.sender_key = 0 OR rm.sender_key = 0))",
+        words("rm"),
         REACTION_DEPTH - 1
+    )
+}
+
+/// What a message says in the list: its text or caption, or a shared contact's name (C4 retest: the
+/// phone has the name where the list said "Contact"), or a call's type. Kind 12 is a contact, whose
+/// details are the cards; kind 16 a notice, and the only notices a preview can be are calls (`settle`).
+fn words(m: &str) -> String {
+    format!(
+        "coalesce({m}.text, {m}.caption, CASE {m}.kind WHEN 12 THEN json_extract({m}.details, '$[0].name')
+                                                 WHEN 16 THEN json_extract({m}.details, '$.type') END)"
     )
 }
 
@@ -151,8 +163,8 @@ fn select(rest: &str) -> String {
         "SELECT c.chat_id, c.kind, c.folder, c.pinned_ts_ms, c.last_ts_ms, c.jid, c.title,
                 coalesce(c.avatar_id, p.avatar_id), c.unread, c.marked_unread, c.muted_until_ms, c.ephemeral_expiry_s,
                 c.history_complete, {},
-                m.msg_id, m.kind, substr(coalesce(m.text, m.caption), 1, 300), f.file_name, f.duration_ms, m.revoked,
-                m.ack, m.send_error, {}, {},
+                m.msg_id, m.kind, substr({}, 1, 300), f.file_name, f.duration_ms, m.revoked,
+                {ack}, m.send_error, {}, {},
                 v.local_path, v.asked_ms
          FROM chat AS c
          LEFT JOIN person AS p ON p.person_id = c.person_id
@@ -162,8 +174,10 @@ fn select(rest: &str) -> String {
          LEFT JOIN picture AS v ON v.kind = iif(c.kind = 0, 0, 1) AND v.owner_id = iif(c.kind = 0, c.person_id, c.chat_id)
          {rest}",
         person("p.person_id", "p"),
+        words("m"),
         person("m.sender_key", "s"),
         reaction_sql(),
+        ack = super::shown_ack("m"),
     )
 }
 
