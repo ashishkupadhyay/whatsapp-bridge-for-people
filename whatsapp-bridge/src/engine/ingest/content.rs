@@ -3,6 +3,7 @@
 
 use crate::engine::identity::{Ids, clip};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use wa::message::protocol_message::Type as ProtocolType;
 use whatsapp_rust::buffa::Message as _;
 use whatsapp_rust::waproto::whatsapp as wa;
@@ -78,13 +79,14 @@ pub(crate) struct Quote<'a> {
     pub(crate) wa_id: &'a str,
     pub(crate) sender: Ids,
     pub(crate) kind: Kind,
-    pub(crate) preview: Option<&'a str>,
+    pub(crate) preview: Option<Cow<'a, str>>,
 }
 
 #[derive(Debug)]
 pub(crate) struct Body<'a> {
     pub(crate) kind: Kind,
-    pub(crate) text: Option<&'a str>,
+    /// Owned only when the words are put together from parts, as a Meta AI reply's (plan-09 C4).
+    pub(crate) text: Option<Cow<'a, str>>,
     pub(crate) caption: Option<&'a str>,
     pub(crate) details: Option<String>,
     pub(crate) media: Option<Media<'a>>,
@@ -112,7 +114,11 @@ impl<'a> Body<'a> {
     }
 
     fn text(text: &'a str) -> Self {
-        Self { text: Some(clip(text, MAX_TEXT)), ..Self::of(Kind::Text) }
+        Self { text: Some(Cow::Borrowed(clip(text, MAX_TEXT))), ..Self::of(Kind::Text) }
+    }
+
+    fn owned_text(text: String) -> Self {
+        Self { text: Some(Cow::Owned(text)), ..Self::of(Kind::Text) }
     }
 
     fn with_details(mut self, details: Value) -> Self {
@@ -245,7 +251,7 @@ fn body_is_view_once(message: &wa::Message) -> bool {
 /// The part that shows as a message. `None` if there isn't one, only keys or other parts the
 /// library has used already.
 fn body(message: &wa::Message) -> Option<Body<'_>> {
-    let (mut body, context) = media(message).or_else(|| words(message)).or_else(|| business(message)).or_else(|| {
+    let (mut body, context) = media(message).or_else(|| words(message)).or_else(|| business(message)).or_else(|| ai_reply(message)).or_else(|| {
         let raw = message.encode_to_vec();
         let fields = field_numbers(&raw)?;
         let known = Body { raw: (raw.len() <= MAX_RAW).then_some(raw), ..Body::of(Kind::Unsupported) };
@@ -389,7 +395,7 @@ fn words(message: &wa::Message) -> Found<'_> {
     if let Some(m) = poll {
         let options: Vec<_> = m.options.iter().take(MAX_LIST).map(|option| filled(&option.option_name, MAX_LABEL)).collect();
         let body = Body {
-            text: filled(&m.name, MAX_TEXT),
+            text: filled(&m.name, MAX_TEXT).map(Cow::Borrowed),
             ..Body::of(Kind::Poll)
         };
         let choices = json!({ "options": options, "choices": m.selectable_options_count.unwrap_or_default() });
@@ -408,7 +414,7 @@ fn words(message: &wa::Message) -> Found<'_> {
         return Some((body.with_details(invite), m.context_info.as_option()));
     }
     let m = message.event_message.as_option()?;
-    let body = Body { text: filled(&m.name, MAX_TEXT), ..Body::of(Kind::Event) };
+    let body = Body { text: filled(&m.name, MAX_TEXT).map(Cow::Borrowed), ..Body::of(Kind::Event) };
     let event = json!({
         "description": filled(&m.description, MAX_LABEL), "start": m.start_time, "end": m.end_time,
         "link": filled(&m.join_link, MAX_LABEL), "cancelled": m.is_canceled.unwrap_or_default(),
@@ -417,11 +423,23 @@ fn words(message: &wa::Message) -> Found<'_> {
     Some((body.with_details(event), m.context_info.as_option()))
 }
 
-/// Messages from businesses: their words are shown, and `raw` keeps the buttons for later.
+/// Messages from businesses: their words are shown, and `raw` keeps the title, footer and buttons
+/// that `templates` reads for the bubble (plan-09 C4).
 fn business(message: &wa::Message) -> Found<'_> {
+    use super::templates::{hydrated_of, interactive_of, title_text};
+    use wa::__buffa::oneof::message::buttons_response_message::Response;
     let hsm = message.highly_structured_message.as_option().and_then(|m| m.hydrated_hsm.as_option());
     let (text, context) = if let Some(m) = message.template_message.as_option().or(hsm) {
-        (m.hydrated_template.as_option().and_then(|t| t.hydrated_content_text.as_deref()), m.context_info.as_option())
+        // Its words; a template with only a title shows that, rather than "can't be shown".
+        let hydrated = hydrated_of(m);
+        let text = hydrated
+            .and_then(|t| t.hydrated_content_text.as_deref().filter(|text| !text.trim().is_empty()).or_else(|| title_text(t)))
+            .or_else(|| interactive_of(m).and_then(|i| i.body.as_option()).and_then(|body| body.text.as_deref()));
+        (text, m.context_info.as_option())
+    } else if let Some(m) = message.buttons_response_message.as_option() {
+        // The user's (or someone's) answer with a button: its words.
+        let Some(Response::SelectedDisplayText(text)) = &m.response else { return None };
+        (Some(text.as_str()), m.context_info.as_option())
     } else if let Some(m) = message.buttons_message.as_option() {
         (m.content_text.as_deref(), m.context_info.as_option())
     } else if let Some(m) = message.list_message.as_option() {
@@ -442,15 +460,25 @@ fn business(message: &wa::Message) -> Found<'_> {
     Some((body, context))
 }
 
+/// A Meta AI reply (plan-09 C4, item 7): its parts as one text.
+fn ai_reply(message: &wa::Message) -> Found<'_> {
+    let m = message.rich_response_message.as_option()?;
+    let text = super::rich::reply(m, MAX_TEXT)?;
+    Some((Body::owned_text(text), m.context_info.as_option()))
+}
+
 fn quote(context: &wa::ContextInfo) -> Option<Quote<'_>> {
     let wa_id = context.stanza_id.as_deref().filter(|id| is_id(id))?;
     let sender = Ids::parse([context.participant.as_deref()]);
     let quoted = context.quoted_message.as_option().map(innermost);
     // Not `body`: it would follow a quote inside the quote, and so on.
-    let quoted = quoted.and_then(|quoted| media(quoted).or_else(|| words(quoted)).or_else(|| business(quoted)));
+    let quoted = quoted.and_then(|quoted| media(quoted).or_else(|| words(quoted)).or_else(|| business(quoted)).or_else(|| ai_reply(quoted)));
     let Some((quoted, _)) = quoted else { return Some(Quote { wa_id, sender, kind: Kind::Missing, preview: None }) };
     let name = quoted.media.and_then(|media| media.file_name);
-    let preview = quoted.text.or(quoted.caption).or(name).map(|text| clip(text, MAX_PREVIEW));
+    let preview = quoted.text.or(quoted.caption.or(name).map(Cow::Borrowed)).map(|text| match text {
+        Cow::Borrowed(text) => Cow::Borrowed(clip(text, MAX_PREVIEW)),
+        Cow::Owned(text) => Cow::Owned(clip(&text, MAX_PREVIEW).to_owned()),
+    });
     Some(Quote { wa_id, sender, kind: quoted.kind, preview })
 }
 

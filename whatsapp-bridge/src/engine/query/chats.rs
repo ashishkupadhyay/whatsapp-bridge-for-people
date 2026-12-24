@@ -86,9 +86,51 @@ pub(crate) struct Preview {
     pub(crate) ack: i64,
     pub(crate) send_error: Option<i64>,
     pub(crate) sender: Person,
+    /// A reaction newer than the message, which the row shows instead, as the phone does
+    /// ("You reacted 👍 to "…"", plan-09 C4 item 4): the user's own, or someone's to the user's
+    /// message. JSON: `{"emoji", "byMe", "name", "kind", "text"}`.
+    pub(crate) reaction: Option<String>,
 }
-type PreviewColumns =
-    (BigInt, BigInt, Nullable<Text>, Nullable<Text>, Nullable<BigInt>, Bool, BigInt, Nullable<BigInt>, PersonColumns);
+type PreviewColumns = (
+    BigInt,
+    BigInt,
+    Nullable<Text>,
+    Nullable<Text>,
+    Nullable<BigInt>,
+    Bool,
+    BigInt,
+    Nullable<BigInt>,
+    PersonColumns,
+    Nullable<Text>,
+);
+
+/// How many of a chat's newest messages a reaction in its row can be to. Each row of a page looks
+/// them up through `message_page` and the reaction's key: a reaction to an older message isn't
+/// shown, which keeps a page of the list quick (`pages_come_from_their_index_without_sorting`).
+const REACTION_DEPTH: i64 = 50;
+
+/// The newest reaction for the row (`Preview::reaction`). `c` is the chat. A name for someone else is
+/// the one the list would show for them: the first name from the contacts, or their own.
+///
+/// Without a sort: `max()` makes SQLite take the other columns from the newest reaction's row, and
+/// the messages come from `message_page` from the 50th newest on.
+fn reaction_sql() -> String {
+    format!(
+        "(SELECT iif(max(r.ts_ms) IS NULL, NULL, json_object('emoji', r.emoji,
+                 'byMe', json(iif(r.sender_key = 0, 'true', 'false')), 'kind', rm.kind,
+                 'text', substr(coalesce(rm.text, rm.caption), 1, 100),
+                 'name', CASE WHEN r.sender_key <> 0 THEN coalesce(rp.first_name, rp.saved_name, rp.verified_name, rp.push_name) END))
+          FROM message AS rm
+          JOIN reaction AS r ON r.msg_id = rm.msg_id
+          LEFT JOIN person AS rp ON rp.person_id = r.sender_key
+          WHERE rm.chat_id = c.chat_id
+                AND rm.ts_ms >= coalesce((SELECT ts_ms FROM message WHERE chat_id = c.chat_id
+                                          ORDER BY ts_ms DESC LIMIT 1 OFFSET {}), 0)
+                AND r.emoji <> '' AND r.ts_ms > c.last_ts_ms AND rm.revoked = 0 AND rm.deleted_for_me = 0
+                AND (r.sender_key = 0 OR rm.sender_key = 0))",
+        REACTION_DEPTH - 1
+    )
+}
 
 /// A row's position in its folder, to read on from there.
 #[derive(Clone, Copy)]
@@ -110,7 +152,7 @@ fn select(rest: &str) -> String {
                 coalesce(c.avatar_id, p.avatar_id), c.unread, c.marked_unread, c.muted_until_ms, c.ephemeral_expiry_s,
                 c.history_complete, {},
                 m.msg_id, m.kind, substr(coalesce(m.text, m.caption), 1, 300), f.file_name, f.duration_ms, m.revoked,
-                m.ack, m.send_error, {},
+                m.ack, m.send_error, {}, {},
                 v.local_path, v.asked_ms
          FROM chat AS c
          LEFT JOIN person AS p ON p.person_id = c.person_id
@@ -121,6 +163,7 @@ fn select(rest: &str) -> String {
          {rest}",
         person("p.person_id", "p"),
         person("m.sender_key", "s"),
+        reaction_sql(),
     )
 }
 

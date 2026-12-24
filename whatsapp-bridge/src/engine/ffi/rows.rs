@@ -22,6 +22,8 @@ fn preview(preview: &Preview) -> Value {
         "ack": preview.ack,
         "sendError": preview.send_error,
         "sender": person(&preview.sender),
+        // A reaction newer than the message, which the row shows instead (C4 item 4).
+        "reaction": preview.reaction.as_deref().and_then(|text| serde_json::from_str::<Value>(text).ok()),
     })
 }
 

@@ -131,7 +131,7 @@ fn add(b: &mut Batch, arrival: &Arrival, body: &Body) -> Result<(), StoreError> 
         if ts_ms == 0 { MISSING } else { SERVER },
         b.now_ms,
         body.kind as i64,
-        body.text,
+        body.text.as_deref(),
         body.caption,
         body.details.as_deref(),
         body.raw.as_deref(),
@@ -139,7 +139,7 @@ fn add(b: &mut Batch, arrival: &Arrival, body: &Body) -> Result<(), StoreError> 
         quote.map(|quote| quote.wa_id),
         quoted,
         quote.map(|quote| quote.kind as i64),
-        quote.and_then(|quote| quote.preview),
+        quote.and_then(|quote| quote.preview.as_deref()),
         ack,
         starred,
         expires_ms,
@@ -208,11 +208,11 @@ fn fill(b: &mut Batch, stored: Stored, arrival: &Arrival, body: &Body, ts_source
         quote.map(|quote| quote.wa_id),
         quoted,
         quote.map(|quote| quote.kind as i64),
-        quote.and_then(|quote| quote.preview),
+        quote.and_then(|quote| quote.preview.as_deref()),
         stored.id,
     )?;
     if stored.edited_ts_ms == 0 {
-        sql!(b.c, "UPDATE message SET text = ?, caption = ? WHERE msg_id = ?", body.text, body.caption, stored.id)?;
+        sql!(b.c, "UPDATE message SET text = ?, caption = ? WHERE msg_id = ?", body.text.as_deref(), body.caption, stored.id)?;
     } else {
         // The edit came first and couldn't know whether its words are a text or a caption.
         let set = if body.kind == Kind::Text {
@@ -235,7 +235,13 @@ fn edit(b: &mut Batch, arrival: &Arrival, target: &str, body: &Body) -> Result<(
         fill(b, stored, &Arrival { wa_id: target, ..*arrival }, body, OF_THE_CHANGE)?;
         kind = body.kind as i64;
     }
-    let words = body.text.or(body.caption);
+    let words = body.text.as_deref().or(body.caption);
+    // A message an older version couldn't show, edited with words this one reads (a Meta AI reply
+    // is sent short, then edited to the whole answer): it becomes a text (plan-09 C4).
+    if kind == Kind::Unsupported as i64 && body.kind == Kind::Text && words.is_some() {
+        sql!(b.c, "UPDATE message SET kind = ? WHERE msg_id = ?", Kind::Text as i64, stored.id)?;
+        kind = Kind::Text as i64;
+    }
     let is_text = kind == Kind::Text as i64;
     sql!(
         b.c,

@@ -260,6 +260,62 @@ async fn a_message_has_everything_its_bubble_shows() {
     assert!(missing.is_none(), "another sender's message");
 }
 
+/// A business message's title, footer and buttons come with its page, read from its kept `raw` (plan-09 C4 item 3).
+#[tokio::test]
+async fn a_business_message_brings_its_buttons() {
+    use whatsapp_rust::buffa::MessageField;
+    use whatsapp_rust::waproto::whatsapp as wa;
+    let buttons = wa::message::ButtonsMessage {
+        content_text: Some("Is this your order?".into()),
+        footer_text: Some("A made-up shop".into()),
+        buttons: vec![wa::message::buttons_message::Button {
+            button_text: MessageField::some(wa::message::buttons_message::button::ButtonText { display_text: Some("Yes".into()) }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let business = wa::Message { buttons_message: MessageField::some(buttons), ..Default::default() };
+    let (_folder, ingest) = start("business").await;
+    play(&ingest, &[message(ANA, ANA, "B1", 100, business), message(ANA, ANA, "B2", 110, text("plain"))]).await;
+    let ana = folder(&ingest, Folder::Chats).await.into_iter().find(|chat| who(chat) == ANA).expect("the chat");
+
+    let shown = newest(&ingest, ana.id).await;
+
+    assert_eq!(shown[0].row.text.as_deref(), Some("Is this your order?"));
+    let template = shown[0].template.as_ref().expect("its template");
+    assert_eq!(template["footer"], "A made-up shop");
+    assert_eq!(template["buttons"][0]["text"], "Yes");
+    assert!(shown[1].template.is_none(), "a plain text has none");
+}
+
+/// A reaction newer than the chat's last message shows in its row: the user's own, or one to the
+/// user's message, not one between others (plan-09 C4 item 4).
+#[tokio::test]
+async fn a_new_reaction_shows_in_the_chat_list() {
+    // A key's `from_me` is the reacting person's: "not mine" is the other one's message.
+    let (_folder, ingest) = start("reaction-preview").await;
+    let row = |chats: Vec<Chat>, jid: &str| {
+        let chat = chats.into_iter().find(|chat| who(chat) == jid).expect("the chat");
+        chat.preview.and_then(|preview| preview.reaction).map(|json| serde_json::from_str::<serde_json::Value>(&json).expect("json"))
+    };
+    play(&ingest, &[message(ANA, ANA, "A1", 100, text("hello")), message(ANA, ME_PN, "M1", 110, text("hi"))]).await;
+    assert_eq!(row(folder(&ingest, Folder::Chats).await, ANA), None, "no reaction yet");
+
+    play(&ingest, &[message(ANA, ME_PN, "R1", 120, reaction("A1", false, None, "👍", 120))]).await;
+    let mine = row(folder(&ingest, Folder::Chats).await, ANA).expect("the user's own");
+    assert_eq!((mine["emoji"].as_str(), mine["byMe"].as_bool(), mine["text"].as_str()), (Some("👍"), Some(true), Some("hello")));
+
+    play(&ingest, &[message(ANA, ANA, "R2", 130, reaction("M1", false, None, "❤", 130))]).await;
+    let theirs = row(folder(&ingest, Folder::Chats).await, ANA).expect("Ana's, to the user's message");
+    assert_eq!((theirs["emoji"].as_str(), theirs["byMe"].as_bool(), theirs["text"].as_str()), (Some("❤"), Some(false), Some("hi")));
+
+    play(&ingest, &[message(ANA, ANA, "A2", 140, text("later"))]).await;
+    assert_eq!(row(folder(&ingest, Folder::Chats).await, ANA), None, "a newer message shows instead");
+
+    play(&ingest, &[message(ANA, ANA, "R3", 150, reaction("A2", true, None, "😂", 150))]).await;
+    assert_eq!(row(folder(&ingest, Folder::Chats).await, ANA), None, "Ana's to her own message doesn't show");
+}
+
 #[tokio::test]
 async fn a_chat_that_became_part_of_another_is_still_found() {
     let (_folder, ingest) = start("merged").await;

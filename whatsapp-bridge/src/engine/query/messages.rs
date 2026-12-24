@@ -18,6 +18,8 @@ pub(crate) struct Message {
     /// The larger preview of a link or a document (C3a retest).
     pub(crate) preview: Option<Preview>,
     pub(crate) reactions: Vec<Reaction>,
+    /// A business message's title, footer and buttons, from its `raw` (plan-09 C4, item 3).
+    pub(crate) template: Option<serde_json::Value>,
 }
 
 #[derive(Clone, PartialEq, Eq, Queryable)]
@@ -337,7 +339,7 @@ pub(crate) fn thumbnail(c: &mut SqliteConnection, id: i64) -> Result<Option<Vec<
 
 fn load(c: &mut SqliteConnection, sql: &str, values: &[Value]) -> Result<Vec<Message>, StoreError> {
     let loaded = rows::<Columns, Loaded>(c, sql, values)?;
-    let message = |(row, sender, quote, media, preview)| Message { row, sender, quote, media, preview, reactions: Vec::new() };
+    let message = |(row, sender, quote, media, preview)| Message { row, sender, quote, media, preview, reactions: Vec::new(), template: None };
     Ok(loaded.into_iter().map(message).collect())
 }
 
@@ -352,7 +354,35 @@ pub(super) fn reactions_sql() -> String {
     )
 }
 
+/// A business message's template, read from its `raw`: only a text keeps one (plan-09 C4, item 3).
+fn add_templates(c: &mut SqliteConnection, messages: &mut [Message]) -> Result<(), StoreError> {
+    let texts: Vec<i64> = messages.iter().filter(|message| message.row.kind == TEXT).map(|message| message.row.id).collect();
+    if texts.is_empty() {
+        return Ok(());
+    }
+    let ids = serde_json::Value::from_iter(texts).to_string();
+    let found = rows::<(BigInt, Binary), (i64, Vec<u8>)>(
+        c,
+        "SELECT m.msg_id, m.raw FROM json_each(?) AS ids JOIN message AS m ON m.msg_id = ids.value WHERE m.raw IS NOT NULL",
+        &[(&ids).into()],
+    )?;
+    let mut by_message: HashMap<i64, serde_json::Value> = HashMap::new();
+    for (id, raw) in found {
+        if let Some(template) = crate::engine::ingest::templates::template(&raw) {
+            by_message.insert(id, template);
+        }
+    }
+    for message in messages {
+        message.template = by_message.remove(&message.row.id);
+    }
+    Ok(())
+}
+
+/// `ingest::content::Kind::Text`.
+const TEXT: i64 = 1;
+
 fn add_reactions(c: &mut SqliteConnection, messages: &mut [Message]) -> Result<(), StoreError> {
+    add_templates(c, messages)?;
     if messages.is_empty() {
         return Ok(());
     }

@@ -46,7 +46,14 @@ fn reaction(reaction: &Reaction) -> Value {
 
 fn message(message: &Message, named: &Named) -> Value {
     let row = &message.row;
-    let details: Option<Value> = row.details.as_deref().and_then(|details| serde_json::from_str(details).ok());
+    let mut details: Option<Value> = row.details.as_deref().and_then(|details| serde_json::from_str(details).ok());
+    // A business message's title, footer and buttons go with its other details (plan-09 C4, item 3).
+    if let Some(template) = &message.template {
+        let all = details.get_or_insert_with(|| json!({}));
+        if all.is_object() {
+            all["template"] = template.clone();
+        }
+    }
     // For a notice, the people among its values, in their order; null for a value that isn't one.
     let people = details.as_ref().and_then(|details| details.get("values")?.as_array()).map(|values| {
         values.iter().map(|value| value.as_str().and_then(|id| named.get(id)).map(person)).collect::<Vec<_>>()

@@ -296,3 +296,58 @@ async fn unsaved_people() {
     println!("{report}");
     store.close().await;
 }
+/// The kinds of messages People can't show yet and of notices, for plan-09 C4 (Meta AI replies,
+/// business messages, calls). Kinds, field numbers, notice types and counts only (SEC-LOG-01).
+const TYPES: &[(&str, &str)] = &[
+    ("unsupported: fields count", "SELECT printf('%s %d', coalesce(json_extract(details, '$.fields'), '-'), count(*)) FROM message WHERE kind = 17 GROUP BY json_extract(details, '$.fields') ORDER BY count(*) DESC LIMIT 30"),
+    ("notices: type count", "SELECT printf('%s %d', coalesce(json_extract(details, '$.type'), '-'), count(*)) FROM message WHERE kind = 16 GROUP BY json_extract(details, '$.type') ORDER BY count(*) DESC LIMIT 60"),
+    ("counters about calls, all days", "SELECT printf('%s %d', name, sum(value)) FROM counter WHERE name LIKE '%call%' GROUP BY name"),
+    ("whatsapp's own accounts: which chat_kind mine kind fields count", "SELECT printf('%s %d %d %d %s %d', CASE WHEN j.jid LIKE '13135550002@%' THEN 'meta_ai' WHEN j.jid LIKE '0@%' THEN 'whatsapp' ELSE 'bot' END, c.kind, m.sender_key = 0, m.kind, coalesce(json_extract(m.details, '$.fields'), '-'), count(*))
+        FROM message AS m JOIN chat AS c ON c.chat_id = m.chat_id JOIN person_jid AS j ON j.person_id = c.person_id
+        WHERE j.jid LIKE '13135550002@%' OR j.jid LIKE '0@%' OR j.jid LIKE '%@bot' GROUP BY j.jid, c.kind, m.sender_key = 0, m.kind, json_extract(m.details, '$.fields')"),
+    ("their ids: which kind", "SELECT printf('%s %s', CASE WHEN jid LIKE '13135550002@%' THEN 'meta_ai' WHEN jid LIKE '0@%' THEN 'whatsapp' ELSE 'bot' END, substr(jid, instr(jid, '@'))) FROM person_jid WHERE jid LIKE '13135550002@%' OR jid LIKE '0@%' OR jid LIKE '%@bot'"),
+    ("their pictures: which picture_kind has_file asked", "SELECT printf('%s %d %d %d', CASE WHEN j.jid LIKE '13135550002@%' THEN 'meta_ai' WHEN j.jid LIKE '0@%' THEN 'whatsapp' ELSE 'bot' END, v.kind, v.local_path IS NOT NULL, v.asked_ms > 0)
+        FROM person_jid AS j JOIN picture AS v ON v.kind = 0 AND v.owner_id = j.person_id WHERE j.jid LIKE '13135550002@%' OR j.jid LIKE '0@%' OR j.jid LIKE '%@bot'"),
+    ("their edits: edited revoked count", "SELECT printf('%d %d %d', m.edited_ts_ms > 0, m.revoked, count(*)) FROM message AS m JOIN chat AS c ON c.chat_id = m.chat_id JOIN person_jid AS j ON j.person_id = c.person_id WHERE j.jid LIKE '13135550002@%' GROUP BY m.edited_ts_ms > 0, m.revoked"),
+    ("texts with raw: count", "SELECT printf('%d', count(*)) FROM message WHERE kind = 1 AND raw IS NOT NULL"),
+];
+
+#[tokio::test]
+#[ignore = "looks at a copy of the app's store; see the file's comment"]
+async fn types() {
+    let store = open_copy();
+    let report = store
+        .read(|c: &mut SqliteConnection| {
+            let mut out = String::new();
+            for (title, sql) in TYPES {
+                out.push_str(&format!("== {title}\n"));
+                match rows::<Text, String>(c, sql, &[]) {
+                    Ok(lines) => lines.iter().for_each(|line| out.push_str(&format!("{line}\n"))),
+                    Err(error) => out.push_str(&format!("(failed: {error:?})\n")),
+                }
+            }
+            // Business messages: how many have a template now, and their buttons' kinds.
+            let raws = rows::<diesel::sql_types::Binary, Vec<u8>>(c, "SELECT raw FROM message WHERE kind = 1 AND raw IS NOT NULL", &[])?;
+            let mut kinds = std::collections::BTreeMap::<String, usize>::new();
+            let mut with = 0;
+            for raw in &raws {
+                if let Some(template) = crate::engine::ingest::templates::template(raw) {
+                    with += 1;
+                    for part in ["title", "footer"] {
+                        if template[part].is_string() {
+                            *kinds.entry(part.to_owned()).or_default() += 1;
+                        }
+                    }
+                    for button in template["buttons"].as_array().into_iter().flatten() {
+                        *kinds.entry(format!("button_{}", button["kind"].as_str().unwrap_or("-"))).or_default() += 1;
+                    }
+                }
+            }
+            out.push_str(&format!("== business: texts_with_raw {} with_template {with} parts {kinds:?}\n", raws.len()));
+            Ok::<_, StoreError>(out)
+        })
+        .await
+        .expect("read");
+    println!("{report}");
+    store.close().await;
+}

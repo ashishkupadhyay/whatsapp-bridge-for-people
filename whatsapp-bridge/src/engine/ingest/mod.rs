@@ -7,6 +7,7 @@
 pub(crate) mod app_state;
 #[cfg(test)]
 mod business_tests;
+mod calls;
 #[cfg(test)]
 mod clock_tests;
 #[cfg(test)]
@@ -18,6 +19,9 @@ pub(crate) mod groups;
 mod history;
 pub(crate) mod messages;
 pub(crate) mod receipts;
+mod reread;
+mod rich;
+pub(crate) mod templates;
 #[cfg(test)]
 mod replay_tests;
 #[cfg(test)]
@@ -96,6 +100,8 @@ impl EventHandler for Inbox {
             EventKind::LabelEditUpdate,
             EventKind::LabelAssociationUpdate,
             EventKind::MessageLabelAssociationUpdate,
+            EventKind::IncomingCall,
+            EventKind::MissedCall,
             EventKind::UserStatusMuteUpdate,
             EventKind::QuickReplyUpdate,
             EventKind::FavoritesUpdate,
@@ -150,6 +156,9 @@ impl Ingest {
     /// Stores events, and the history beside them, until the inbox closes or `stop`. Begins with the
     /// history that the last run didn't finish. What is in the inbox at `stop` is still stored.
     pub(crate) async fn run(&self, inbox: mpsc::UnboundedReceiver<Arc<Event>>, stop: watch::Receiver<bool>) {
+        // What an older version couldn't show and this one can (plan-09 C4). A failure leaves them
+        // as they were, for the next start.
+        let _ = self.write(reread::texts).await;
         let (came, history) = watch::channel(());
         tokio::join!(self.take_events(inbox, came, stop.clone()), self.take_history(history, stop));
     }
@@ -417,6 +426,8 @@ fn happened(b: &mut Batch, event: &Event) -> Result<(), StoreError> {
         Event::LabelEditUpdate(_) | Event::LabelAssociationUpdate(_) | Event::MessageLabelAssociationUpdate(_) => {
             b.count("later_labels");
         }
+        Event::IncomingCall(call) => calls::incoming(b, call)?,
+        Event::MissedCall(call) => calls::missed(b, call)?,
         Event::CallLogSync(_) => b.count("later_calls"),
         _ => b.count("later_others"),
     }
