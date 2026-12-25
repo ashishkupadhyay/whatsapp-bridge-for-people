@@ -151,7 +151,7 @@ pub(in crate::engine) fn edit(id: &str, words: &str) -> wa::Message {
     protocol(wa::message::protocol_message::Type::MESSAGE_EDIT, key(id, true, None), Some(words))
 }
 
-fn delete(id: &str, from_me: bool, participant: Option<&str>) -> wa::Message {
+pub(in crate::engine) fn delete(id: &str, from_me: bool, participant: Option<&str>) -> wa::Message {
     protocol(wa::message::protocol_message::Type::REVOKE, key(id, from_me, participant), None)
 }
 

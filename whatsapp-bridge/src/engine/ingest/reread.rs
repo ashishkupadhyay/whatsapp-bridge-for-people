@@ -63,6 +63,38 @@ pub(crate) fn texts(b: &mut Batch) -> Result<usize, StoreError> {
         b.count("read_again_as_text");
         changed += 1;
     }
+    Ok(changed + headers(b)?)
+}
+
+/// Business messages stored as words whose `raw` has a picture, video or document above them (C5
+/// retest): they become that media, with the words as its caption, downloaded as any other. Done once:
+/// a row that stays words is no longer looked at.
+fn headers(b: &mut Batch) -> Result<usize, StoreError> {
+    let stored = rows::<(BigInt, BigInt, Binary), (i64, i64, Vec<u8>)>(
+        b.c,
+        "SELECT msg_id, chat_id, raw FROM message WHERE kind = ? AND raw IS NOT NULL AND msg_id > coalesce((SELECT value FROM meta WHERE key = 'headers_read_to'), 0)
+         ORDER BY msg_id LIMIT ?",
+        &[(Kind::Text as i64).into(), PER_START.into()],
+    )?;
+    let mut changed = 0;
+    let mut last = None;
+    for (id, chat, raw) in stored {
+        last = Some(id);
+        let Ok(message) = wa::Message::decode_from_slice(&raw) else { continue };
+        let Content::Message(body) = read(&message) else { continue };
+        if !matches!(body.kind, Kind::Image | Kind::Video | Kind::Document) || body.media.is_none() {
+            continue;
+        }
+        sql!(b.c, "UPDATE message SET kind = ?, caption = coalesce(caption, text), text = NULL, rev = ? WHERE msg_id = ? AND kind = ?",
+            body.kind as i64, b.rev, id, Kind::Text as i64)?;
+        super::messages::add_files(b, id, &body)?;
+        b.touch(chat);
+        b.count("read_again_with_its_picture");
+        changed += 1;
+    }
+    if let Some(last) = last {
+        sql!(b.c, "INSERT INTO meta (key, value) VALUES ('headers_read_to', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", last)?;
+    }
     Ok(changed)
 }
 
@@ -132,5 +164,56 @@ mod tests {
         let found = "SELECT count(*) FROM message WHERE wa_id = 'H1' AND kind = 16 AND text IS NULL
                      AND json_extract(details, '$.type') = 'history_shared' AND json_extract(details, '$.count') = 12";
         assert_eq!(one(&ingest, found).await, 1);
+    }
+
+    /// C5 retest: a business template with a picture above its words, stored as words by an older
+    /// version, becomes that picture with the words as its caption and a file to download; a new one
+    /// arrives that way.
+    #[tokio::test]
+    async fn a_template_with_a_picture_shows_the_picture() {
+        use wa::__buffa::oneof::message::template_message::{Format, hydrated_four_row_template::Title};
+        let picture = wa::message::ImageMessage {
+            mimetype: Some("image/jpeg".into()),
+            direct_path: Some("/v/t62.7118-24/x".into()),
+            media_key: Some(vec![7; 32]),
+            file_sha256: Some(vec![1; 32]),
+            file_enc_sha256: Some(vec![2; 32]),
+            file_length: Some(1234),
+            width: Some(800),
+            height: Some(400),
+            ..Default::default()
+        };
+        let template = wa::Message {
+            template_message: MessageField::some(wa::message::TemplateMessage {
+                format: Some(Format::HydratedFourRowTemplate(Box::new(wa::message::template_message::HydratedFourRowTemplate {
+                    hydrated_content_text: Some("A deal for you".into()),
+                    hydrated_footer_text: Some("Reply STOP".into()),
+                    title: Some(Title::ImageMessage(Box::new(picture))),
+                    ..Default::default()
+                }))),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (_folder, ingest) = start("reread-header").await;
+        play(&ingest, &[message(ANA, ANA, "T1", 100, text("A deal for you"))]).await;
+        let raw = template.encode_to_vec();
+        ingest
+            .write(move |b| {
+                sql!(b.c, "UPDATE message SET raw = ? WHERE wa_id = 'T1'", Some(raw.as_slice()))?;
+                Ok(())
+            })
+            .await
+            .expect("stored as words");
+
+        assert_eq!(ingest.write(super::texts).await.expect("read again"), 1);
+        let found = "SELECT count(*) FROM message AS m JOIN media AS f ON f.msg_id = m.msg_id
+                     WHERE m.wa_id = 'T1' AND m.kind = 2 AND m.text IS NULL AND m.caption = 'A deal for you' AND f.width = 800 AND f.direct_path IS NOT NULL";
+        assert_eq!(one(&ingest, found).await, 1, "a picture with its words and a file to download");
+        assert_eq!(ingest.write(super::texts).await.expect("again"), 0, "once is enough");
+
+        play(&ingest, &[message(ANA, ANA, "T2", 200, template)]).await;
+        let new = "SELECT count(*) FROM message AS m JOIN media AS f ON f.msg_id = m.msg_id WHERE m.wa_id = 'T2' AND m.kind = 2 AND m.caption = 'A deal for you' AND m.raw IS NOT NULL";
+        assert_eq!(one(&ingest, new).await, 1, "a new one too, its footer still in its raw");
     }
 }

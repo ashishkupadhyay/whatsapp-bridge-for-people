@@ -28,6 +28,8 @@ fn preview(preview: &Preview) -> Value {
         "notice": preview.notice.as_deref().and_then(|text| serde_json::from_str::<Value>(text).ok()),
         // The names of the people the words mention, by their digits (C5 retest).
         "mentions": preview.mentions.as_deref().and_then(|text| serde_json::from_str::<Value>(text).ok()),
+        // The album's photos and videos (C5 retest).
+        "album": preview.album.as_deref().and_then(|text| serde_json::from_str::<Value>(text).ok()),
     })
 }
 

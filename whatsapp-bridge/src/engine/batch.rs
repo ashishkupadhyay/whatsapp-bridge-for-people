@@ -147,7 +147,8 @@ impl<'c> Batch<'c> {
 /// The notices the phone shows as a chat's line when there is no message: group changes, a new
 /// number or username, the timer, a pin. Seen on the phone (C5 retest): a username notice is one, the
 /// encryption notice isn't. The others are a guess from what the phone shows in an open chat; notices
-/// about business accounts, communities and contact cards aren't lines.
+/// about business accounts, communities and contact cards aren't lines. `store/schema_v12.sql` has a copy
+/// for the chats that hadn't changed since this list came.
 pub(crate) const LINE_NOTICES: &str = "'GROUP_CREATE', 'GROUP_CHANGE_SUBJECT', 'GROUP_CHANGE_ICON', 'GROUP_CHANGE_DESCRIPTION',
     'GROUP_PARTICIPANT_ADD', 'GROUP_PARTICIPANT_REMOVE', 'GROUP_PARTICIPANT_LEAVE', 'GROUP_PARTICIPANT_INVITE',
     'GROUP_PARTICIPANT_LINKED_GROUP_JOIN', 'GROUP_PARTICIPANT_ADD_REQUEST_JOIN', 'GROUP_PARTICIPANT_ACCEPT',

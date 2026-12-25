@@ -401,7 +401,7 @@ fn author_of(b: &mut Batch, arrival: &Arrival, key: &wa::MessageKey) -> Result<O
     Ok(peer.map(|peer| if arrival.sender == ME { peer } else { ME }))
 }
 
-fn add_files(b: &mut Batch, id: i64, body: &Body) -> Result<(), StoreError> {
+pub(super) fn add_files(b: &mut Batch, id: i64, body: &Body) -> Result<(), StoreError> {
     if let Some(media) = &body.media {
         add_media(b, id, media, false)?;
     }

@@ -331,9 +331,10 @@ pub(super) fn reactions_sql() -> String {
     )
 }
 
-/// A business message's template, read from its `raw`: only a text keeps one (plan-09 C4, item 3).
+/// A business message's template, read from its `raw` (plan-09 C4, item 3): a text keeps one, and a
+/// picture, video or file that was its header (C5 retest).
 fn add_templates(c: &mut SqliteConnection, messages: &mut [Message]) -> Result<(), StoreError> {
-    let texts: Vec<i64> = messages.iter().filter(|message| message.row.kind == TEXT).map(|message| message.row.id).collect();
+    let texts: Vec<i64> = messages.iter().filter(|message| WITH_TEMPLATE.contains(&message.row.kind)).map(|message| message.row.id).collect();
     if texts.is_empty() {
         return Ok(());
     }
@@ -357,6 +358,8 @@ fn add_templates(c: &mut SqliteConnection, messages: &mut [Message]) -> Result<(
 
 /// `ingest::content::Kind::Text`.
 const TEXT: i64 = 1;
+/// `ingest::content::Kind`: Text, Image, Video and Document, the kinds a business message is.
+const WITH_TEMPLATE: [i64; 4] = [TEXT, 2, 3, 8];
 
 fn add_reactions(c: &mut SqliteConnection, messages: &mut [Message]) -> Result<(), StoreError> {
     add_templates(c, messages)?;

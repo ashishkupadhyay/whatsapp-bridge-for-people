@@ -163,6 +163,7 @@ impl Content<'_> {
 pub(crate) fn read(message: &wa::Message) -> Content<'_> {
     let mut current = message;
     let mut view_once = false;
+    let mut album = None;
     // WhatsApp puts messages into each other like envelopes. Eight deep is more than it ever sends.
     for _ in 0..8 {
         if let Some(hd) = crate::hd_media::hd_copy(current) {
@@ -174,6 +175,7 @@ pub(crate) fn read(message: &wa::Message) -> Content<'_> {
         if let Some(protocol) = current.protocol_message.as_option() {
             return read_protocol(protocol);
         }
+        album = album.or_else(|| album_of(current));
         view_once |= current.view_once_message.is_set()
             || current.view_once_message_v2.is_set()
             || current.view_once_message_v2_extension.is_set();
@@ -216,6 +218,10 @@ pub(crate) fn read(message: &wa::Message) -> Content<'_> {
         }
     }
     let Some(mut body) = body(current) else { return Content::Nothing("skipped_empty") };
+    album = album.or_else(|| album_of(current));
+    if let Some(album) = album.filter(|_| matches!(body.kind, Kind::Image | Kind::Video)) {
+        body.details = with_album(body.details.take(), album);
+    }
     if view_once || body_is_view_once(current) {
         body = Body { quote: body.quote, ..Body::of(Kind::ViewOnce) }.with_details(json!({ "kind": body.kind as i64 }));
     }
@@ -240,6 +246,27 @@ fn read_protocol(protocol: &wa::message::ProtocolMessage) -> Content<'_> {
         // Between the user's own devices, handled by the library.
         _ => Content::Nothing("protocol"),
     }
+}
+
+/// The album a photo or video belongs to: its header's message ID, which the list counts its photos
+/// and videos by ("1 photo, 1 video", C5 retest, as WhatsApp Web shows it).
+fn album_of(message: &wa::Message) -> Option<&str> {
+    use wa::message_association::AssociationType;
+    let association = message.message_context_info.as_option()?.message_association.as_option()?;
+    (association.association_type == Some(AssociationType::MEDIA_ALBUM))
+        .then(|| association.parent_message_key.as_option()?.id.as_deref())
+        .flatten()
+        .filter(|id| !id.is_empty() && id.len() <= 128)
+}
+
+fn with_album(details: Option<String>, album: &str) -> Option<String> {
+    let mut all = match details.as_deref().map(serde_json::from_str::<Value>) {
+        None => json!({}),
+        Some(Ok(value)) if value.is_object() => value,
+        Some(_) => return details,
+    };
+    all["album"] = json!(album);
+    Some(all.to_string())
 }
 
 fn innermost(message: &wa::Message) -> &wa::Message {
@@ -337,30 +364,47 @@ macro_rules! file {
     };
 }
 
+fn image(m: &wa::message::ImageMessage) -> Body<'_> {
+    Body {
+        caption: filled(&m.caption, MAX_TEXT),
+        media: Some(Media { width: m.width, height: m.height, ..file!(m) }),
+        thumbnail: jpeg(&m.jpeg_thumbnail),
+        ..Body::of(Kind::Image)
+    }
+}
+
+fn video(m: &wa::message::VideoMessage, note: bool) -> Body<'_> {
+    let kind = match (note, m.gif_playback) {
+        (true, _) => Kind::VideoNote,
+        (false, Some(true)) => Kind::Gif,
+        _ => Kind::Video,
+    };
+    Body {
+        caption: filled(&m.caption, MAX_TEXT),
+        media: Some(Media { width: m.width, height: m.height, seconds: m.seconds, ..file!(m) }),
+        thumbnail: jpeg(&m.jpeg_thumbnail),
+        ..Body::of(kind)
+    }
+}
+
+fn document(m: &wa::message::DocumentMessage) -> Body<'_> {
+    Body {
+        caption: filled(&m.caption, MAX_TEXT),
+        media: Some(Media { file_name: filled(&m.file_name, MAX_LABEL).or(filled(&m.title, MAX_LABEL)), ..file!(m) }),
+        thumbnail: jpeg(&m.jpeg_thumbnail),
+        preview: preview(&m.thumbnail_direct_path, &m.media_key, &m.thumbnail_sha256, &m.thumbnail_enc_sha256, (m.thumbnail_width, m.thumbnail_height)),
+        details: m.page_count.map(|pages| json!({ "pages": pages }).to_string()),
+        ..Body::of(Kind::Document)
+    }
+}
+
 fn media(message: &wa::Message) -> Found<'_> {
     if let Some(m) = message.image_message.as_option() {
-        let body = Body {
-            caption: filled(&m.caption, MAX_TEXT),
-            media: Some(Media { width: m.width, height: m.height, ..file!(m) }),
-            thumbnail: jpeg(&m.jpeg_thumbnail),
-            ..Body::of(Kind::Image)
-        };
-        return Some((body, m.context_info.as_option()));
+        return Some((image(m), m.context_info.as_option()));
     }
     let note = message.ptv_message.as_option();
     if let Some(m) = message.video_message.as_option().or(note) {
-        let kind = match (note, m.gif_playback) {
-            (Some(_), _) => Kind::VideoNote,
-            (None, Some(true)) => Kind::Gif,
-            _ => Kind::Video,
-        };
-        let body = Body {
-            caption: filled(&m.caption, MAX_TEXT),
-            media: Some(Media { width: m.width, height: m.height, seconds: m.seconds, ..file!(m) }),
-            thumbnail: jpeg(&m.jpeg_thumbnail),
-            ..Body::of(kind)
-        };
-        return Some((body, m.context_info.as_option()));
+        return Some((video(m, note.is_some()), m.context_info.as_option()));
     }
     if let Some(m) = message.audio_message.as_option() {
         let body = Body {
@@ -374,15 +418,7 @@ fn media(message: &wa::Message) -> Found<'_> {
         return Some((body, m.context_info.as_option()));
     }
     if let Some(m) = message.document_message.as_option() {
-        let body = Body {
-            caption: filled(&m.caption, MAX_TEXT),
-            media: Some(Media { file_name: filled(&m.file_name, MAX_LABEL).or(filled(&m.title, MAX_LABEL)), ..file!(m) }),
-            thumbnail: jpeg(&m.jpeg_thumbnail),
-            preview: preview(&m.thumbnail_direct_path, &m.media_key, &m.thumbnail_sha256, &m.thumbnail_enc_sha256, (m.thumbnail_width, m.thumbnail_height)),
-            details: m.page_count.map(|pages| json!({ "pages": pages }).to_string()),
-            ..Body::of(Kind::Document)
-        };
-        return Some((body, m.context_info.as_option()));
+        return Some((document(m), m.context_info.as_option()));
     }
     let m = message.sticker_message.as_option()?;
     let body = Body {
@@ -508,8 +544,50 @@ fn business(message: &wa::Message) -> Found<'_> {
         return None;
     };
     let raw = message.encode_to_vec();
-    let body = Body { raw: (raw.len() <= MAX_RAW).then_some(raw), ..Body::text(text.filter(|text| !text.is_empty())?) };
+    let raw = (raw.len() <= MAX_RAW).then_some(raw);
+    let words = text.filter(|text| !text.trim().is_empty());
+    // A picture, video or document above the words, as on the phone (UX-CHAT-91): the message is that
+    // media, downloaded as any other, with the words as its caption.
+    // Only one that can be downloaded: without its path (19 videos in the C5 store copy) the words stay.
+    if let Some(head) = header_media(message).filter(|head| head.media.as_ref().is_some_and(|media| media.direct_path.is_some())) {
+        let body = Body { caption: words.map(|text| clip(text, MAX_TEXT)), raw, ..head };
+        return Some((body, context));
+    }
+    let body = Body { raw, ..Body::text(words?) };
     Some((body, context))
+}
+
+/// The media in a business message's header: a template's title, an interactive or buttons message's header.
+fn header_media(message: &wa::Message) -> Option<Body<'_>> {
+    use super::templates::{hydrated_of, interactive_of};
+    use wa::__buffa::oneof::message::buttons_message::Header as Buttons;
+    use wa::__buffa::oneof::message::interactive_message::header::Media as Interactive;
+    use wa::__buffa::oneof::message::template_message::hydrated_four_row_template::Title;
+    let hsm = message.highly_structured_message.as_option().and_then(|m| m.hydrated_hsm.as_option());
+    let template = message.template_message.as_option().or(hsm);
+    if let Some(title) = template.and_then(hydrated_of).and_then(|t| t.title.as_ref()) {
+        return match title {
+            Title::ImageMessage(m) => Some(image(m)),
+            Title::VideoMessage(m) => Some(video(m, false)),
+            Title::DocumentMessage(m) => Some(document(m)),
+            _ => None,
+        };
+    }
+    let interactive = template.and_then(interactive_of).or(message.interactive_message.as_option());
+    if let Some(media) = interactive.and_then(|m| m.header.as_option()).and_then(|header| header.media.as_ref()) {
+        return match media {
+            Interactive::ImageMessage(m) => Some(image(m)),
+            Interactive::VideoMessage(m) => Some(video(m, false)),
+            Interactive::DocumentMessage(m) => Some(document(m)),
+            _ => None,
+        };
+    }
+    match &message.buttons_message.as_option()?.header {
+        Some(Buttons::ImageMessage(m)) => Some(image(m)),
+        Some(Buttons::VideoMessage(m)) => Some(video(m, false)),
+        Some(Buttons::DocumentMessage(m)) => Some(document(m)),
+        _ => None,
+    }
 }
 
 /// A Meta AI reply (plan-09 C4, item 7): its parts as one text.

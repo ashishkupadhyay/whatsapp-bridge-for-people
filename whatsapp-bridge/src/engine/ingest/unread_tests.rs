@@ -143,3 +143,16 @@ async fn a_notice_is_the_line_only_when_the_phone_shows_it_as_one() {
     assert_eq!(line(BEN).await, "- 600000", "no line, the phone's place");
     assert_eq!(line(CLEO).await, "U1 700000", "the username notice, the phone's place");
 }
+/// C5 retest: a chat whose only row is an encryption notice newer than the phone's time for it keeps
+/// the phone's place, as on the phone and WhatsApp Web; without a phone time it takes the notice's.
+#[tokio::test]
+async fn an_encryption_notice_doesnt_move_a_chat() {
+    let (_folder, ingest) = start("notice-place").await;
+    ingest.learn_me(Ids::of([&jid(ME_PN)])).await.expect("me");
+    let mut alone = conversation(CLEO, 0, 0, vec![encrypted("E3", 900)]);
+    alone.conversation_timestamp = None;
+    history(&ingest, vec![conversation(ANA, 1, 300, vec![encrypted("E1", 800)]), conversation(BEN, 0, 500, vec![]), alone]).await;
+    let sql = "SELECT c.last_phone_ts_ms FROM chat AS c JOIN person_jid AS j ON j.person_id = c.person_id WHERE c.kind = 0 ORDER BY j.jid";
+    let places = ingest.store().read(move |c| rows::<BigInt, i64>(c, sql, &[])).await.expect("places");
+    assert_eq!(places, vec![300_000, 500_000, 900_000], "the phone's time, not the notice's; a notice alone gives its own");
+}

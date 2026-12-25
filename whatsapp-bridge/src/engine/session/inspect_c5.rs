@@ -492,3 +492,18 @@ async fn c5_known_accounts() {
     out.iter().for_each(|line| println!("{line}"));
     store.close().await;
 }
+/// Kill test: history chunks left in the store, by tries and progress (counts only).
+#[tokio::test]
+#[ignore = "looks at a copy of the app's store; see inspect.rs"]
+async fn c5_waiting_chunks() {
+    let store = open_copy();
+    let sql = "SELECT printf('chunks: type %d, tries %d, done %d, size %d', sync_type, tries, done, size) FROM history_chunk ORDER BY chunk_id";
+    let counters = "SELECT printf('%s %s %d', day, name, value) FROM counter WHERE name LIKE 'history%' ORDER BY day, name";
+    let out = store
+        .read(move |c: &mut SqliteConnection| Ok::<_, StoreError>((rows::<Text, String>(c, sql, &[])?, rows::<Text, String>(c, counters, &[])?)))
+        .await
+        .expect("read");
+    println!("waiting chunks: {}", out.0.len());
+    out.0.iter().chain(&out.1).for_each(|line| println!("{line}"));
+    store.close().await;
+}

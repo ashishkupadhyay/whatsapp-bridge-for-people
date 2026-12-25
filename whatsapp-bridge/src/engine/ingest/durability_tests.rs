@@ -3,7 +3,7 @@
 
 use super::tests::{ANA, ANA_LID, BEN, GROUP, ME_PN, inbound, jid, text};
 use super::*;
-use crate::engine::testing::{Folder, confirm, kill_folder, number, run_and_kill};
+use crate::engine::testing::{Folder, Kill, confirm, history_committed, kill_folder, number, run_and_kill_at};
 use std::time::Instant;
 use whatsapp_rust::buffa::{Message as _, MessageField};
 use whatsapp_rust::types::events::LazyHistorySync;
@@ -248,7 +248,7 @@ async fn kill_target() {
             confirm(n as i64);
         }
     };
-    let history = async { while history::store_next(&ingest.store, never(), |_| {}).await.expect("history") {} };
+    let history = async { while history::store_next(&ingest.store, never(), |_| history_committed()).await.expect("history") {} };
     tokio::join!(messages, history);
 }
 
@@ -264,10 +264,12 @@ async fn killed_again_and_again_nothing_is_lost_or_doubled() {
                      AND (SELECT count(*) FROM message) = (SELECT count(DISTINCT chat_id || ' ' || sender_key || ' ' || wa_id) FROM message)";
     let mut during_history = 0;
     for round in 0..20u64 {
-        // Every third run is long enough to store some history.
-        let after = if round % 3 == 2 { 700 } else { round * 13 % 150 };
+        // Every third run is killed in the middle of the history, after it stored some; the others
+        // at times from the start of the messages that waited (C5: with a fixed 700 ms the history,
+        // now faster, was done after two of them, so 3 of the 20 kills came during it).
+        let at = if round % 3 == 2 { Kill::InTheHistory } else { Kill::After(Duration::from_millis(round * 13 % 150)) };
         let app = "engine::ingest::durability_tests::kill_target";
-        let confirmed = run_and_kill(app, &folder, Duration::from_millis(after));
+        let confirmed = run_and_kill_at(app, &folder, at);
         let ingest = start(&folder).await;
         let stored = one(&ingest, "SELECT count(*) FROM message WHERE wa_id LIKE 'B%'").await;
         let confirmed = confirmed.expect("the app stored something") + 1;
@@ -275,6 +277,9 @@ async fn killed_again_and_again_nothing_is_lost_or_doubled() {
         assert_eq!(one(&ingest, sound).await, 1, "round {round}");
         let half_done = "SELECT count(*) FROM history_chunk WHERE done > 0";
         during_history += one(&ingest, half_done).await;
+        // C5: each start used to count as a try, so three kills before a chunk's first commit gave it up
+        // for good. Only a failure counts now; nothing failed here.
+        assert_eq!(one(&ingest, "SELECT coalesce(max(tries), 0) FROM history_chunk").await, 0, "round {round}: a kill is no failed try");
         ingest.store.close().await;
     }
     assert!(during_history >= 5, "only {during_history} kills came during the history");
@@ -383,4 +388,34 @@ async fn a_group_notice_from_the_history_names_who_did_it() {
         assert_eq!(one(&ingest, mine).await, 1, "the user renamed it");
         assert_eq!(one(&ingest, "SELECT count(*) FROM message WHERE wa_id = 'N4' AND json_extract(details, '$.by') IS NULL").await, 1);
     }
+}
+/// C5: a chunk that brings the app down at each start, before its first commit, is set aside after
+/// `MAX_STARTS` such starts, so the app can start again; it is kept as it came. Closes or kills in
+/// between commits never set a chunk aside, and a chunk set aside by the old count is tried again.
+#[tokio::test]
+async fn a_chunk_that_brings_the_app_down_is_set_aside_and_kept() {
+    let folder = Folder::new("set-aside");
+    let ingest = start(&folder).await;
+    ingest.events(vec![chunk(&long_history(4, 300))]).await;
+    // Nine starts that died before the chunk's first commit: it is still taken.
+    for _ in 0..9 {
+        assert!(history::take(&ingest.store).await.expect("take").is_some());
+    }
+    assert_eq!(history::set_aside(&ingest.store).await.expect("aside"), (0, 0));
+    // The tenth start dies too.
+    assert!(history::take(&ingest.store).await.expect("take").is_some());
+    assert_eq!(history::set_aside(&ingest.store).await.expect("aside"), (0, 1));
+    assert!(!history::store_next(&ingest.store, never(), |_| {}).await.expect("next"), "set aside: the app starts");
+    assert_eq!(one(&ingest, "SELECT count(*) FROM history_chunk WHERE length(packed) > 0").await, 1, "kept as it came");
+    assert_eq!(one(&ingest, "SELECT count(*) FROM message").await, 0);
+
+    // Progress makes the starts count again from 0: the same chunk, before its tenth start.
+    sql_update(&ingest, "UPDATE history_chunk SET starts = 9").await;
+    finish_history(&ingest).await;
+    assert_eq!(one(&ingest, "SELECT count(*) FROM message").await, 1200, "the whole chunk");
+    assert_eq!(one(&ingest, "SELECT count(*) FROM history_chunk").await, 0);
+}
+
+async fn sql_update(ingest: &Ingest, sql: &'static str) {
+    ingest.store.write(move |c| crate::engine::store::sql::sql!(c, sql).map(drop)).await.expect("update");
 }

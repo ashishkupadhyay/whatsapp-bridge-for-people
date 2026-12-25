@@ -96,6 +96,9 @@ pub(crate) struct Preview {
     /// The names of the people the words mention, by the digits the words have ("@491111"), as the
     /// list shows a name (C5 retest: the list showed the digits). JSON: `{"491111": "Ana"}`.
     pub(crate) mentions: Option<String>,
+    /// The photos and videos of the album the newest one belongs to, as WhatsApp Web's list counts them
+    /// ("1 photo, 1 video", C5 retest). JSON: `{"photos", "videos"}`.
+    pub(crate) album: Option<String>,
 }
 type PreviewColumns = (
     BigInt,
@@ -110,7 +113,21 @@ type PreviewColumns = (
     Nullable<Text>,
     Nullable<Text>,
     Nullable<Text>,
+    Nullable<Text>,
 );
+
+/// How many photos and videos the album of `m` has (`Preview::album`). Its items come within moments of
+/// each other, so only an hour either side is looked at, through `message_page`.
+fn album_sql(m: &str) -> String {
+    format!(
+        "CASE WHEN {m}.kind IN (2, 3) AND json_valid({m}.details) AND json_extract({m}.details, '$.album') IS NOT NULL THEN (
+             SELECT json_object('photos', count(*) FILTER (WHERE a.kind = 2), 'videos', count(*) FILTER (WHERE a.kind = 3))
+             FROM message AS a
+             WHERE a.chat_id = {m}.chat_id AND a.ts_ms BETWEEN {m}.ts_ms - 3600000 AND {m}.ts_ms + 3600000
+                   AND a.kind IN (2, 3) AND a.revoked = 0 AND a.deleted_for_me = 0 AND json_valid(a.details)
+                   AND json_extract(a.details, '$.album') = json_extract({m}.details, '$.album')) END"
+    )
+}
 
 /// The names of the people `m` mentions (`Preview::mentions`): the user's own name, or the name the list
 /// shows for someone else, as for a reaction.
@@ -212,7 +229,7 @@ fn select(rest: &str) -> String {
                 coalesce(c.avatar_id, p.avatar_id), c.unread, c.marked_unread, c.muted_until_ms, c.ephemeral_expiry_s,
                 c.history_complete, {},
                 m.msg_id, m.kind, substr({}, 1, 300), f.file_name, f.duration_ms, m.revoked,
-                {ack}, m.send_error, {}, {}, {}, {},
+                {ack}, m.send_error, {}, {}, {}, {}, {},
                 v.local_path, v.asked_ms
          FROM chat AS c
          LEFT JOIN person AS p ON p.person_id = c.person_id
@@ -227,6 +244,7 @@ fn select(rest: &str) -> String {
         reaction_sql(),
         notice_sql("m"),
         mentions_sql("m"),
+        album_sql("m"),
         ack = super::shown_ack("m"),
     )
 }

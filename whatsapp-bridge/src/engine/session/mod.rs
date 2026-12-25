@@ -10,6 +10,8 @@ mod inspect;
 #[cfg(test)]
 mod inspect_c5;
 #[cfg(test)]
+mod inspect_c6;
+#[cfg(test)]
 mod inspect_pii;
 mod network;
 mod notices;

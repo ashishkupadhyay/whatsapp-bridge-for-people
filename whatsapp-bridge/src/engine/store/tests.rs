@@ -432,6 +432,44 @@ async fn version_10_gives_calls_their_own_ids() {
     store.close().await;
 }
 
+/// C5 retest: a chat without messages and without a line takes its newest notice the phone shows as a
+/// line; an encryption notice isn't one, and a chat with a line keeps it.
+#[tokio::test]
+async fn version_12_gives_chats_of_notices_their_line() {
+    let folder = Folder::new("schema-v12");
+    let mut c = connect(&folder.database(), &folder.key().expect("key")).expect("open");
+    migrate(&mut c, &MIGRATIONS[..11]).expect("version 11");
+    let filled = r#"INSERT INTO person (person_id) VALUES (1);
+        INSERT INTO chat (chat_id, kind, jid, last_msg_id) VALUES (1, 1, 'g1@g.us', NULL), (2, 1, 'g2@g.us', NULL), (3, 1, 'g3@g.us', 5);
+        INSERT INTO message (msg_id, chat_id, sender_key, wa_id, local_ts_ms, ts_ms, kind, details) VALUES
+            (1, 1, 1, 'A', 1, 50, 16, '{"type":"GROUP_PARTICIPANT_CHANGE_NUMBER","values":[]}'),
+            (2, 1, 1, 'B', 1, 60, 16, '{"type":"CHANGE_USERNAME","values":[]}'),
+            (3, 1, 1, 'C', 1, 70, 16, '{"type":"E2E_ENCRYPTED_NOW","values":[]}'),
+            (4, 2, 1, 'D', 1, 80, 16, '{"type":"E2E_ENCRYPTED","values":[]}'),
+            (5, 3, 1, 'E', 1, 10, 1, NULL),
+            (6, 3, 1, 'F', 1, 90, 16, '{"type":"left","values":[]}');"#;
+    c.batch_execute(filled).expect("filled");
+    drop(c);
+
+    let store = folder.open();
+    let lines = store.read(|c| {
+        diesel::dsl::sql::<Text>("SELECT CAST((SELECT group_concat(chat_id || ':' || coalesce(last_msg_id, '-')) FROM (SELECT * FROM chat ORDER BY chat_id)) AS TEXT)")
+            .get_result::<String>(c)
+            .map_err(Into::into)
+    });
+    assert_eq!(lines.await.expect("read"), "1:2,2:-,3:5", "the newest line notice; none for an encryption notice; a line stays");
+    store.close().await;
+}
+
+/// The schema step's copy of the notices that are a line, which can't name the Rust constant, has them all.
+#[test]
+fn version_12_knows_every_line_notice() {
+    let step = include_str!("schema_v12.sql");
+    for name in crate::engine::batch::LINE_NOTICES.split(',').map(str::trim) {
+        assert!(step.contains(name), "{name} is in schema_v12.sql");
+    }
+}
+
 const BATCH: i64 = 25;
 
 /// Not a test of its own: the process that `a_killed_app_keeps_every_confirmed_message` kills.

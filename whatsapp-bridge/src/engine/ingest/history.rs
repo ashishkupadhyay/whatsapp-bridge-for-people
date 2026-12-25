@@ -26,9 +26,15 @@ use whatsapp_rust::{Jid, types::events::LazyHistorySync};
 
 /// Messages per commit. One conversation is never split.
 const PER_COMMIT: usize = 500;
-/// A chunk that failed or brought the app down this often is left alone. It stays in the store, for a
-/// version that can read it.
+/// A chunk whose storing failed this often (an error, or a panic) is set aside.
 const MAX_TRIES: i64 = 3;
+/// A chunk is set aside, too, after this many starts in a row that ended before its next commit: the
+/// app was closed, killed or brought down (out of memory, an abort), maybe by the chunk itself. Each
+/// start used to be a try, so three closes in a row gave a chunk up (C5); this limit is only there so
+/// that a chunk that brings the app down can't do so at every start.
+const MAX_STARTS: i64 = 10;
+// A chunk set aside stays in the store as it came, for a version that can read it, and the log says
+// so at each start (`set_aside`).
 
 pub(crate) fn save(b: &mut Batch, chunk: &LazyHistorySync) -> Result<(), StoreError> {
     sql!(
@@ -59,19 +65,11 @@ pub(crate) async fn store_next(
     stop: watch::Receiver<bool>,
     committed: impl Fn(i64) + Send + 'static,
 ) -> Result<bool, StoreError> {
-    let next: Option<(i64, i64, i64, Vec<u8>)> = store
-        .write(|c| {
-            row!(
-                c,
-                (BigInt, BigInt, BigInt, Binary),
-                "UPDATE history_chunk SET tries = tries + 1
-                 WHERE chunk_id = (SELECT min(chunk_id) FROM history_chunk WHERE tries < ?)
-                 RETURNING chunk_id, size, done, packed",
-                MAX_TRIES,
-            )
-        })
-        .await?;
-    let Some((id, size, done, packed)) = next else { return Ok(false) };
+    let Some((id, size, done, packed)) = take(store).await? else { return Ok(false) };
+    let failed = |store: Arc<Store>| async move {
+        store.write(move |c| sql!(c, "UPDATE history_chunk SET tries = tries + 1 WHERE chunk_id = ?", id).map(drop)).await
+    };
+    let owner = store.clone();
     let store = store.clone();
     let runtime = tokio::runtime::Handle::current();
     let write = move |work: Box<dyn FnOnce(&mut Batch) -> Result<(), StoreError> + Send>| {
@@ -81,8 +79,60 @@ pub(crate) async fn store_next(
     };
     let size = u64::try_from(size).unwrap_or_default();
     let storing = tokio::task::spawn_blocking(move || store_chunk(id, &packed, size, done, &stop, write));
-    storing.await.map_err(|_| StoreError::Stopped)??;
-    Ok(true)
+    match storing.await {
+        Ok(Ok(())) => Ok(true),
+        Ok(Err(StoreError::Stopped)) => Err(StoreError::Stopped),
+        Ok(Err(error)) => {
+            failed(owner).await?;
+            Err(error)
+        }
+        // A panic in the chunk's storing.
+        Err(_) => {
+            failed(owner).await?;
+            Err(StoreError::Stopped)
+        }
+    }
+}
+
+/// The oldest chunk that isn't set aside, its start counted (`MAX_STARTS`).
+pub(super) async fn take(store: &Store) -> Result<Option<(i64, i64, i64, Vec<u8>)>, StoreError> {
+    store
+        .write(|c| {
+            row!(
+                c,
+                (BigInt, BigInt, BigInt, Binary),
+                "UPDATE history_chunk SET starts = starts + 1
+                 WHERE chunk_id = (SELECT min(chunk_id) FROM history_chunk WHERE tries < ? AND starts < ?)
+                 RETURNING chunk_id, size, done, packed",
+                MAX_TRIES,
+                MAX_STARTS,
+            )
+        })
+        .await
+}
+
+/// The chunks set aside: (failed, brought the app down). Logged at each start, counts only.
+pub(crate) async fn set_aside(store: &Store) -> Result<(i64, i64), StoreError> {
+    let (failed, down) = store
+        .read(|c| {
+            row!(
+                c,
+                (BigInt, BigInt),
+                "SELECT coalesce(sum(tries >= ?), 0), coalesce(sum(tries < ? AND starts >= ?), 0) FROM history_chunk",
+                MAX_TRIES,
+                MAX_TRIES,
+                MAX_STARTS,
+            )
+        })
+        .await?
+        .unwrap_or_default();
+    if failed + down > 0 {
+        crate::bridge_log(
+            crate::BRIDGE_LOG_INFO,
+            &format!("{failed} history chunks are set aside after failing, {down} after the app came down while storing them; kept as they came"),
+        );
+    }
+    Ok((failed, down))
 }
 
 fn store_chunk(
@@ -128,7 +178,7 @@ fn store_chunk(
             if last {
                 sql!(b.c, "DELETE FROM history_chunk WHERE chunk_id = ?", id)?;
             } else {
-                sql!(b.c, "UPDATE history_chunk SET done = ?, tries = 0 WHERE chunk_id = ?", done, id)?;
+                sql!(b.c, "UPDATE history_chunk SET done = ?, tries = 0, starts = 0 WHERE chunk_id = ?", done, id)?;
             }
             Ok(())
         }))?;
@@ -189,7 +239,12 @@ fn conversation(b: &mut Batch, conversation: &wa::Conversation) -> Result<(), St
         self::message(b, chat, person, message)?;
     }
     let newest = messages.iter().filter_map(|message| message.message_timestamp).max();
-    let phone = millis(conversation.conversation_timestamp.or(conversation.last_msg_timestamp).max(newest));
+    // The chat's place: the phone's time for it, or its newest message that isn't a notice. A notice
+    // doesn't move a chat (C5 retest: chats with only a newer encryption notice stood by its date here,
+    // while the phone and WhatsApp Web keep them where their last message was). Only a chat with
+    // nothing else takes its notice's time.
+    let said = messages.iter().filter(|message| message.message_stub_type.is_none()).filter_map(|message| message.message_timestamp).max();
+    let phone = millis(conversation.conversation_timestamp.or(conversation.last_msg_timestamp).max(said).or(newest));
     unread(b, chat, conversation.unread_count.unwrap_or_default(), millis(newest), phone)?;
 
     sql!(

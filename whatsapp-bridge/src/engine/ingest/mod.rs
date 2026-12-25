@@ -196,6 +196,8 @@ impl Ingest {
     }
 
     async fn take_history(&self, mut came: watch::Receiver<()>, stop: watch::Receiver<bool>) {
+        // What was set aside, at each start: it stays in the store (C5).
+        let _ = history::set_aside(&self.store).await;
         while !*stop.borrow() {
             let committed = self.committed.clone();
             let stored = history::store_next(&self.store, stop.clone(), move |rev| tell(&committed, rev)).await;

@@ -4,7 +4,7 @@ use super::chats::{self, Chat, Folder};
 use super::messages::{self, Message, Part, Place};
 use crate::engine::ingest::Ingest;
 use crate::engine::ingest::tests::{
-    ANA, ANA_LID, BEN, GROUP, ME_PN, Step, a_day, archive, clear, contact, delete_chat, delete_for_me, edit, joins, mark_read,
+    ANA, ANA_LID, BEN, GROUP, ME_PN, Step, a_day, archive, clear, contact, delete, delete_chat, delete_for_me, edit, joins, mark_read,
     message, mute, one, pin, play, reaction, receipt, shuffled, start, text,
 };
 use crate::engine::store::sql::sql;
@@ -527,4 +527,47 @@ async fn the_users_own_name_is_the_profile_name() {
         read(&ingest, move |c| crate::engine::store::sql::rows::<super::PersonColumns, _>(c, &sql, &[])).await;
     let names: Vec<_> = people.iter().map(|person| person.name.as_deref()).collect();
     assert_eq!(names, [Some("Sam Lee"), Some("Ana Saved")], "the user: their profile name; others: the saved name first");
+}
+
+/// An album's photos and videos are counted for the list, as WhatsApp Web has it ("1 photo, 1 video",
+/// C5 retest). A deleted one and another album's don't count; a photo of no album has no count.
+#[tokio::test]
+async fn an_album_is_counted_in_the_chat_list() {
+    use whatsapp_rust::buffa::MessageField;
+    use whatsapp_rust::waproto::whatsapp as wa;
+    let item = |album: Option<&str>, video: bool| {
+        let media = if video {
+            wa::Message { video_message: MessageField::some(wa::message::VideoMessage { direct_path: Some("/v/made-up".into()), ..Default::default() }), ..Default::default() }
+        } else {
+            wa::Message { image_message: MessageField::some(wa::message::ImageMessage { direct_path: Some("/i/made-up".into()), ..Default::default() }), ..Default::default() }
+        };
+        let Some(album) = album else { return media };
+        let association = wa::MessageAssociation {
+            association_type: Some(wa::message_association::AssociationType::MEDIA_ALBUM),
+            parent_message_key: MessageField::some(wa::MessageKey { id: Some(album.into()), from_me: Some(false), ..Default::default() }),
+            ..Default::default()
+        };
+        wa::Message {
+            associated_child_message: MessageField::some(wa::message::FutureProofMessage { message: MessageField::some(media) }),
+            message_context_info: MessageField::some(wa::MessageContextInfo { message_association: MessageField::some(association), ..Default::default() }),
+            ..Default::default()
+        }
+    };
+    let (_folder, ingest) = start("album").await;
+    let album = |chats: Vec<Chat>| {
+        let preview = chats.into_iter().next().and_then(|chat| chat.preview).expect("a preview");
+        preview.album.map(|json| serde_json::from_str::<serde_json::Value>(&json).expect("json")).map(|v| (v["photos"].as_i64(), v["videos"].as_i64()))
+    };
+    play(&ingest, &[message(ANA, ANA, "P0", 90, item(None, false))]).await;
+    assert_eq!(album(folder(&ingest, Folder::Chats).await), None, "no album");
+    play(&ingest, &[
+        message(ANA, ANA, "OTHER1", 95, item(Some("ALB0"), false)),
+        message(ANA, ANA, "A1", 100, item(Some("ALB1"), false)),
+        message(ANA, ANA, "A2", 101, item(Some("ALB1"), false)),
+        message(ANA, ANA, "A3", 102, item(Some("ALB1"), true)),
+    ])
+    .await;
+    assert_eq!(album(folder(&ingest, Folder::Chats).await), Some((Some(2), Some(1))));
+    play(&ingest, &[message(ANA, ANA, "DEL", 103, delete("A1", true, None))]).await;
+    assert_eq!(album(folder(&ingest, Folder::Chats).await), Some((Some(1), Some(1))), "a deleted photo doesn't count");
 }
