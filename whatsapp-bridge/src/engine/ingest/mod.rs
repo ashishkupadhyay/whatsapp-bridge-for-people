@@ -7,7 +7,7 @@
 pub(crate) mod app_state;
 #[cfg(test)]
 mod business_tests;
-mod calls;
+pub(crate) mod calls;
 #[cfg(test)]
 mod clock_tests;
 #[cfg(test)]
@@ -15,6 +15,8 @@ mod complete_tests;
 mod content;
 #[cfg(test)]
 mod durability_tests;
+#[cfg(test)]
+mod pin_tests;
 pub(crate) mod groups;
 mod history;
 pub(crate) mod messages;

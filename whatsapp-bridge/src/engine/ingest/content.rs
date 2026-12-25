@@ -17,6 +17,9 @@ const MAX_WAVEFORM: usize = 1024;
 const MAX_LIST: usize = 256;
 const MAX_RAW: usize = 1024 * 1024;
 
+/// A live pin's notice type. The app words it ("EngineNotice_pinned") and shows it as a chat's line.
+pub(crate) const PINNED: &str = "pinned";
+
 /// Stored in `message.kind`, so a number never changes its meaning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -174,12 +177,21 @@ pub(crate) fn read(message: &wa::Message) -> Content<'_> {
             None => Content::Nothing("skipped_empty"),
         };
     }
+    // Someone pinned a message for everybody: a notice, the chat's line and unread, as on the phone (C4
+    // retest 3: "~Ben pinned a message." newest there, with 2 unread where People had 1). Unpinning
+    // shows nothing there.
+    if let Some(pin) = current.pin_in_chat_message.as_option() {
+        use wa::message::pin_in_chat_message::Type as PinType;
+        return match pin.r#type {
+            Some(PinType::PIN_FOR_ALL) => Content::Message(Body { details: Some(json!({ "type": PINNED, "values": [] }).to_string()), ..Body::of(Kind::System) }),
+            _ => Content::Nothing("unpinned"),
+        };
+    }
     for (is_set, name) in [
         (current.enc_reaction_message.is_set(), "later_encrypted_reaction"),
         (current.poll_update_message.is_set(), "later_poll_vote"),
         (current.poll_add_option_message.is_set(), "later_poll_option"),
         (current.enc_event_response_message.is_set(), "later_event_answer"),
-        (current.pin_in_chat_message.is_set(), "later_pin_in_chat"),
         (current.keep_in_chat_message.is_set(), "later_keep_in_chat"),
         // Its photos and videos come as messages of their own.
         (current.album_message.is_set(), "album_headers"),

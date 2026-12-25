@@ -5,6 +5,8 @@ mod device_store;
 mod reading;
 #[cfg(test)]
 mod inspect;
+#[cfg(test)]
+mod inspect_pii;
 mod network;
 mod privacy;
 #[cfg(test)]
@@ -12,6 +14,7 @@ mod privacy_tests;
 #[cfg(test)]
 mod reading_tests;
 mod reconnect;
+mod ringing;
 mod recover;
 mod status;
 #[cfg(test)]
@@ -166,6 +169,8 @@ impl Session {
         let (to, client) = (ingest.clone(), bot.client());
         let (connected, stop) = (status.clone(), helping.stop.subscribe());
         helping.running.spawn(async move { privacy::keep_in_step(&to, &*client, connected, stop).await });
+        let (to, connected, stop) = (ingest.clone(), status.clone(), helping.stop.subscribe());
+        helping.running.spawn(async move { ringing::settle(&to, connected, stop).await });
         let media = Arc::new(Downloads::new(ingest.clone(), Box::new(Arc::downgrade(&bot.client())), FOLDER_LIMIT));
         let pictures = Arc::new(Pictures::new(ingest.clone(), Box::new(Arc::downgrade(&bot.client())), Some(status.clone())));
         Ok(Self { store, ingest, bot: bot.spawn(), status, connection, signals, media, pictures, storing, helping })

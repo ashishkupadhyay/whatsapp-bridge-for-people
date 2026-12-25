@@ -136,7 +136,8 @@ pub(crate) fn read_up_to(b: &mut Batch, chat: i64, ts_ms: i64, message: i64) -> 
                  SELECT count(*) FROM message AS m
                  WHERE m.chat_id = chat.chat_id AND (m.ts_ms, m.msg_id) > (?, ?)
                    AND (m.ts_ms, m.msg_id) <= (chat.read_ts_ms, chat.read_msg_id)
-                   AND m.sender_key <> 0 AND m.kind NOT IN (0, 16) AND m.deleted_for_me = 0))
+                   AND m.sender_key <> 0 AND m.deleted_for_me = 0
+                   AND (m.kind NOT IN (0, 16) OR (m.kind = 16 AND json_extract(m.details, '$.type') = 'pinned'))))
              WHERE chat_id = ? AND unread_older > 0",
             ts_ms,
             message,

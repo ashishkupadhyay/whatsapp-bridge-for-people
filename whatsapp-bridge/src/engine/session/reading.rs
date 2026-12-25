@@ -1,8 +1,13 @@
 //! Tells WhatsApp what the user read on this PC (plan-09 stage C2): the read receipts waiting in the
 //! outbox go out while the connection is up, and leave the outbox only once they went. The library
-//! sends "read" to the sender, or only to the user's own devices when read receipts are off on the
-//! phone (SEC-PRIV-02). No polling: it looks when something was stored or a retry is due.
+//! sends "read" to the sender, or "read-self", only to the user's own devices, when read receipts are
+//! off on the phone (SEC-PRIV-02). In a chat of two that choice is the user's privacy, so before the
+//! receipts of a chat of two go, People asks WhatsApp's server for the setting and tells the library:
+//! the library itself learns it once per connect only (C4 retest 2). Without an answer they wait;
+//! nothing is guessed. Groups always get "read", as on the phone, where the setting doesn't cover
+//! them. No polling: it looks when something was stored or a retry is due.
 
+use super::privacy::learned;
 use super::status::{Phase, Status};
 use crate::engine::ingest::{Ingest, now_ms, stopped};
 use crate::engine::outbox::{self, Reads};
@@ -23,6 +28,12 @@ pub(super) trait Sender: Send + Sync {
     async fn mark_read(&self, chat: &Jid, sender: Option<&Jid>, ids: &[&str]) -> Result<(), NotSent>;
 
     async fn mark_played(&self, chat: &Jid, sender: Option<&Jid>, ids: &[&str]) -> Result<(), NotSent>;
+
+    /// Whether the user's read receipts are off, asked of WhatsApp's server now. `None`: no answer.
+    async fn receipts_off_now(&self) -> Option<bool>;
+
+    /// Has the library send "read-self" (`true`) or "read" from now on. `true` when it changed.
+    async fn use_receipts_off(&self, off: bool) -> bool;
 }
 
 pub(super) struct NotSent;
@@ -35,6 +46,39 @@ impl Sender for Client {
 
     async fn mark_played(&self, chat: &Jid, sender: Option<&Jid>, ids: &[&str]) -> Result<(), NotSent> {
         Client::mark_as_played(self, chat, sender, ids).await.map_err(|_| NotSent)
+    }
+
+    async fn receipts_off_now(&self) -> Option<bool> {
+        super::privacy::Asker::read_receipts_off(self).await
+    }
+
+    async fn use_receipts_off(&self, off: bool) -> bool {
+        super::privacy::tell_library(self, off).await
+    }
+}
+
+/// The user's setting for one pass over the due receipts: asked once, when a chat of two has some.
+#[derive(Default)]
+struct Setting(Option<Option<bool>>);
+
+impl Setting {
+    /// `Some(off)` once the server answered and the library was told; `None`: the receipts wait.
+    async fn off(&mut self, ingest: &Ingest, sender: &impl Sender) -> Option<bool> {
+        if let Some(known) = self.0 {
+            return known;
+        }
+        let answer = sender.receipts_off_now().await;
+        if let Some(off) = answer {
+            if sender.use_receipts_off(off).await {
+                receipt_log(if off { "read receipts are off: chats of two now get read-self" } else { "read receipts are on: chats of two now get read" });
+            }
+            // People's own ticks follow the same answer (`privacy.rs`).
+            let _ = ingest.write(move |b| learned(b, off)).await;
+        } else {
+            receipt_log("the read receipt setting wasn't known; receipts in chats of two wait");
+        }
+        self.0 = Some(answer);
+        answer
     }
 }
 
@@ -58,7 +102,13 @@ pub(super) async fn keep_sending(
         committed.borrow_and_update();
         let due = ingest.store().read(|c| outbox::due_reads(c, now_ms())).await.unwrap_or_default();
         let mut going = true;
+        let mut setting = Setting::default();
         for reads in due {
+            if !reads.group && setting.off(ingest, sender).await.is_none() {
+                // Kept for the next try, later and later (`outbox::later`).
+                let _ = note(ingest, reads.outbox_id, false).await;
+                continue;
+            }
             let went = send(sender, &reads).await;
             if went {
                 let count: usize = reads.messages.iter().map(|(_, ids)| ids.len()).sum();
@@ -77,6 +127,10 @@ pub(super) async fn keep_sending(
         }
         let played = if going { ingest.store().read(|c| outbox::due_played(c, now_ms())).await.unwrap_or_default() } else { Vec::new() };
         for note_played in played {
+            if !note_played.group && setting.off(ingest, sender).await.is_none() {
+                let _ = note(ingest, note_played.outbox_id, false).await;
+                continue;
+            }
             let outcome = send_played(sender, &note_played).await;
             let went = outcome != Played::Failed;
             if outcome == Played::Went {

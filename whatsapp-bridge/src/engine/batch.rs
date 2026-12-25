@@ -91,7 +91,8 @@ impl<'c> Batch<'c> {
             self.c,
             (BigInt, BigInt),
             "SELECT msg_id, ts_ms FROM message WHERE chat_id = ? AND deleted_for_me = 0
-                 AND (kind NOT IN (0, 16) OR (kind = 16 AND lower(json_extract(details, '$.type')) GLOB 'call_*'))
+                 AND (kind NOT IN (0, 16) OR (kind = 16 AND (lower(json_extract(details, '$.type')) GLOB 'call_*'
+                     OR json_extract(details, '$.type') = 'pinned')))
              ORDER BY ts_ms DESC, msg_id DESC LIMIT 1",
             chat,
         )?;
@@ -111,7 +112,9 @@ impl<'c> Batch<'c> {
                  unread = unread_older + (
                      SELECT count(*) FROM message AS m
                      WHERE m.chat_id = chat.chat_id AND (m.ts_ms, m.msg_id) > (chat.read_ts_ms, chat.read_msg_id)
-                       AND m.sender_key <> 0 AND m.kind NOT IN (0, 16) AND m.deleted_for_me = 0)
+                       AND m.sender_key <> 0 AND m.deleted_for_me = 0
+                       -- A live pin by someone else counts, as on the phone (C4 retest 3).
+                       AND (m.kind NOT IN (0, 16) OR (m.kind = 16 AND json_extract(m.details, '$.type') = 'pinned')))
              WHERE chat_id = ?",
             newest.map(|(id, _)| id),
             self.rev,

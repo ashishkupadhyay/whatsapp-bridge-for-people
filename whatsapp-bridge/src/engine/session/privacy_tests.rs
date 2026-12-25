@@ -109,32 +109,39 @@ impl Asker for Server {
     }
 }
 
+/// Waits for the kept setting to become `want`, as a write can land late on a busy PC (it failed
+/// once in a full run after a fixed 200 ms wait, C4 retest 2).
+async fn setting_becomes(ingest: &Ingest, want: i64, why: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let store = ingest.store().clone();
+        let now = store
+            .read(|c| crate::engine::store::sql::row!(c, diesel::sql_types::BigInt, "SELECT value FROM meta WHERE key = 'read_receipts_off'"))
+            .await
+            .expect("read");
+        if now == Some(want) {
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline, "{why}: {now:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[tokio::test]
 async fn people_asks_at_each_connect() {
     let (_folder, ingest) = read_everywhere("privacy-connect").await;
     let server = Server { answers: Mutex::new(vec![false, true]), asked: Mutex::new(0) };
     let (status, connected) = watch::channel(Status::START);
     let (stop, stopping) = watch::channel(false);
-    let setting = |ingest: &Ingest| {
-        let store = ingest.store().clone();
-        async move {
-            store
-                .read(|c| crate::engine::store::sql::row!(c, diesel::sql_types::BigInt, "SELECT value FROM meta WHERE key = 'read_receipts_off'"))
-                .await
-                .expect("read")
-        }
-    };
     let asked = |server: &Server| *server.asked.lock().expect("asked");
     let steps = async {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(setting(&ingest).await, Some(1), "before connecting: what the library knew");
+        setting_becomes(&ingest, 1, "before connecting: what the library knew").await;
         assert_eq!(asked(&server), 0, "not connected yet");
         status.send_replace(Status { phase: Phase::Connected, catching_up: 0 });
         while asked(&server) < 1 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(setting(&ingest).await, Some(0), "the server said on");
+        setting_becomes(&ingest, 0, "the server said on").await;
         // Turned off on the phone while People was offline: the next connect learns it.
         status.send_replace(Status::START);
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -142,8 +149,7 @@ async fn people_asks_at_each_connect() {
         while asked(&server) < 2 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(setting(&ingest).await, Some(1));
+        setting_becomes(&ingest, 1, "the server said off").await;
         stop.send_replace(true);
     };
     timeout(Duration::from_secs(30), async { tokio::join!(keep_in_step(&ingest, &server, connected, stopping), steps) })

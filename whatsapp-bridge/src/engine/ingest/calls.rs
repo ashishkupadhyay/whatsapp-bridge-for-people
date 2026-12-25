@@ -1,7 +1,10 @@
 //! Calls in the chat (plan-09 C4, item 1, `UX-CHAT-64`). Two ways bring them:
 //!
-//! - A call that rings here: its offer is kept at once as a missed call ("CALL_MISSED_VOICE" and the
-//!   others, the names the history uses), as People can't answer one yet (plan-07). If another of the
+//! - A call that rings here: its offer is kept at once as a ringing call ("call_ringing_voice"), which
+//!   becomes a missed one ("CALL_MISSED_VOICE" and the others, the names the history uses) when it
+//!   ends unanswered, as People can't answer one yet (plan-07). C4 retest 3: kept as missed at once,
+//!   it showed as missed while it still rang on the phone. A call still ringing after People was away
+//!   (closed, or the connection lost) is missed at the next connect (`rang_out`). If another of the
 //!   user's devices answers it, WhatsApp ends it here with "accepted_elsewhere" and the notice becomes
 //!   "call_answered_…"; one it declined ends with "rejected_elsewhere" and becomes "call_declined_…".
 //!   An offer replayed from the offline queue comes without its kind and is kept as "call_missed".
@@ -32,18 +35,20 @@ const DECLINED_ELSEWHERE: &str = "rejected_elsewhere";
 /// A day: a longer length is no call's, whatever its unit.
 const LONGEST_CALL_S: i64 = 86_400;
 
-pub(super) fn incoming(b: &mut Batch, call: &IncomingCall) -> Result<(), StoreError> {
+pub(crate) fn incoming(b: &mut Batch, call: &IncomingCall) -> Result<(), StoreError> {
     match &call.action {
         CallAction::Offer { call_id, call_creator, caller_pn, is_video, group_jid, .. } => {
             let caller = [call_creator].into_iter().chain(caller_pn);
             let at = call.timestamp.timestamp_millis();
-            keep(b, call_id, caller, group_jid.as_ref(), &missed_type(group_jid.is_some(), *is_video), at)
+            // One from the offline queue has ended already.
+            let kind = if call.offline { missed_type(group_jid.is_some(), *is_video) } else { ringing_type(group_jid.is_some(), *is_video) };
+            keep(b, call_id, caller, group_jid.as_ref(), &kind, at)
         }
         CallAction::Terminate { call_id, reason, duration, .. } => {
             match reason.as_deref() {
                 Some(ANSWERED_ELSEWHERE) => ended_elsewhere(b, call_id, "CALL_ANSWERED_", "calls_answered_elsewhere")?,
                 Some(DECLINED_ELSEWHERE) => ended_elsewhere(b, call_id, "CALL_DECLINED_", "calls_declined_elsewhere")?,
-                _ => {}
+                _ => ended(b, call_id)?,
             }
             // Its length, when WhatsApp tells a linked device. None had by C4 retest 2: the call log has it.
             match duration.filter(|&seconds| seconds > 0) {
@@ -56,11 +61,58 @@ pub(super) fn incoming(b: &mut Batch, call: &IncomingCall) -> Result<(), StoreEr
 }
 
 pub(super) fn missed(b: &mut Batch, call: &MissedCall) -> Result<(), StoreError> {
-    keep(b, &call.call_id, [&call.from].into_iter(), None, "call_missed", call.timestamp.timestamp_millis())
+    keep(b, &call.call_id, [&call.from].into_iter(), None, "call_missed", call.timestamp.timestamp_millis())?;
+    ended(b, &call.call_id)
 }
 
 fn missed_type(group: bool, video: bool) -> String {
     format!("CALL_MISSED_{}{}", if group { "GROUP_" } else { "" }, if video { "VIDEO" } else { "VOICE" })
+}
+
+fn ringing_type(group: bool, video: bool) -> String {
+    missed_type(group, video).replace("CALL_MISSED_", "call_ringing_").to_lowercase()
+}
+
+/// How long a call rings at most. WhatsApp gives up after about a minute; one still ringing after this
+/// lost its end while People was away.
+pub(crate) const LONGEST_RING_MS: i64 = 90_000;
+
+/// The call ended unanswered: a ringing one becomes missed. Anything else stays as it is.
+fn ended(b: &mut Batch, call_id: &str) -> Result<(), StoreError> {
+    let chat = row!(
+        b.c,
+        BigInt,
+        "UPDATE message SET details = json_set(details, '$.type', replace(upper(json_extract(details, '$.type')), 'CALL_RINGING_', 'CALL_MISSED_')),
+             rev = ?
+         WHERE wa_id = ? AND kind = ? AND json_extract(details, '$.type') GLOB 'call_ringing_*'
+         RETURNING chat_id",
+        b.rev,
+        call_id,
+        Kind::System as i64,
+    )?;
+    if let Some(chat) = chat {
+        b.count("calls_missed");
+        b.touch(chat);
+    }
+    Ok(())
+}
+
+/// Calls that started ringing before `before_ms` and whose end never came: missed. Run at each connect,
+/// so none stays ringing after People was closed or lost its connection while it rang.
+pub(crate) fn rang_out(b: &mut Batch, before_ms: i64) -> Result<usize, StoreError> {
+    let chats = crate::engine::store::sql::rows::<BigInt, i64>(
+        b.c,
+        "UPDATE message SET details = json_set(details, '$.type', replace(upper(json_extract(details, '$.type')), 'CALL_RINGING_', 'CALL_MISSED_')),
+             rev = ?
+         WHERE kind = ? AND ts_ms < ? AND json_extract(details, '$.type') GLOB 'call_ringing_*'
+         RETURNING chat_id",
+        &[b.rev.into(), (Kind::System as i64).into(), before_ms.into()],
+    )?;
+    for &chat in &chats {
+        b.count("calls_rang_out");
+        b.touch(chat);
+    }
+    Ok(chats.len())
 }
 
 /// A record of the phone's call log. A call that rang here gets its length and how it ended; one that
@@ -81,7 +133,7 @@ pub(super) fn logged(b: &mut Batch, sync: &CallLogSync) -> Result<(), StoreError
                     ended_elsewhere(b, &sync.call_id, "CALL_ANSWERED_", "calls_answered_elsewhere")?;
                 }
                 Some(CallResult::REJECTED) => ended_elsewhere(b, &sync.call_id, "CALL_DECLINED_", "calls_declined_elsewhere")?,
-                _ => {}
+                _ => ended(b, &sync.call_id)?,
             }
         }
         return seconds.map_or(Ok(()), |seconds| lasted(b, &sync.call_id, seconds));
@@ -208,9 +260,10 @@ fn ended_elsewhere(b: &mut Batch, call_id: &str, prefix: &str, counter: &'static
     let chat = row!(
         b.c,
         BigInt,
-        "UPDATE message SET details = json_set(details, '$.type', lower(replace(json_extract(details, '$.type'), 'CALL_MISSED_', ?))),
+        "UPDATE message SET details = json_set(details, '$.type', lower(replace(replace(upper(json_extract(details, '$.type')), 'CALL_RINGING_', 'CALL_MISSED_'), 'CALL_MISSED_', ?))),
              rev = ?
-         WHERE wa_id = ? AND kind = ? AND json_extract(details, '$.type') LIKE 'CALL\\_MISSED\\_%' ESCAPE '\\'
+         WHERE wa_id = ? AND kind = ? AND (json_extract(details, '$.type') LIKE 'CALL\\_MISSED\\_%' ESCAPE '\\'
+             OR json_extract(details, '$.type') GLOB 'call_ringing_*')
          RETURNING chat_id",
         prefix,
         b.rev,
@@ -252,8 +305,44 @@ mod tests {
     use whatsapp_rust::waproto::whatsapp::call_log_record::CallResult;
 
     fn call(id: &str, action: CallAction, at: i64) -> Step {
-        let call = IncomingCall::builder().from(jid(ANA)).stanza_id(id.into()).timestamp(time(at)).offline(false).action(action);
+        queued(id, action, at, false)
+    }
+
+    fn queued(id: &str, action: CallAction, at: i64, offline: bool) -> Step {
+        let call = IncomingCall::builder().from(jid(ANA)).stanza_id(id.into()).timestamp(time(at)).offline(offline).action(action);
         event(Event::IncomingCall(Box::new(call.build())))
+    }
+
+    async fn kinds(ingest: &crate::engine::ingest::Ingest) -> Vec<String> {
+        ingest
+            .store
+            .read(|c| rows::<Text, String>(c, "SELECT wa_id || ' ' || json_extract(details, '$.type') FROM message WHERE kind = 16 ORDER BY wa_id", &[]))
+            .await
+            .expect("read")
+    }
+
+    /// C4 retest 3: a call showed as missed while it still rang on the phone, and became answered when
+    /// the phone took it. It rings until its end comes, and none stays ringing once People was away.
+    #[tokio::test]
+    async fn a_call_rings_until_it_ends() {
+        let (_folder, ingest) = start("call-rings").await;
+        play(&ingest, &[
+            call("S1", offer("C1", false), 10),
+            call("S2", offer("C2", true), 20),
+            call("S3", offer("C3", false), 200),
+            // One from the offline queue rang while People was away.
+            queued("S4", offer("C4", false), 30, true),
+        ]).await;
+        assert_eq!(kinds(&ingest).await, ["C1 call_ringing_voice", "C2 call_ringing_video", "C3 call_ringing_voice", "C4 CALL_MISSED_VOICE"]);
+        play(&ingest, &[call("S5", end("C2", "accepted_elsewhere"), 25)]).await;
+        // The next connect: calls that started ringing long enough ago are missed; a newer one rings on.
+        let settled = ingest.write(|b| super::rang_out(b, 100_000)).await.expect("write");
+        assert_eq!(settled, 1);
+        assert_eq!(kinds(&ingest).await, ["C1 CALL_MISSED_VOICE", "C2 call_answered_video", "C3 call_ringing_voice", "C4 CALL_MISSED_VOICE"]);
+        // The phone's call log says the one still ringing was answered there.
+        let answered = wa::CallLogRecord { call_result: Some(CallResult::CONNECTED), ..Default::default() };
+        play(&ingest, &[logged("C3", ANA, false, answered)]).await;
+        assert_eq!(kinds(&ingest).await[2], "C3 call_answered_voice");
     }
 
     fn offer(id: &str, video: bool) -> CallAction {

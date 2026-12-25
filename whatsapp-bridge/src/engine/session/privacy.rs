@@ -31,6 +31,11 @@ pub(super) trait Asker: Send + Sync {
 
     /// The server's answer, or `None` when it didn't give one.
     async fn read_receipts_off(&self) -> Option<bool>;
+
+    /// Has the library use the answer for its receipts. `true` when that changed it.
+    async fn use_receipts_off(&self, _off: bool) -> bool {
+        false
+    }
 }
 
 #[async_trait]
@@ -44,6 +49,26 @@ impl Asker for Client {
         let settings = self.fetch_privacy_settings().await.ok()?;
         settings.get_value(&PrivacyCategory::ReadReceipts).map(|value| matches!(value, PrivacyValue::None))
     }
+
+    async fn use_receipts_off(&self, off: bool) -> bool {
+        tell_library(self, off).await
+    }
+}
+
+/// The library picks "read" or "read-self" for a chat of two by its own copy of the setting, which it
+/// asks for once per connect (C4 retest 2: a change on the phone while connected reached People's
+/// ticks within 5 minutes, but not the library's receipts). `true` when its copy changed.
+pub(super) async fn tell_library(client: &Client, off: bool) -> bool {
+    use whatsapp_rust::wacore::store::commands::DeviceCommand;
+    let manager = client.persistence_manager();
+    if manager.get_device_snapshot().read_receipts_disabled == off {
+        return false;
+    }
+    manager.process_command(DeviceCommand::SetReadReceiptsDisabled(off)).await;
+    if manager.flush().await.is_err() {
+        log("the library's copy of the setting changed but wasn't saved; the next connect asks again");
+    }
+    true
 }
 
 /// Runs until `stop`.
@@ -67,6 +92,9 @@ pub(super) async fn keep_in_step(
             () = stopped(stop.clone()) => return,
         }
         if let Some(off) = asker.read_receipts_off().await {
+            if asker.use_receipts_off(off).await {
+                log(if off { "read receipts turned off: chats of two now get read-self" } else { "read receipts turned on: chats of two now get read" });
+            }
             match ingest.write(move |b| learned(b, off)).await {
                 Ok(Some(chats)) => log(&format!(
                     "read receipts are {} on the phone; {chats} chats of two show it",

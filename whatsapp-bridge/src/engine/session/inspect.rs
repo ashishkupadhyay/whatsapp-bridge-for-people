@@ -132,7 +132,7 @@ const SPACE: &[(&str, &str)] = &[
     ("chats: count with_messages", "SELECT printf('%d %d', (SELECT count(*) FROM chat), (SELECT count(DISTINCT chat_id) FROM message))"),
 ];
 
-fn open_copy() -> Store {
+pub(super) fn open_copy() -> Store {
     let folder = PathBuf::from(std::env::var_os(FOLDER).expect("PEOPLE_INSPECT_FOLDER"));
     let database = folder.join("whatsapp_data.db");
     let key = Key::load_or_create(&folder.join("db.key.dpapi"), &[&database], ENTROPY).expect("the key");
@@ -395,6 +395,97 @@ async fn types() {
                 }
             }
             out.push_str(&format!("== business: texts_with_raw {} with_template {with} parts {kinds:?}\n", raws.len()));
+            Ok::<_, StoreError>(out)
+        })
+        .await
+        .expect("read");
+    println!("{report}");
+    store.close().await;
+}
+/// The schema update on a copy of the real store (C4 retest 2): counts before and after, the
+/// integrity check, how long the open with the update takes, and that a second open changes nothing.
+const UPDATE_COUNTS: &str = "SELECT printf('version=%d chats=%d messages=%d reactions=%d calls=%d calls_named_call_dash=%d waiting=%d unread_chats=%d unread_archived=%d max_rev=%d',
+    (SELECT user_version FROM pragma_user_version), (SELECT count(*) FROM chat), (SELECT count(*) FROM message), (SELECT count(*) FROM reaction),
+    (SELECT count(*) FROM message WHERE kind = 16 AND lower(json_extract(details, '$.type')) GLOB 'call_*'),
+    (SELECT count(*) FROM message WHERE kind = 16 AND wa_id LIKE 'call-%'), (SELECT count(*) FROM message WHERE kind = 0),
+    (SELECT count(*) FROM chat WHERE unread > 0 OR marked_unread), (SELECT count(*) FROM chat WHERE folder = 2 AND (unread > 0 OR marked_unread)),
+    (SELECT coalesce(max(rev), 0) FROM message))";
+
+fn update_look(database: &std::path::Path, key: &Key) -> String {
+    let mut c = crate::engine::store::connect(database, key).expect("connect");
+    let counts = rows::<Text, String>(&mut c, UPDATE_COUNTS, &[]).expect("counts");
+    let integrity = rows::<Text, String>(&mut c, "SELECT integrity_check FROM pragma_integrity_check", &[]).expect("integrity");
+    let keys = rows::<Text, String>(&mut c, "SELECT printf('foreign_key_problems=%d', count(*)) FROM pragma_foreign_key_check", &[]).expect("foreign keys");
+    format!("{} integrity={} {}", counts.join(" "), integrity.join(","), keys.join(" "))
+}
+
+#[tokio::test]
+#[ignore = "looks at a copy of the app's store; see the file's comment"]
+async fn schema_update() {
+    let folder = PathBuf::from(std::env::var_os(FOLDER).expect("PEOPLE_INSPECT_FOLDER"));
+    let database = folder.join("whatsapp_data.db");
+    let key = Key::load_or_create(&folder.join("db.key.dpapi"), &[&database], ENTROPY).expect("the key");
+    println!("before: {}", update_look(&database, &key));
+    for open in ["first open (updates)", "second open"] {
+        let started = std::time::Instant::now();
+        let store = Store::open(&database, key.clone()).expect("the store");
+        let opened = started.elapsed();
+        store.close().await;
+        println!("{open}: open {} ms, open and close {} ms", opened.as_millis(), started.elapsed().as_millis());
+        println!("after {open}: {}", update_look(&database, &key));
+    }
+}
+/// C4 retest 3 (25 Dec): whether the phone's call log reached the store and found its calls, and
+/// whether the archived chats the phone counts and People doesn't have notices after the read place.
+const CALLS_AND_NOTICES: &[(&str, &str)] = &[
+    ("call counters by day: day name value", "SELECT printf('day-%d %s %d', day - (SELECT max(day) FROM counter), name, value) FROM counter
+        WHERE name LIKE '%call%' ORDER BY day, name"),
+    ("calls: type has_seconds mine hours_ago id_len", "SELECT printf('%s %d %d %d %d', json_extract(details, '$.type'), json_extract(details, '$.seconds') IS NOT NULL, sender_key = 0,
+        (CAST(unixepoch('subsec') * 1000 AS INTEGER) - ts_ms) / 3600000, length(wa_id)) FROM message
+        WHERE kind = 16 AND lower(json_extract(details, '$.type')) GLOB 'call_*' ORDER BY ts_ms"),
+    ("archived, not counted, with notices after the read place: chats", "SELECT printf('%d', count(*)) FROM chat AS c WHERE c.folder = 2 AND c.unread = 0 AND c.marked_unread = 0
+        AND EXISTS (SELECT 1 FROM message AS m WHERE m.chat_id = c.chat_id AND m.kind = 16 AND (m.ts_ms, m.msg_id) > (c.read_ts_ms, c.read_msg_id))"),
+    ("those notices by type: kind_of_chat type mine count", "SELECT printf('%d %s %d %d', c.kind, json_extract(m.details, '$.type'), m.sender_key = 0, count(*)) FROM chat AS c JOIN message AS m ON m.chat_id = c.chat_id
+        WHERE c.folder = 2 AND c.unread = 0 AND c.marked_unread = 0 AND m.kind = 16 AND (m.ts_ms, m.msg_id) > (c.read_ts_ms, c.read_msg_id)
+        GROUP BY c.kind, json_extract(m.details, '$.type'), m.sender_key = 0 ORDER BY count(*) DESC"),
+    ("archived, not counted, newest is a notice: kind_of_chat type mine count", "SELECT printf('%d %s %d %d', c.kind, json_extract(m.details, '$.type'), m.sender_key = 0, count(*)) FROM chat AS c
+        JOIN message AS m ON m.msg_id = (SELECT n.msg_id FROM message AS n WHERE n.chat_id = c.chat_id AND n.kind <> 0 ORDER BY n.ts_ms DESC, n.msg_id DESC LIMIT 1)
+        WHERE c.folder = 2 AND c.unread = 0 AND c.marked_unread = 0 AND m.kind = 16 GROUP BY c.kind, json_extract(m.details, '$.type'), m.sender_key = 0 ORDER BY count(*) DESC"),
+    ("all chats, counted, with notices after the read place: count", "SELECT printf('%d', count(*)) FROM chat AS c WHERE (c.unread > 0 OR c.marked_unread)
+        AND EXISTS (SELECT 1 FROM message AS m WHERE m.chat_id = c.chat_id AND m.kind = 16 AND (m.ts_ms, m.msg_id) > (c.read_ts_ms, c.read_msg_id))"),
+    ("notice types in the store: type count", "SELECT printf('%s %d', json_extract(details, '$.type'), count(*)) FROM message WHERE kind = 16 GROUP BY json_extract(details, '$.type') ORDER BY count(*) DESC LIMIT 40"),
+    ("what was skipped, all days: name value", "SELECT printf('%s %d', name, sum(value)) FROM counter WHERE name LIKE 'later_%' OR name LIKE 'skipped%' OR name = 'protocol' GROUP BY name ORDER BY name"),
+    ("pins skipped by day: day value", "SELECT printf('day-%d %d', day - (SELECT max(day) FROM counter), value) FROM counter WHERE name = 'later_pin_in_chat' ORDER BY day"),
+    ("archived counted: total", "SELECT printf('%d', count(*)) FROM chat WHERE folder = 2 AND (unread > 0 OR marked_unread)"),
+    ("archived chats by folder: folder kind count", "SELECT printf('%d %d %d', folder, kind, count(*)) FROM chat WHERE archived GROUP BY folder, kind"),
+    ("archived, not counted, anything after the read place: kind mine deleted count", "SELECT printf('%d %d %d %d', m.kind, m.sender_key = 0, m.deleted_for_me, count(DISTINCT c.chat_id)) FROM chat AS c JOIN message AS m ON m.chat_id = c.chat_id
+        WHERE c.archived AND c.unread = 0 AND NOT c.marked_unread AND (m.ts_ms, m.msg_id) > (c.read_ts_ms, c.read_msg_id) GROUP BY m.kind, m.sender_key = 0, m.deleted_for_me"),
+    ("archived, not counted: read place zero, unread_older, history_complete", "SELECT printf('%d %d %d %d', c.read_ts_ms = 0, c.unread_older > 0, c.history_complete, count(*)) FROM chat AS c
+        WHERE c.archived AND c.unread = 0 AND NOT c.marked_unread GROUP BY c.read_ts_ms = 0, c.unread_older > 0, c.history_complete"),
+    ("archived, not counted, newest message by someone else after the newest of mine: count", "SELECT printf('%d', count(*)) FROM chat AS c WHERE c.archived AND c.unread = 0 AND NOT c.marked_unread
+        AND (SELECT max(ts_ms) FROM message WHERE chat_id = c.chat_id AND sender_key <> 0 AND kind NOT IN (0, 16)) > coalesce((SELECT max(ts_ms) FROM message WHERE chat_id = c.chat_id AND sender_key = 0), 0)"),
+    ("archived, counted: unread from history vs counted here: older>0 count", "SELECT printf('%d %d', unread_older > 0, count(*)) FROM chat WHERE archived AND (unread > 0 OR marked_unread) GROUP BY unread_older > 0"),
+    ("archived, not counted, others newer than mine: kind_of_chat, read place set, count", "SELECT printf('%d %d %d', c.kind, c.read_ts_ms > 0, count(*)) FROM chat AS c
+        WHERE c.archived AND c.unread = 0 AND NOT c.marked_unread
+        AND (SELECT max(ts_ms) FROM message WHERE chat_id = c.chat_id AND sender_key <> 0 AND kind NOT IN (0, 16)) > coalesce((SELECT max(ts_ms) FROM message WHERE chat_id = c.chat_id AND sender_key = 0), 0)
+        GROUP BY c.kind, c.read_ts_ms > 0"),
+    ("receipt reads by day: day name value", "SELECT printf('day-%d %s %d', day - (SELECT max(day) FROM counter), name, value) FROM counter WHERE name LIKE '%read%' AND day >= (SELECT max(day) FROM counter) - 2 ORDER BY day, name"),
+];
+
+#[tokio::test]
+#[ignore = "looks at a copy of the app's store; see the file's comment"]
+async fn calls_and_notices() {
+    let store = open_copy();
+    let report = store
+        .read(|c: &mut SqliteConnection| {
+            let mut out = String::new();
+            for (title, sql) in CALLS_AND_NOTICES {
+                out.push_str(&format!("== {title}\n"));
+                match rows::<Text, String>(c, sql, &[]) {
+                    Ok(lines) => lines.iter().for_each(|line| out.push_str(&format!("{line}\n"))),
+                    Err(error) => out.push_str(&format!("(failed: {error:?})\n")),
+                }
+            }
             Ok::<_, StoreError>(out)
         })
         .await

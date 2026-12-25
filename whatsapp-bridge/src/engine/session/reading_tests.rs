@@ -5,6 +5,7 @@ use super::status::{Phase, Status};
 use crate::engine::ingest::tests::{BEN, GROUP, play, start};
 use crate::engine::outbox_tests::{a_group_and_ben, chat_and_places, mark, place};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::timeout;
@@ -16,6 +17,14 @@ struct Phone {
     sent: Mutex<Vec<(String, Option<String>, Vec<String>)>>,
     tries: Mutex<usize>,
     played: Mutex<Vec<(String, Option<String>, Vec<String>)>>,
+    /// The server gives no answer about the user's read receipts.
+    silent: AtomicBool,
+    /// The server's answer: read receipts off.
+    off: AtomicBool,
+    /// The library's copy of the setting, which picks "read" or "read-self" in a chat of two.
+    library_off: AtomicBool,
+    /// For each receipt sent in a chat of two, whether the library would send it as read-self.
+    to_self: Mutex<Vec<bool>>,
 }
 
 #[async_trait]
@@ -29,15 +38,29 @@ impl Sender for Phone {
         if first {
             return Err(NotSent);
         }
+        if sender.is_none() {
+            self.to_self.lock().expect("to self").push(self.library_off.load(Ordering::SeqCst));
+        }
         let ids = ids.iter().map(|&id| id.to_owned()).collect();
         self.sent.lock().expect("sent").push((chat.to_string(), sender.map(Jid::to_string), ids));
         Ok(())
     }
 
     async fn mark_played(&self, chat: &Jid, sender: Option<&Jid>, ids: &[&str]) -> Result<(), NotSent> {
+        if sender.is_none() {
+            self.to_self.lock().expect("to self").push(self.library_off.load(Ordering::SeqCst));
+        }
         let ids = ids.iter().map(|&id| id.to_owned()).collect();
         self.played.lock().expect("played").push((chat.to_string(), sender.map(Jid::to_string), ids));
         Ok(())
+    }
+
+    async fn receipts_off_now(&self) -> Option<bool> {
+        if self.silent.load(Ordering::SeqCst) { None } else { Some(self.off.load(Ordering::SeqCst)) }
+    }
+
+    async fn use_receipts_off(&self, off: bool) -> bool {
+        self.library_off.swap(off, Ordering::SeqCst) != off
     }
 }
 
@@ -118,4 +141,65 @@ async fn a_voice_note_played_here_tells_its_sender_once() {
     assert_eq!(played, [(GROUP.to_owned(), Some(ANA.to_owned()), ids("V1")), (BEN.to_owned(), None, ids("V2"))]);
     let left = ingest.store().read(|c| crate::engine::testing::number(c, "SELECT count(*) FROM outbox"));
     assert_eq!(left.await.expect("read"), 0, "sent, so gone");
+}
+
+/// C4 retest 2 (SEC-PRIV-02): while the user's read receipts are off, nobody else gets a read receipt.
+/// In a chat of two the library sends read-self only if its copy of the setting says off, and it
+/// learns that once per connect; so People asks the server before those receipts go and tells the
+/// library. A change on the phone applies to the next read, without a reconnect. Without an answer
+/// they wait, and groups, which the setting doesn't cover, still go.
+#[tokio::test]
+async fn while_read_receipts_are_off_nobody_else_gets_a_read_receipt() {
+    use crate::engine::ingest::tests::{message, text, voice};
+    let (_folder, ingest) = start("reading-privacy").await;
+    play(&ingest, &a_group_and_ben()).await;
+    let (ben, places) = chat_and_places(&ingest, BEN).await;
+    assert!(mark(&ingest, ben, place(&places, "B2")).await);
+
+    // Off on the phone; the library still thinks on, as after a change while connected.
+    let phone = Phone { tries: Mutex::new(1), ..Phone::default() };
+    phone.off.store(true, Ordering::SeqCst);
+    let (_status, connected) = watch::channel(Status { phase: Phase::Connected, catching_up: 0 });
+    let (stop, stopping) = watch::channel(false);
+    let held = || {
+        let ingest = &ingest;
+        async move { ingest.store().read(|c| crate::engine::testing::number(c, "SELECT count(*) FROM outbox WHERE attempts > 0")).await.expect("read") }
+    };
+    let steps = async {
+        timeout(Duration::from_secs(10), phone.wait_for(1)).await.expect("Ben's went");
+        // Turned on on the phone while connected: the next read uses it.
+        phone.off.store(false, Ordering::SeqCst);
+        play(&ingest, &[message(BEN, BEN, "B3", 22, text("again"))]).await;
+        let (_, places) = chat_and_places(&ingest, BEN).await;
+        assert!(mark(&ingest, ben, place(&places, "B3")).await);
+        timeout(Duration::from_secs(10), phone.wait_for(2)).await.expect("the second went");
+        // Off again, and now the server doesn't answer: Ben's waits; the group's goes.
+        phone.off.store(true, Ordering::SeqCst);
+        phone.silent.store(true, Ordering::SeqCst);
+        play(&ingest, &[message(BEN, BEN, "B4", 23, text("later")), message(BEN, BEN, "V1", 24, voice())]).await;
+        let (_, places) = chat_and_places(&ingest, BEN).await;
+        assert!(mark(&ingest, ben, place(&places, "V1")).await);
+        let voice_note = ingest.store().read(|c| crate::engine::store::sql::row!(c, diesel::sql_types::BigInt, "SELECT msg_id FROM message WHERE wa_id = 'V1'"));
+        let voice_note = voice_note.await.expect("read").expect("one");
+        assert!(ingest.write(move |b| crate::engine::outbox::mark_played(b, voice_note)).await.expect("written"));
+        let (group, places) = chat_and_places(&ingest, GROUP).await;
+        assert!(mark(&ingest, group, place(&places, "G5")).await);
+        timeout(Duration::from_secs(10), phone.wait_for(3)).await.expect("the group's went");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while held().await < 2 {
+            assert!(std::time::Instant::now() < deadline, "Ben's read and played wait");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        stop.send_replace(true);
+    };
+    timeout(Duration::from_secs(30), async { tokio::join!(keep_sending(&ingest, &phone, connected, stopping), steps) })
+        .await
+        .expect("ends");
+
+    let sent = phone.sent.into_inner().expect("sent");
+    // Ben's two reads, then the group's, one per sender: nothing of Ben's while the server was silent.
+    let chats: Vec<&str> = sent.iter().map(|(chat, _, _)| chat.as_str()).collect();
+    assert_eq!(chats, [BEN, BEN, GROUP, GROUP], "{sent:?}");
+    assert!(phone.played.into_inner().expect("played").is_empty(), "the played receipt waits too");
+    assert_eq!(phone.to_self.into_inner().expect("to self"), [true, false], "read-self while off, read once on");
 }
