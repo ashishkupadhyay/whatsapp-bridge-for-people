@@ -240,7 +240,7 @@ fn rows_of_notice() -> Value {
         let page = ingest.store().read(|c| {
             let chat = crate::engine::testing::number(c, "SELECT chat_id FROM chat WHERE kind = 1")?;
             let page = crate::engine::query::messages::page(c, chat, crate::engine::query::messages::Part::Newest, 10)?;
-            let named = crate::engine::query::messages::notice_people(c, &page.messages)?;
+            let named = crate::engine::query::mentions::named(c, &page.messages)?;
             Ok(message_rows::page(0, &page, &named))
         });
         let page: Value = serde_json::from_str(&page.await.expect("read")).expect("JSON");
@@ -265,4 +265,52 @@ fn the_status_says_what_the_app_shows() {
     assert_eq!((&removed["logoutCode"], &removed["onConnect"], &removed["deviceRemoved"]), (&516.into(), &false.into(), &true.into()));
     let rev: Value = serde_json::from_str(&rows::committed(7)).expect("JSON");
     assert_eq!((&rev["type"], &rev["rev"]), (&"engineRev".into(), &7.into()));
+}
+
+/// C4 item 5: a group message's mention names the person and their chat; a number in its words that
+/// the core has a chat with comes with that chat, one it doesn't know doesn't; "@all" says so in its
+/// details. Made-up people and reserved numbers (SEC-REL-03).
+#[test]
+fn mentions_and_known_numbers_go_with_a_message() {
+    use whatsapp_rust::buffa::MessageField;
+    use whatsapp_rust::waproto::whatsapp as wa;
+    const CARL: &str = "4930123456@s.whatsapp.net";
+    const GROUP: &str = "120363000000000001@g.us";
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+    let row = runtime.block_on(async {
+        let (_folder, ingest) = crate::engine::ingest::tests::start("ffi-mentions").await;
+        let words = "@492222 and @all: call +49 30 123456 or +49 30 999999";
+        let mentioning = wa::Message {
+            extended_text_message: MessageField::some(wa::message::ExtendedTextMessage {
+                text: Some(words.into()),
+                context_info: MessageField::some(wa::ContextInfo {
+                    mentioned_jid: vec![BEN.into()],
+                    non_jid_mentions: Some(1),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        play(&ingest, &[contact(BEN, "Ben Ito", None), message(BEN, BEN, "B1", 5, text("hi")), message(CARL, CARL, "C1", 6, text("hello"))]).await;
+        play(&ingest, &[message(GROUP, ANA, "G1", 10, mentioning)]).await;
+        let page = ingest.store().read(|c| {
+            let chat = crate::engine::testing::number(c, "SELECT chat_id FROM chat WHERE kind = 1")?;
+            let page = crate::engine::query::messages::page(c, chat, crate::engine::query::messages::Part::Newest, 10)?;
+            let named = crate::engine::query::mentions::named(c, &page.messages)?;
+            let ben = crate::engine::testing::number(c, "SELECT c.chat_id FROM chat AS c JOIN person AS p ON p.person_id = c.person_id WHERE p.pn = '492222@s.whatsapp.net'")?;
+            let carl = crate::engine::testing::number(c, "SELECT c.chat_id FROM chat AS c JOIN person AS p ON p.person_id = c.person_id WHERE p.pn = '4930123456@s.whatsapp.net'")?;
+            Ok((message_rows::page(0, &page, &named), ben, carl))
+        });
+        page.await.expect("read")
+    });
+    let (page, ben, carl) = row;
+    let page: Value = serde_json::from_str(&page).expect("JSON");
+    let message = &page["messages"][0];
+    assert_eq!(message["mentioned"]["492222"]["person"]["name"], "Ben Ito", "{message}");
+    assert_eq!(message["mentioned"]["492222"]["chat"], ben);
+    assert_eq!(message["numbers"]["4930123456"], carl);
+    assert!(message["numbers"].get("4930999999").is_none(), "not a number the core knows");
+    assert_eq!(message["details"]["everyone"], true);
+    assert_eq!(message["details"]["mentions"][0], BEN);
 }

@@ -106,7 +106,80 @@ pub(crate) fn answered(b: &mut Batch, group: &str, answer: Option<&GroupMetadata
         let ids = Ids::of([Some(&member.jid), member.phone_number.as_ref(), member.lid.as_ref()].into_iter().flatten());
         name_from_server(b, &ids, name)?;
     }
+    who_did_it(b, chat, answer)?;
     b.touch(chat);
+    Ok(())
+}
+
+/// Within this of the time the server gives, a notice from the history is the change it names.
+const SAME_CHANGE_S: i64 = 5;
+
+// `chat.notices_ask` (schema 11): 1 the group has old "Someone" notices the server may name, asked
+// about when the user opens it; 2 asked.
+const NOTICES_DUE: i64 = 1;
+const NOTICES_ASKED: i64 = 2;
+
+/// Group `chat`'s JID when its old notices are still to be asked about (`session::notices`).
+pub(crate) fn notices_due(c: &mut SqliteConnection, chat: i64) -> Result<Option<String>, StoreError> {
+    row!(c, Text, "SELECT jid FROM chat WHERE chat_id = ? AND kind = 1 AND notices_ask = ? AND jid IS NOT NULL", chat, NOTICES_DUE)
+}
+
+/// The server's answer for group `chat`, asked for its old notices. `None`: the user isn't in it any
+/// more, so there is nothing to learn. Either way it isn't asked again.
+pub(crate) fn notices_answered(b: &mut Batch, chat: i64, answer: Option<&GroupMetadata>) -> Result<(), StoreError> {
+    b.count("notices_asked");
+    match answer {
+        Some(answer) => who_did_it(b, chat, answer),
+        None => {
+            sql!(b.c, "UPDATE chat SET notices_ask = ? WHERE chat_id = ?", NOTICES_ASKED, chat)?;
+            Ok(())
+        }
+    }
+}
+
+/// Old group notices that read "Someone …" (UX-CHAT-68) get their person from what the server says
+/// about the group: who made it, and who set the name and the description now in use, at the time
+/// it gives. Older renames and every other change stay "Someone", since the server keeps only the
+/// newest. Any answer about the group does it: the member list's, or the ask when the user opens it.
+fn who_did_it(b: &mut Batch, chat: i64, answer: &GroupMetadata) -> Result<(), StoreError> {
+    let changes = [
+        ("GROUP_CREATE", answer.creator.as_ref(), answer.creator_pn.as_ref(), None),
+        ("GROUP_CHANGE_SUBJECT", answer.subject_owner.as_ref(), answer.subject_owner_pn.as_ref(), Some(answer.subject_time)),
+        ("GROUP_CHANGE_DESCRIPTION", answer.description_owner.as_ref(), answer.description_owner_pn.as_ref(), Some(answer.description_time)),
+    ];
+    for (kind, jid, pn, time) in changes {
+        let ids = Ids::of([jid, pn].into_iter().flatten());
+        // A change whose time the server should give but doesn't can't be matched to a notice.
+        let at_s = match time {
+            Some(Some(at)) => i64::try_from(at).unwrap_or(i64::MAX),
+            Some(None) => continue,
+            None => -1,
+        };
+        let Some(person) = identity::person(b, &ids)? else { continue };
+        let fixed = sql!(
+            b.c,
+            "UPDATE message SET sender_key = ?, details = json_remove(details, '$.by'), rev = ?
+             WHERE chat_id = ? AND kind = ? AND sender_key = 0 AND json_valid(details)
+               AND json_extract(details, '$.by') = 'unknown' AND json_extract(details, '$.type') = ?
+               AND (? < 0 OR abs(ts_ms / 1000 - ?) <= ?)
+               AND (? = 0 OR NOT EXISTS (SELECT 1 FROM message AS o WHERE o.chat_id = message.chat_id AND o.sender_key = ? AND o.wa_id = message.wa_id))",
+            person,
+            b.rev,
+            chat,
+            Kind::System as i64,
+            kind,
+            at_s,
+            at_s,
+            SAME_CHANGE_S,
+            person,
+            person,
+        )?;
+        if fixed > 0 {
+            b.count("notices_named_by_the_server");
+            b.touch(chat);
+        }
+    }
+    sql!(b.c, "UPDATE chat SET notices_ask = ? WHERE chat_id = ? AND notices_ask = ?", NOTICES_ASKED, chat, NOTICES_DUE)?;
     Ok(())
 }
 

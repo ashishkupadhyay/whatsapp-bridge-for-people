@@ -262,6 +262,12 @@ fn set(b: &mut Batch, jid: &Jid, action: Action, update: &str, value: i64, at: i
     Ok(Some(chat))
 }
 
+/// The user read `chat` on this PC after it was marked unread: People tells the phone, and a change
+/// from the phone made before now no longer applies. A later one does: People follows the phone.
+pub(crate) fn read_here(b: &mut Batch, chat: i64) -> Result<(), StoreError> {
+    is_newest(b, Action::Read, chat, b.now_ms).map(|_| ())
+}
+
 fn is_newest(b: &mut Batch, action: Action, id: i64, at: i64) -> Result<bool, StoreError> {
     let applied = sql!(
         b.c,

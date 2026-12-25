@@ -262,6 +262,8 @@ pub(crate) struct Opening {
     /// Read up to here: the "unread messages" line goes after it.
     pub(crate) read: Place,
     pub(crate) unread: i64,
+    /// Marked unread, on the phone or here: opening it reads it (C4).
+    pub(crate) marked: bool,
     /// A group's members, for its header: saved names first, the user last ("Ana, Ben, You", as on the phone).
     pub(crate) members: Vec<Person>,
     /// The chat became part of this one.
@@ -272,11 +274,11 @@ pub(crate) struct Opening {
 const HEADER_MEMBERS: i64 = 60;
 
 pub(crate) fn opening(c: &mut SqliteConnection, chat: i64) -> Result<Option<Opening>, StoreError> {
-    let Some((ts_ms, id, unread)) =
-        row!(c, (BigInt, BigInt, BigInt), "SELECT read_ts_ms, read_msg_id, unread FROM chat WHERE chat_id = ?", chat)?
+    let Some((ts_ms, id, unread, marked)): Option<(i64, i64, i64, i64)> =
+        row!(c, (BigInt, BigInt, BigInt, BigInt), "SELECT read_ts_ms, read_msg_id, unread, marked_unread FROM chat WHERE chat_id = ?", chat)?
     else {
         let moved_to = row!(c, BigInt, "SELECT into_id FROM merged_chat WHERE chat_id = ?", chat)?;
-        return Ok(moved_to.map(|into| Opening { read: Place { ts_ms: 0, id: 0 }, unread: 0, members: Vec::new(), moved_to: Some(into) }));
+        return Ok(moved_to.map(|into| Opening { read: Place { ts_ms: 0, id: 0 }, unread: 0, marked: false, members: Vec::new(), moved_to: Some(into) }));
     };
     let members = rows::<PersonColumns, Person>(
         c,
@@ -288,37 +290,11 @@ pub(crate) fn opening(c: &mut SqliteConnection, chat: i64) -> Result<Option<Open
         ),
         &[chat.into(), HEADER_MEMBERS.into()],
     )?;
-    Ok(Some(Opening { read: Place { ts_ms, id }, unread, members, moved_to: None }))
+    Ok(Some(Opening { read: Place { ts_ms, id }, unread, marked: marked != 0, members, moved_to: None }))
 }
 
 /// `ingest::content::Kind::System`: a notice, such as "Ana added Ben".
-const NOTICE: i64 = 16;
-
-/// The people that the notices among `messages` name, by the ID they name them with.
-pub(crate) fn notice_people(c: &mut SqliteConnection, messages: &[Message]) -> Result<HashMap<String, Person>, StoreError> {
-    let named: Vec<String> = messages
-        .iter()
-        .filter(|message| message.row.kind == NOTICE)
-        .filter_map(|message| serde_json::from_str::<serde_json::Value>(message.row.details.as_deref()?).ok())
-        .filter_map(|details| details.get("values")?.as_array().cloned())
-        .flatten()
-        .filter_map(|value| value.as_str().filter(|text| text.contains('@')).map(str::to_owned))
-        .collect();
-    if named.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let list = serde_json::to_string(&named).unwrap_or_default();
-    let found = rows::<(Text, PersonColumns), (String, Person)>(
-        c,
-        &format!(
-            "SELECT j.jid, {} FROM person_jid AS j JOIN person AS p ON p.person_id = j.person_id
-             WHERE j.jid IN (SELECT value FROM json_each(?))",
-            person("p.person_id", "p"),
-        ),
-        &[list.as_str().into()],
-    )?;
-    Ok(found.into_iter().collect())
-}
+pub(super) const NOTICE: i64 = 16;
 
 /// The message a quote, a notification or a search result points to.
 pub(crate) fn by_key(

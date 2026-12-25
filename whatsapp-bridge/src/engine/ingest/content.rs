@@ -263,7 +263,7 @@ fn body_is_view_once(message: &wa::Message) -> bool {
 /// The part that shows as a message. `None` if there isn't one, only keys or other parts the
 /// library has used already.
 fn body(message: &wa::Message) -> Option<Body<'_>> {
-    let (mut body, context) = media(message).or_else(|| words(message)).or_else(|| business(message)).or_else(|| ai_reply(message)).or_else(|| {
+    let (mut body, context) = media(message).or_else(|| words(message)).or_else(|| business(message)).or_else(|| ai_reply(message)).or_else(|| history_shared(message)).or_else(|| {
         let raw = message.encode_to_vec();
         let fields = field_numbers(&raw)?;
         let known = Body { raw: (raw.len() <= MAX_RAW).then_some(raw), ..Body::of(Kind::Unsupported) };
@@ -274,8 +274,33 @@ fn body(message: &wa::Message) -> Option<Body<'_>> {
             body.forwarded = context.forwarding_score.unwrap_or_default().max(1);
         }
         body.quote = quote(context);
+        body.details = with_mentions(body.details.take(), context);
     }
     Some(body)
+}
+
+/// Who the words mention (`mentions`, their IDs) and whether they mention everyone (`everyone`, the
+/// "@all" the phone highlights; plan-09 C4 item 5), beside the other details. Details that aren't an
+/// object, a contact card's, have no words to mention anyone in.
+fn with_mentions(details: Option<String>, context: &wa::ContextInfo) -> Option<String> {
+    let mentions: Vec<&str> =
+        context.mentioned_jid.iter().map(String::as_str).filter(|jid| jid.len() <= 128 && jid.contains('@')).take(MAX_LIST).collect();
+    let everyone = context.non_jid_mentions.unwrap_or_default() > 0;
+    if mentions.is_empty() && !everyone {
+        return details;
+    }
+    let mut all = match details.as_deref().map(serde_json::from_str::<Value>) {
+        None => json!({}),
+        Some(Ok(value)) if value.is_object() => value,
+        Some(_) => return details,
+    };
+    if !mentions.is_empty() {
+        all["mentions"] = json!(mentions);
+    }
+    if everyone {
+        all["everyone"] = json!(true);
+    }
+    Some(all.to_string())
 }
 
 type Found<'a> = Option<(Body<'a>, Option<&'a wa::ContextInfo>)>;
@@ -473,6 +498,15 @@ fn business(message: &wa::Message) -> Found<'_> {
 }
 
 /// A Meta AI reply (plan-09 C4, item 7): its parts as one text.
+/// A group's notice that recent messages were shared with new members (`messageHistoryNotice`; 65 in
+/// the C4 store copy, plan-09 C4): its sender shared them. The app words it ("EngineNotice_history_shared").
+fn history_shared(message: &wa::Message) -> Found<'_> {
+    let m = message.message_history_notice.as_option()?;
+    let count = m.message_history_metadata.as_option().and_then(|metadata| metadata.message_count).filter(|&count| count > 0);
+    let body = Body::of(Kind::System).with_details(json!({ "type": "history_shared", "values": [], "count": count }));
+    Some((body, m.context_info.as_option()))
+}
+
 fn ai_reply(message: &wa::Message) -> Found<'_> {
     let m = message.rich_response_message.as_option()?;
     let text = super::rich::reply(m, MAX_TEXT)?;

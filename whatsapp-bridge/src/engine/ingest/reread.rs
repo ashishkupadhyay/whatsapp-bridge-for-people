@@ -27,6 +27,15 @@ pub(super) fn texts(b: &mut Batch) -> Result<usize, StoreError> {
     for (id, chat, raw) in stored {
         let Ok(message) = wa::Message::decode_from_slice(&raw) else { continue };
         let Content::Message(body) = read(&message) else { continue };
+        if body.kind == Kind::System && body.details.is_some() {
+            // A notice this version words, such as recent messages shared with new members.
+            sql!(b.c, "UPDATE message SET kind = ?, text = NULL, details = ?, rev = ? WHERE msg_id = ? AND kind = ?",
+                Kind::System as i64, body.details.as_deref(), b.rev, id, Kind::Unsupported as i64)?;
+            b.touch(chat);
+            b.count("read_again_as_notice");
+            changed += 1;
+            continue;
+        }
         if body.kind != Kind::Text || body.text.is_none() {
             continue;
         }
@@ -96,5 +105,32 @@ mod tests {
         // An edit with words this version reads makes it a text too (a Meta AI reply edited to the whole answer).
         play(&ingest, &[message(ANA, ANA, "E1", 120, edit("R2", "the whole answer"))]).await;
         assert_eq!(one(&ingest, "SELECT count(*) FROM message WHERE wa_id = 'R2' AND kind = 1 AND text = 'the whole answer'").await, 1);
+    }
+
+    /// C4: the group notice that recent messages were shared with new members, stored as "can't be
+    /// shown" by an older version, becomes a notice with its count.
+    #[tokio::test]
+    async fn a_shared_history_notice_becomes_a_notice() {
+        let (_folder, ingest) = start("reread-notice").await;
+        play(&ingest, &[message(ANA, ANA, "H1", 100, text("placeholder"))]).await;
+        let notice = wa::Message {
+            message_history_notice: MessageField::some(wa::message::MessageHistoryNotice {
+                message_history_metadata: MessageField::some(wa::message::MessageHistoryMetadata { message_count: Some(12), ..Default::default() }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let raw = notice.encode_to_vec();
+        ingest
+            .write(move |b| {
+                sql!(b.c, "UPDATE message SET kind = 17, text = NULL, details = '{\"fields\":[102]}', raw = ? WHERE wa_id = 'H1'", Some(raw.as_slice()))?;
+                Ok(())
+            })
+            .await
+            .expect("stored");
+        assert_eq!(ingest.write(super::texts).await.expect("read again"), 1);
+        let found = "SELECT count(*) FROM message WHERE wa_id = 'H1' AND kind = 16 AND text IS NULL
+                     AND json_extract(details, '$.type') = 'history_shared' AND json_extract(details, '$.count') = 12";
+        assert_eq!(one(&ingest, found).await, 1);
     }
 }

@@ -27,15 +27,22 @@ struct Range {
     from: (i64, i64),
     /// Read up to here, this one too.
     to: (i64, i64),
+    /// The phone is told the chat was read (C4, Ashish's yes of 25 Dec): it was marked unread, or
+    /// its count came from the phone's history, which receipts don't always clear.
+    #[serde(default)]
+    sync: bool,
+    /// The chat counted unread when it was read here: if no receipt can go, the phone is told instead.
+    #[serde(default)]
+    counted: bool,
 }
 
 /// The user read `chat` up to `to` on this PC: the counts change at once, and the receipts wait in
 /// the outbox. `false`: it was read that far already.
 pub(crate) fn mark_read(b: &mut Batch, chat: i64, to: Place) -> Result<bool, StoreError> {
-    let Some((ts_ms, msg_id, older, marked)): Option<(i64, i64, i64, i64)> = row!(
+    let Some((ts_ms, msg_id, older, marked, unread)): Option<(i64, i64, i64, i64, i64)> = row!(
         b.c,
-        (BigInt, BigInt, BigInt, BigInt),
-        "SELECT read_ts_ms, read_msg_id, unread_older, marked_unread FROM chat WHERE chat_id = ?",
+        (BigInt, BigInt, BigInt, BigInt, BigInt),
+        "SELECT read_ts_ms, read_msg_id, unread_older, marked_unread, unread FROM chat WHERE chat_id = ?",
         chat,
     )?
     else {
@@ -55,7 +62,13 @@ pub(crate) fn mark_read(b: &mut Batch, chat: i64, to: Place) -> Result<bool, Sto
     let waiting = waiting.and_then(|payload| serde_json::from_slice::<Range>(&payload).ok());
     let from = waiting.map_or(start, |range| range.from.min(start));
     let to = (to.ts_ms, to.id).max((ts_ms, msg_id)).max(waiting.map_or((0, 0), |range| range.to));
-    let payload = serde_json::to_vec(&Range { from, to }).unwrap_or_default();
+    let sync = marked != 0 || older > 0 || waiting.is_some_and(|range| range.sync);
+    let counted = unread > 0 || waiting.is_some_and(|range| range.counted);
+    if marked != 0 {
+        // Read here after the phone marked it unread: an older change from the phone, coming late, loses.
+        super::ingest::app_state::read_here(b, chat)?;
+    }
+    let payload = serde_json::to_vec(&Range { from, to, sync, counted }).unwrap_or_default();
     sql!(
         b.c,
         "INSERT INTO outbox (wa_id, chat_id, kind, payload, created_ms) VALUES (?, ?, ?, ?, ?)
@@ -96,26 +109,41 @@ pub(crate) struct Reads {
     pub(crate) group: bool,
     /// In a group, per sender; in a chat of two, one entry without a sender.
     pub(crate) messages: Vec<(Option<String>, Vec<String>)>,
+    /// Tell the phone the chat was read, as well as or instead of the receipts.
+    pub(crate) tell_phone: Option<ChatRead>,
+    /// Tries that failed before.
+    pub(crate) attempts: i64,
+}
+
+/// "Read" for the phone's chat list, an app-state change that only the user's own devices get.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ChatRead {
+    /// The group's ID; for a chat of two its LID and its phone number ID, as the phone may keep either
+    /// (old bridge, pitfalls §4).
+    pub(crate) chats: Vec<String>,
+    /// Read up to the message of this time, in seconds: a range the phone takes (pitfalls §4).
+    pub(crate) last_s: i64,
 }
 
 /// The read receipts that are due now, the oldest first.
 pub(crate) fn due_reads(c: &mut SqliteConnection, now_ms: i64) -> Result<Vec<Reads>, StoreError> {
-    let waiting = rows::<(BigInt, BigInt, Binary), (i64, i64, Vec<u8>)>(
+    let waiting = rows::<(BigInt, BigInt, Binary, BigInt), (i64, i64, Vec<u8>, i64)>(
         c,
-        "SELECT outbox_id, chat_id, payload FROM outbox WHERE kind = ? AND next_attempt_ms <= ? ORDER BY outbox_id",
+        "SELECT outbox_id, chat_id, payload, attempts FROM outbox WHERE kind = ? AND next_attempt_ms <= ? ORDER BY outbox_id",
         &[READ.into(), now_ms.into()],
     )?;
     let mut due = Vec::new();
-    for (outbox_id, chat, payload) in waiting {
+    for (outbox_id, chat, payload, attempts) in waiting {
         let Ok(range) = serde_json::from_slice::<Range>(&payload) else { continue };
-        let found: Option<(i64, Option<String>)> = row!(
+        let found: Option<(i64, Option<String>, Option<String>, Option<String>)> = row!(
             c,
-            (BigInt, Nullable<Text>),
-            "SELECT c.kind, coalesce(c.jid, p.lid, p.pn) FROM chat AS c LEFT JOIN person AS p ON p.person_id = c.person_id
+            (BigInt, Nullable<Text>, Nullable<Text>, Nullable<Text>),
+            "SELECT c.kind, c.jid, p.lid, p.pn FROM chat AS c LEFT JOIN person AS p ON p.person_id = c.person_id
              WHERE c.chat_id = ?",
             chat,
         )?;
-        let Some((kind, Some(jid))) = found else { continue };
+        let Some((kind, own, lid, pn)) = found else { continue };
+        let Some(jid) = own.clone().or_else(|| lid.clone()).or_else(|| pn.clone()) else { continue };
         let read = rows::<(Text, Nullable<Text>), (String, Option<String>)>(
             c,
             "SELECT m.wa_id, coalesce(p.lid, p.pn) FROM message AS m LEFT JOIN person AS p ON p.person_id = m.sender_key
@@ -132,7 +160,17 @@ pub(crate) fn due_reads(c: &mut SqliteConnection, now_ms: i64) -> Result<Vec<Rea
                 None => messages.push((sender, vec![wa_id])),
             }
         }
-        due.push(Reads { outbox_id, chat: jid, group: kind != 0, messages });
+        // Nothing else would clear it: marked unread, a count from history, or no receipt to send.
+        let tell = range.sync || range.counted && messages.is_empty();
+        let tell_phone = tell.then(|| {
+            let mut chats: Vec<String> = if kind == 0 { [lid, pn].into_iter().flatten().collect() } else { Vec::new() };
+            if chats.is_empty() {
+                chats.push(jid.clone());
+            }
+            let last_s = if range.to.0 > 0 { range.to.0 / 1000 } else { now_ms / 1000 };
+            ChatRead { chats, last_s }
+        });
+        due.push(Reads { outbox_id, chat: jid, group: kind != 0, messages, tell_phone, attempts });
     }
     Ok(due)
 }

@@ -2,16 +2,12 @@
 //! `People.Core/Engine/MessageRows.cs` reads it; keep the two in step.
 
 use super::rows::person;
-use crate::engine::query::Person;
+use crate::engine::query::mentions::{self, Named};
 use crate::engine::query::messages::{Changes, Media, Message, Opening, Page, Place, Preview, Quote, Reaction};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::path::Path;
-
-/// The people that notices name, by the ID they name them with.
-pub(super) type Named = HashMap<String, Person>;
 
 fn place(place: Place) -> Value {
     json!({ "tsMs": place.ts_ms, "id": place.id })
@@ -56,8 +52,21 @@ fn message(message: &Message, named: &Named) -> Value {
     }
     // For a notice, the people among its values, in their order; null for a value that isn't one.
     let people = details.as_ref().and_then(|details| details.get("values")?.as_array()).map(|values| {
-        values.iter().map(|value| value.as_str().and_then(|id| named.get(id)).map(person)).collect::<Vec<_>>()
+        values.iter().map(|value| value.as_str().and_then(|id| named.people.get(id)).map(person)).collect::<Vec<_>>()
     });
+    let words = || [row.text.as_deref(), row.caption.as_deref()].into_iter().flatten();
+    // The words' mentions the core knows, by their digits, with the person's chat (C4 item 5).
+    let mut mentioned = serde_json::Map::new();
+    for digits in words().flat_map(mentions::mentions) {
+        if let Some((who, chat)) = named.mentioned(digits) {
+            mentioned.insert(digits.to_owned(), json!({ "person": person(who), "chat": chat }));
+        }
+    }
+    // The numbers in the words that have a chat here, by their digits as written.
+    let numbers: serde_json::Map<String, Value> = words()
+        .flat_map(mentions::phone_numbers)
+        .filter_map(|(digits, _)| named.numbers.get(&digits).map(|&chat| (digits, json!(chat))))
+        .collect();
     json!({
         "id": row.id,
         "waId": row.wa_id,
@@ -67,7 +76,9 @@ fn message(message: &Message, named: &Named) -> Value {
         "text": row.text,
         "caption": row.caption,
         "details": details,
-        "named": people.filter(|_| !named.is_empty()),
+        "named": people.filter(|_| !named.people.is_empty()),
+        "mentioned": (!mentioned.is_empty()).then_some(Value::Object(mentioned)),
+        "numbers": (!numbers.is_empty()).then_some(Value::Object(numbers)),
         "forwarded": row.forwarded,
         "ack": row.ack,
         "sendError": row.send_error,
@@ -94,6 +105,7 @@ pub(super) fn opened(rev: i64, opening: &Opening, page: &Page, named: &Named) ->
         "rev": rev,
         "read": place(opening.read),
         "unread": opening.unread,
+        "markedUnread": opening.marked,
         "members": opening.members.iter().map(person).collect::<Vec<_>>(),
         "movedTo": opening.moved_to,
         "messages": messages(&page.messages, named),

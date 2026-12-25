@@ -8,6 +8,7 @@ mod inspect;
 #[cfg(test)]
 mod inspect_pii;
 mod network;
+mod notices;
 mod privacy;
 #[cfg(test)]
 mod privacy_tests;
@@ -104,6 +105,8 @@ pub(crate) struct Session {
     /// Received files (stage C3a).
     media: Arc<Downloads>,
     pictures: Arc<Pictures>,
+    /// Who did old group changes, asked when such a group is opened.
+    notices: notices::Notices,
     /// Puts what the library brings into the store.
     storing: Task,
     /// Reconnecting, and asking for what is missing.
@@ -173,7 +176,8 @@ impl Session {
         helping.running.spawn(async move { ringing::settle(&to, connected, stop).await });
         let media = Arc::new(Downloads::new(ingest.clone(), Box::new(Arc::downgrade(&bot.client())), FOLDER_LIMIT));
         let pictures = Arc::new(Pictures::new(ingest.clone(), Box::new(Arc::downgrade(&bot.client())), Some(status.clone())));
-        Ok(Self { store, ingest, bot: bot.spawn(), status, connection, signals, media, pictures, storing, helping })
+        let notices = notices::Notices::new(ingest.clone(), Arc::downgrade(&bot.client()), status.clone());
+        Ok(Self { store, ingest, bot: bot.spawn(), status, connection, signals, media, pictures, notices, storing, helping })
     }
 
     pub(crate) fn status(&self) -> watch::Receiver<Status> {
@@ -240,6 +244,11 @@ impl Session {
     pub(crate) fn frame_kept(&self, id: i64, bytes: i64, folder: PathBuf) -> impl Future<Output = Result<bool, std::ffi::c_int>> + Send + 'static {
         let media = self.media.clone();
         async move { media.frame_kept(id, bytes, folder).await }
+    }
+
+    /// The user opened chat `chat`: a group with old "Someone" notices is asked about, once (UX-CHAT-68).
+    pub(crate) fn chat_opened(&self, chat: i64) -> impl Future<Output = ()> + Send + 'static {
+        self.notices.opened(chat)
     }
 
     /// Chat `chat`'s profile photo in the avatars folder `folder`, asked for when due (C3b).

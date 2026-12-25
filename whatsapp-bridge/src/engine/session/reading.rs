@@ -6,6 +6,11 @@
 //! the library itself learns it once per connect only (C4 retest 2). Without an answer they wait;
 //! nothing is guessed. Groups always get "read", as on the phone, where the setting doesn't cover
 //! them. No polling: it looks when something was stored or a retry is due.
+//!
+//! When receipts can't clear the phone's count (the chat was marked unread, its count came from the
+//! phone's history, or there is no receipt to send), People also marks the chat read in the phone's
+//! chat list, as WhatsApp Web does (C4, Ashish's yes of 25 Dec). That change goes only to the user's
+//! own devices: it tells nobody else anything, whatever the read receipt setting.
 
 use super::privacy::learned;
 use super::status::{Phase, Status};
@@ -18,6 +23,8 @@ use whatsapp_rust::{Client, Jid, async_trait};
 
 /// The longest wait without a look, in case the clock jumped.
 const LONGEST: Duration = Duration::from_secs(15 * 60);
+/// Tries for marking a chat read on the phone before the receipts go without it.
+const TELL_PHONE_TRIES: i64 = 5;
 /// Things are stored in bursts; one look after them is enough. Short: the phone should clear the
 /// chat's count soon after it was read here.
 const AFTER_WRITES: Duration = Duration::from_millis(300);
@@ -28,6 +35,9 @@ pub(super) trait Sender: Send + Sync {
     async fn mark_read(&self, chat: &Jid, sender: Option<&Jid>, ids: &[&str]) -> Result<(), NotSent>;
 
     async fn mark_played(&self, chat: &Jid, sender: Option<&Jid>, ids: &[&str]) -> Result<(), NotSent>;
+
+    /// Marks `chat` read in the user's chat lists, up to the message of `last_s` (seconds).
+    async fn mark_chat_read(&self, chat: &Jid, last_s: i64) -> Result<(), NotSent>;
 
     /// Whether the user's read receipts are off, asked of WhatsApp's server now. `None`: no answer.
     async fn receipts_off_now(&self) -> Option<bool>;
@@ -46,6 +56,12 @@ impl Sender for Client {
 
     async fn mark_played(&self, chat: &Jid, sender: Option<&Jid>, ids: &[&str]) -> Result<(), NotSent> {
         Client::mark_as_played(self, chat, sender, ids).await.map_err(|_| NotSent)
+    }
+
+    async fn mark_chat_read(&self, chat: &Jid, last_s: i64) -> Result<(), NotSent> {
+        // Without a range the phone ignores it (pitfalls §4).
+        let range = whatsapp_rust::features::message_range(last_s, None, Vec::new());
+        self.chat_actions().mark_chat_as_read(chat, true, Some(range)).await.map_err(|_| NotSent)
     }
 
     async fn receipts_off_now(&self) -> Option<bool> {
@@ -109,7 +125,7 @@ pub(super) async fn keep_sending(
                 let _ = note(ingest, reads.outbox_id, false).await;
                 continue;
             }
-            let went = send(sender, &reads).await;
+            let went = send(sender, &reads).await && tell_phone(sender, &reads).await;
             if went {
                 let count: usize = reads.messages.iter().map(|(_, ids)| ids.len()).sum();
                 let kind = if reads.group { "group" } else { "chat of two" };
@@ -196,6 +212,28 @@ async fn send_played(sender: &impl Sender, played: &outbox::Played) -> Played {
         None => None,
     };
     if sender.mark_played(&chat, who.as_ref(), &[played.wa_id.as_str()]).await.is_ok() { Played::Went } else { Played::Failed }
+}
+
+/// Marks the chat read on the phone, when receipts wouldn't clear it. `false`: try again later; after
+/// a few tries the receipts go without it, so that they don't wait for ever.
+async fn tell_phone(sender: &impl Sender, reads: &Reads) -> bool {
+    let Some(read) = &reads.tell_phone else { return true };
+    let kind = if reads.group { "group" } else { "chat of two" };
+    let mut told = 0;
+    for chat in &read.chats {
+        let Ok(chat) = chat.parse::<Jid>() else { continue };
+        if sender.mark_chat_read(&chat, read.last_s).await.is_ok() {
+            told += 1;
+        } else if reads.attempts + 1 < TELL_PHONE_TRIES {
+            receipt_log(&format!("marking a {kind} read on the phone didn't go; it is tried again later"));
+            return false;
+        } else {
+            receipt_log(&format!("marking a {kind} read on the phone didn't go after {TELL_PHONE_TRIES} tries; given up"));
+            return true;
+        }
+    }
+    receipt_log(&format!("a {kind} read here was marked read on the phone, under {told} IDs"));
+    true
 }
 
 /// All of a chat's receipts, or `false`. Sending some twice does no harm.

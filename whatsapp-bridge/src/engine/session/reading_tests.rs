@@ -25,6 +25,8 @@ struct Phone {
     library_off: AtomicBool,
     /// For each receipt sent in a chat of two, whether the library would send it as read-self.
     to_self: Mutex<Vec<bool>>,
+    /// Chats marked read in the phone's chat list, with the time they were read up to.
+    chat_reads: Mutex<Vec<(String, i64)>>,
 }
 
 #[async_trait]
@@ -52,6 +54,11 @@ impl Sender for Phone {
         }
         let ids = ids.iter().map(|&id| id.to_owned()).collect();
         self.played.lock().expect("played").push((chat.to_string(), sender.map(Jid::to_string), ids));
+        Ok(())
+    }
+
+    async fn mark_chat_read(&self, chat: &Jid, last_s: i64) -> Result<(), NotSent> {
+        self.chat_reads.lock().expect("chat reads").push((chat.to_string(), last_s));
         Ok(())
     }
 
@@ -202,4 +209,42 @@ async fn while_read_receipts_are_off_nobody_else_gets_a_read_receipt() {
     assert_eq!(chats, [BEN, BEN, GROUP, GROUP], "{sent:?}");
     assert!(phone.played.into_inner().expect("played").is_empty(), "the played receipt waits too");
     assert_eq!(phone.to_self.into_inner().expect("to self"), [true, false], "read-self while off, read once on");
+}
+/// C4 (Ashish's yes of 25 Dec): reading a chat marked unread on the phone marks it read there too,
+/// once, after its receipts; with read receipts off those stay read-self, so nobody else learns of it.
+#[tokio::test]
+async fn a_chat_marked_unread_is_marked_read_on_the_phone_and_nobody_else_is_told() {
+    use crate::engine::ingest::tests::mark_read;
+    let (_folder, ingest) = start("reading-marked").await;
+    play(&ingest, &a_group_and_ben()).await;
+    let (ben, places) = chat_and_places(&ingest, BEN).await;
+    play(&ingest, &[mark_read(BEN, false, 21, 100)]).await;
+    assert!(mark(&ingest, ben, place(&places, "B2")).await);
+
+    let phone = Phone { tries: Mutex::new(1), ..Phone::default() };
+    phone.off.store(true, Ordering::SeqCst);
+    let (_status, connected) = watch::channel(Status { phase: Phase::Connected, catching_up: 0 });
+    let (stop, stopping) = watch::channel(false);
+    let steps = async {
+        while phone.chat_reads.lock().expect("chat reads").is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Nothing more goes, whatever is stored next.
+        play(&ingest, &[message_in_group()]).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        stop.send_replace(true);
+    };
+    timeout(Duration::from_secs(10), async { tokio::join!(keep_sending(&ingest, &phone, connected, stopping), steps) })
+        .await
+        .expect("ends");
+    let b2 = place(&places, "B2").ts_ms / 1000;
+    assert_eq!(phone.chat_reads.into_inner().expect("chat reads"), [(BEN.to_owned(), b2)], "once");
+    assert_eq!(phone.to_self.into_inner().expect("to self"), [true], "read-self: Ben gets no read receipt");
+    let left = ingest.store().read(|c| crate::engine::testing::number(c, "SELECT count(*) FROM outbox"));
+    assert_eq!(left.await.expect("read"), 0);
+}
+
+fn message_in_group() -> crate::engine::ingest::tests::Step {
+    use crate::engine::ingest::tests::{ANA, message, text};
+    message(GROUP, ANA, "G6", 30, text("later"))
 }

@@ -106,7 +106,7 @@ async fn open_times() {
                     let t1 = std::time::Instant::now();
                     let page = messages::page(c, chat, Part::Newest, 40)?;
                     let t2 = std::time::Instant::now();
-                    messages::notice_people(c, &page.messages)?;
+                    crate::engine::query::mentions::named(c, &page.messages)?;
                     let t3 = std::time::Instant::now();
                     out.push_str(&format!("{round} {rank} {} {} {} {}\n", (t1 - t0).as_micros(), (t2 - t1).as_micros(), (t3 - t2).as_micros(), page.messages.len()));
                 }
@@ -416,7 +416,13 @@ fn update_look(database: &std::path::Path, key: &Key) -> String {
     let counts = rows::<Text, String>(&mut c, UPDATE_COUNTS, &[]).expect("counts");
     let integrity = rows::<Text, String>(&mut c, "SELECT integrity_check FROM pragma_integrity_check", &[]).expect("integrity");
     let keys = rows::<Text, String>(&mut c, "SELECT printf('foreign_key_problems=%d', count(*)) FROM pragma_foreign_key_check", &[]).expect("foreign keys");
-    format!("{} integrity={} {}", counts.join(" "), integrity.join(","), keys.join(" "))
+    // Schema 11: the "Someone" notices the server may name, and their groups, asked about when opened.
+    let someone = "SELECT printf('someone_notices=%d', count(*)) FROM message WHERE kind = 16 AND json_valid(details) AND json_extract(details, '$.by') = 'unknown'
+        AND json_extract(details, '$.type') IN ('GROUP_CREATE', 'GROUP_CHANGE_SUBJECT', 'GROUP_CHANGE_DESCRIPTION')";
+    let someone = rows::<Text, String>(&mut c, someone, &[]).expect("someone").join("");
+    let due = "SELECT printf('groups_to_ask=%d', count(*)) FROM chat WHERE notices_ask = 1";
+    let due = rows::<Text, String>(&mut c, due, &[]).map_or_else(|_| "groups_to_ask=-".to_owned(), |due| due.join(""));
+    format!("{} {someone} {due} integrity={} {}", counts.join(" "), integrity.join(","), keys.join(" "))
 }
 
 #[tokio::test]

@@ -194,3 +194,39 @@ async fn stopping_stores_what_has_come_and_leaves_the_rest_of_the_history() {
     assert!(matches!(ingest.write(move |b| late.apply(b)).await, Err(StoreError::Stopped)));
     assert!(matches!(ingest.store.read(|_| Ok(())).await, Err(StoreError::Stopped)));
 }
+
+/// UX-CHAT-68 follow-up: an old group notice that reads "Someone" gets its person from the server's
+/// answer about the group: its maker, and who set the name now in use at the time the server gives.
+/// An older rename stays "Someone". Made-up people (SEC-REL-03).
+#[tokio::test]
+async fn old_someone_notices_are_named_from_the_servers_answer() {
+    let (_folder, ingest) = start("who-did-it").await;
+    play(&ingest, &[joins("N1", &[ME_PN, ANA], 5)]).await;
+    ingest
+        .store
+        .write(|c| {
+            Ok(sql!(
+                c,
+                r#"INSERT INTO message (msg_id, chat_id, sender_key, wa_id, ts_ms, local_ts_ms, kind, details)
+                   SELECT 9000 + n.i, chat_id, 0, 'H' || n.i, n.ts, 1, 16, n.details FROM chat,
+                   (SELECT 1 AS i, 1000000 AS ts, '{"type":"GROUP_CREATE","values":["Trip"],"by":"unknown"}' AS details
+                    UNION ALL SELECT 2, 2000000, '{"type":"GROUP_CHANGE_SUBJECT","values":["Old"],"by":"unknown"}'
+                    UNION ALL SELECT 3, 3000000, '{"type":"GROUP_CHANGE_SUBJECT","values":["Trip"],"by":"unknown"}') AS n
+                   WHERE kind = 1"#
+            )
+            .map(drop)?)
+        })
+        .await
+        .expect("old rows");
+    let mut answered = metadata(&[(ME_PN, ParticipantType::Member), (ANA, ParticipantType::SuperAdmin)]);
+    answered.creator = Some(jid(ANA));
+    answered.subject_owner = Some(jid(BEN));
+    answered.subject_time = Some(3002);
+    ask(&ingest).await;
+    answer(&ingest, Some(answered)).await;
+
+    let named = "SELECT group_concat(m.wa_id || ' ' || coalesce(p.pn, 'me') || ' ' || coalesce(json_extract(m.details, '$.by'), '-'), ', ')
+                 FROM (SELECT * FROM message WHERE wa_id LIKE 'H%' ORDER BY wa_id) AS m LEFT JOIN person AS p ON p.person_id = m.sender_key";
+    let named: Vec<String> = ingest.store.read(move |c| rows::<Text, _>(c, named, &[])).await.expect("read");
+    assert_eq!(named, [format!("H1 {ANA} -, H2 {ME_PN} unknown, H3 {BEN} -")], "the older rename stays the user's row, marked unknown");
+}

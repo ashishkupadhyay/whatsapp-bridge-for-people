@@ -28,11 +28,16 @@ pub unsafe extern "C" fn pe_open_chat(engine: *mut c_void, chat: i64, count: c_i
         if chat <= 0 || !(1..=MAX_PAGE).contains(&count) {
             return WA_ERR_INVALID_ARGUMENT;
         }
+        // Old "Someone" notices of a group the user opens (UX-CHAT-68): asked about in the background.
+        let opened = engine.slot.lock_or_recover().running().map(|running| running.session.chat_opened(chat));
+        if let Some(opened) = opened {
+            engine.runtime.spawn(opened);
+        }
         engine.read(request_id, move |c| {
             let rev = chats::rev(c)?;
             let Some(opening) = messages::opening(c, chat)? else { return Ok(String::new()) };
             let page = messages::page(c, chat, Part::Newest, i64::from(count))?;
-            let named = messages::notice_people(c, &page.messages)?;
+            let named = crate::engine::query::mentions::named(c, &page.messages)?;
             Ok(rows::opened(rev, &opening, &page, &named))
         })
     })
@@ -65,7 +70,7 @@ pub unsafe extern "C" fn pe_message_page(
         engine.read(request_id, move |c| {
             let rev = chats::rev(c)?;
             let page = messages::page(c, chat, part, i64::from(count))?;
-            let named = messages::notice_people(c, &page.messages)?;
+            let named = crate::engine::query::mentions::named(c, &page.messages)?;
             Ok(rows::page(rev, &page, &named))
         })
     })
@@ -90,7 +95,7 @@ pub unsafe extern "C" fn pe_message_changes(
         let (Some(from), true, true) = (place(ts_ms, id), chat > 0, rev >= 0) else { return WA_ERR_INVALID_ARGUMENT };
         engine.read(request_id, move |c| {
             let changes = messages::changes(c, chat, from, rev)?;
-            let named = messages::notice_people(c, &changes.messages)?;
+            let named = crate::engine::query::mentions::named(c, &changes.messages)?;
             Ok(rows::changes(&changes, &named))
         })
     })
