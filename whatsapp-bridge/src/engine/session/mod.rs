@@ -1,10 +1,14 @@
 //! One linked WhatsApp account: the library's client, the store, and what runs between them. It has
 //! no globals, so a second account is a second `Session` (plan-09).
 
+mod bots;
+mod tallies;
 mod device_store;
 mod reading;
 #[cfg(test)]
 mod inspect;
+#[cfg(test)]
+mod inspect_c5;
 #[cfg(test)]
 mod inspect_pii;
 mod network;
@@ -174,6 +178,11 @@ impl Session {
         helping.running.spawn(async move { privacy::keep_in_step(&to, &*client, connected, stop).await });
         let (to, connected, stop) = (ingest.clone(), status.clone(), helping.stop.subscribe());
         helping.running.spawn(async move { ringing::settle(&to, connected, stop).await });
+        let (to, client) = (ingest.clone(), bot.client());
+        let (connected, stop) = (status.clone(), helping.stop.subscribe());
+        helping.running.spawn(async move { bots::link_default(&to, &*client, connected, stop).await });
+        let (to, connected, stop) = (ingest.clone(), status.clone(), helping.stop.subscribe());
+        helping.running.spawn(async move { tallies::keep_logging(&to, connected, stop).await });
         let media = Arc::new(Downloads::new(ingest.clone(), Box::new(Arc::downgrade(&bot.client())), FOLDER_LIMIT));
         let pictures = Arc::new(Pictures::new(ingest.clone(), Box::new(Arc::downgrade(&bot.client())), Some(status.clone())));
         let notices = notices::Notices::new(ingest.clone(), Arc::downgrade(&bot.client()), status.clone());

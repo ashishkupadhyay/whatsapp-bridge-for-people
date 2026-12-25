@@ -113,6 +113,7 @@ fn read_by_me(b: &mut Batch, chat: i64, kind: i64, ids: &[CompactString], ts_ms:
     }
     // Not here yet, or without its own time: the phone showed everything there was when it sent the receipt.
     let (ts_ms, message) = read.unwrap_or((ts_ms, i64::MAX));
+    b.count(if kind == PLAYED { "played_on_another_device" } else { "read_on_another_device" });
     read_up_to(b, chat, ts_ms, message)
 }
 

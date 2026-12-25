@@ -90,6 +90,12 @@ pub(crate) struct Preview {
     /// ("You reacted 👍 to "…"", plan-09 C4 item 4): the user's own, or someone's to the user's
     /// message. JSON: `{"emoji", "byMe", "name", "kind", "text"}`.
     pub(crate) reaction: Option<String>,
+    /// A notice that is the line (C5 retest, `Batch::settle`): its details and the people among its
+    /// values, in their order, as an open chat has them. JSON: `{"details", "named"}`.
+    pub(crate) notice: Option<String>,
+    /// The names of the people the words mention, by the digits the words have ("@491111"), as the
+    /// list shows a name (C5 retest: the list showed the digits). JSON: `{"491111": "Ana"}`.
+    pub(crate) mentions: Option<String>,
 }
 type PreviewColumns = (
     BigInt,
@@ -102,7 +108,45 @@ type PreviewColumns = (
     Nullable<BigInt>,
     PersonColumns,
     Nullable<Text>,
+    Nullable<Text>,
+    Nullable<Text>,
 );
+
+/// The names of the people `m` mentions (`Preview::mentions`): the user's own name, or the name the list
+/// shows for someone else, as for a reaction.
+fn mentions_sql(m: &str) -> String {
+    format!(
+        "CASE WHEN json_valid({m}.details) AND json_type({m}.details, '$.mentions') = 'array' THEN (
+             SELECT json_group_object(substr(v.value, 1, instr(v.value, '@') - 1),
+                        CASE WHEN mp.person_id = 0 THEN coalesce(mp.push_name, mp.saved_name, mp.verified_name)
+                             ELSE coalesce(mp.first_name, mp.saved_name, mp.verified_name, mp.push_name) END)
+             FROM json_each({m}.details, '$.mentions') AS v
+             JOIN person_jid AS mj ON mj.jid = v.value
+             JOIN person AS mp ON mp.person_id = mj.person_id) END"
+    )
+}
+
+/// A notice's details and its people (`Preview::notice`), for `m`. Each person as `person()` has
+/// them, which `ffi/rows.rs` writes the same way.
+fn notice_sql(m: &str) -> String {
+    let flag = |test: &str| format!("json(iif({test}, 'true', 'false'))");
+    format!(
+        "CASE WHEN {m}.kind = 16 AND json_valid({m}.details) THEN json_object('tsMs', {m}.ts_ms, 'details', json({m}.details), 'named', (
+             SELECT json_group_array(json(one)) FROM (
+                 SELECT CASE WHEN np.person_id IS NULL THEN 'null' ELSE json_object(
+                     'id', np.person_id, 'jid', coalesce(np.pn, np.lid),
+                     'name', CASE WHEN np.person_id = 0 THEN coalesce(np.push_name, np.saved_name, np.verified_name)
+                                   ELSE coalesce(np.saved_name, np.verified_name, np.push_name) END,
+                     'saved', {saved}, 'firstName', CASE WHEN np.saved_name IS NOT NULL THEN np.first_name END,
+                     'hiddenNumber', CASE WHEN coalesce(np.saved_name, np.verified_name, np.push_name) IS NULL THEN np.hidden_number END,
+                     'verified', {verified}) END AS one
+                 FROM json_each({m}.details, '$.values') AS v
+                 LEFT JOIN person_jid AS nj ON nj.jid = v.value
+                 LEFT JOIN person AS np ON np.person_id = nj.person_id))) END",
+        saved = flag("np.saved_name IS NOT NULL"),
+        verified = flag("coalesce(np.verified_level = 2 AND np.verified_name IS NOT NULL AND np.person_id <> 0, 0)"),
+    )
+}
 
 /// How many of a chat's newest messages a reaction in its row can be to. Each row of a page looks
 /// them up through `message_page` and the reaction's key: a reaction to an older message isn't
@@ -137,8 +181,8 @@ fn reaction_sql() -> String {
 /// What a message says in the list: its text or caption, or a shared contact's name (C4 retest: the
 /// phone has the name where the list said "Contact"), a place's name or else its address (C4 retest
 /// 2: the phone names the place; the app says "Location" without either), or a call's type. Kind 10 is
-/// a location, 12 a contact, whose details are the cards; kind 16 a notice, and the only notices a
-/// preview can be are calls (`settle`).
+/// a location, 12 a contact, whose details are the cards; kind 16 a notice: a call, a pin, or the
+/// newest notice of a chat without messages (`settle`), whose details come with it (`notice_sql`).
 fn words(m: &str) -> String {
     format!(
         "coalesce({m}.text, {m}.caption, CASE {m}.kind
@@ -168,7 +212,7 @@ fn select(rest: &str) -> String {
                 coalesce(c.avatar_id, p.avatar_id), c.unread, c.marked_unread, c.muted_until_ms, c.ephemeral_expiry_s,
                 c.history_complete, {},
                 m.msg_id, m.kind, substr({}, 1, 300), f.file_name, f.duration_ms, m.revoked,
-                {ack}, m.send_error, {}, {},
+                {ack}, m.send_error, {}, {}, {}, {},
                 v.local_path, v.asked_ms
          FROM chat AS c
          LEFT JOIN person AS p ON p.person_id = c.person_id
@@ -181,6 +225,8 @@ fn select(rest: &str) -> String {
         words("m"),
         person("m.sender_key", "s"),
         reaction_sql(),
+        notice_sql("m"),
+        mentions_sql("m"),
         ack = super::shown_ack("m"),
     )
 }
@@ -237,14 +283,16 @@ pub(crate) fn changes(c: &mut SqliteConnection, rev: i64) -> Result<Changes, Sto
     let renamed = rows::<BigInt, i64>(c, CHANGED_PEOPLE_SQL, &[at])?;
     let mut chats = rows::<ChatColumns, Chat>(c, &changed_sql(), &[at])?;
     if !renamed.is_empty() {
-        // The person of a chat of two, or the sender of a preview, has another name or picture. Rare
-        // enough after the first sync to read the chats for it.
+        // The person of a chat of two, the sender of a preview, someone a notice that is the line names
+        // or someone the line mentions has another name or picture. Rare enough after the first sync to read the chats for it.
         let ids = serde_json::Value::from_iter(renamed.iter().copied()).to_string();
         let sql = select(
             "WHERE c.rev <= ? AND (c.person_id IN (SELECT value FROM json_each(?))
-                OR m.sender_key IN (SELECT value FROM json_each(?)))",
+                OR m.sender_key IN (SELECT value FROM json_each(?))
+                OR (json_valid(m.details) AND EXISTS (SELECT 1 FROM json_each(m.details, iif(m.kind = 16, '$.values', '$.mentions')) AS v
+                    JOIN person_jid AS j ON j.jid = v.value WHERE j.person_id IN (SELECT value FROM json_each(?)))))",
         );
-        chats.extend(rows::<ChatColumns, Chat>(c, &sql, &[at, (&ids).into(), (&ids).into()])?);
+        chats.extend(rows::<ChatColumns, Chat>(c, &sql, &[at, (&ids).into(), (&ids).into(), (&ids).into()])?);
     }
     let mut people = renamed;
     people.extend(rows::<BigInt, i64>(c, "SELECT person_id FROM merged_person WHERE rev > ?", &[at])?);

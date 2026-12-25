@@ -265,6 +265,38 @@ pub(crate) fn fill_push_name(b: &mut Batch, ids: &Ids, name: &str) -> Result<boo
     Ok(filled)
 }
 
+/// A bot that WhatsApp's phone app kept under `old` (a phone number, its LID) now writes under its own
+/// ID `bot` ("…@bot"): one account, so one person and one chat (C5 test: the user's messages to Meta AI
+/// and its replies went into a second chat, while the history's stayed in the old one). The old chat
+/// stays and takes the other one's messages, read place and settings (`merge_chats`). The bot ID becomes
+/// the account's main ID, as receipts for its messages go there. Nothing changes when `old` isn't
+/// known here. `true` when two chats became one.
+pub(crate) fn bot_was(b: &mut Batch, bot: &Jid, old: &Ids) -> Result<bool, StoreError> {
+    if bot.server != Server::Bot {
+        return Ok(false);
+    }
+    let bot_id = bot.to_non_ad_string();
+    let Some(known) = find(b, old.lid.as_deref())?.or(find(b, old.pn.as_deref())?) else { return Ok(false) };
+    let mut merged = false;
+    let person = match find(b, Some(&bot_id))? {
+        Some(same) if same == known => known,
+        Some(other) => {
+            merged = chat_of(b, known)?.is_some() && chat_of(b, other)?.is_some();
+            merge_people(b, known, other)?
+        }
+        None => {
+            add_jid(b, known, &bot_id)?;
+            known
+        }
+    };
+    sql!(b.c, "UPDATE person SET lid = ?, rev = ? WHERE person_id = ?", &bot_id, b.rev, person)?;
+    touch_chat_of(b, person)?;
+    if merged {
+        b.count("bot_chats_merged");
+    }
+    Ok(merged)
+}
+
 /// The chat with this ID, added if new; `alt` is the same person's other ID. `None` for what isn't
 /// a chat here: status updates and channels.
 pub(crate) fn chat(b: &mut Batch, jid: &Jid, alt: Option<&Jid>) -> Result<Option<i64>, StoreError> {

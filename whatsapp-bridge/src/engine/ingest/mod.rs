@@ -12,6 +12,10 @@ pub(crate) mod calls;
 mod clock_tests;
 #[cfg(test)]
 mod complete_tests;
+#[cfg(test)]
+mod counts_tests;
+#[cfg(test)]
+mod unread_tests;
 mod content;
 #[cfg(test)]
 mod durability_tests;
@@ -21,7 +25,7 @@ pub(crate) mod groups;
 mod history;
 pub(crate) mod messages;
 pub(crate) mod receipts;
-mod reread;
+pub(crate) mod reread;
 mod rich;
 pub(crate) mod templates;
 #[cfg(test)]
@@ -323,11 +327,46 @@ fn received(b: &mut Batch, message: &InboundMessage) -> Result<(), StoreError> {
         return Ok(());
     }
     let Some(mut arrival) = arrival(b, info)? else { return Ok(()) };
+    if !content::is_id(arrival.wa_id) {
+        b.count("skipped_without_id");
+        return Ok(());
+    }
+    b.count(content.reason());
     if let Some(seconds) = message.ephemeral_expiration.filter(|&seconds| seconds > 0) {
         arrival.expires_ms = arrival.ts_ms + i64::from(seconds) * 1000;
     }
     messages::apply(b, &arrival, content)
 }
+
+/// Every message that comes is counted once as `received_live`, `received_offline` or `undecryptable`,
+/// and once under one of these: what it was, or why nothing was kept (C5 test: "nothing is dropped
+/// unseen" holds only when the two sums agree, per day). The other counters say what a message did,
+/// and one message can do several things.
+pub(crate) const REASONS: &[&str] = &[
+    "got_message",
+    "got_edit",
+    "got_delete",
+    "got_reaction",
+    "got_hd_copy",
+    "got_timer",
+    "got_placeholder",
+    "undecryptable_hidden",
+    "skipped_without_id",
+    "skipped_status_or_channel",
+    "skipped_without_sender",
+    "skipped_empty",
+    "unpinned",
+    "later_encrypted_reaction",
+    "later_poll_vote",
+    "later_poll_option",
+    "later_event_answer",
+    "later_keep_in_chat",
+    "album_headers",
+    "protocol",
+];
+
+/// The messages that came, by the counters of one day.
+pub(crate) const RECEIVED: &[&str] = &["received_live", "received_offline", "undecryptable"];
 
 /// The names WhatsApp sent with a message: the one the sender chose, and a business's checked one.
 fn learn_names(b: &mut Batch, sender: i64, info: &MessageInfo) -> Result<(), StoreError> {
@@ -387,9 +426,15 @@ fn undecryptable(b: &mut Batch, message: &UndecryptableMessage) -> Result<(), St
     b.count("undecryptable");
     // The sender's app said that nobody would miss it, for example a reaction.
     if message.decrypt_fail_mode == DecryptFailMode::Hide {
+        b.count("undecryptable_hidden");
         return Ok(());
     }
     let Some(arrival) = arrival(b, &message.info)? else { return Ok(()) };
+    if !content::is_id(arrival.wa_id) {
+        b.count("skipped_without_id");
+        return Ok(());
+    }
+    b.count("got_placeholder");
     let kind = match message.unavailable_type {
         UnavailableType::ViewOnce => Kind::ViewOnce,
         _ => Kind::Undecryptable,

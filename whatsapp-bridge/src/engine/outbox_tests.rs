@@ -66,12 +66,15 @@ async fn reading_on_the_pc_clears_the_count_at_once_and_tells_whatsapp_later() {
         chat: GROUP.to_owned(),
         group: true,
         messages: vec![(Some(ANA.to_owned()), ids(&["G1", "G3"])), (Some(BEN.to_owned()), ids(last))],
-        // The receipts clear the phone's count: nothing else is needed.
+        // Taken out below: every read here tells the phone too (C5), which the tests after this check.
         tell_phone: None,
         attempts: 0,
     };
     let without_id = |mut reads: Vec<Reads>| {
-        reads.iter_mut().for_each(|reads| reads.outbox_id = 0);
+        reads.iter_mut().for_each(|reads| {
+            assert!(reads.tell_phone.take().is_some_and(|told| !told.chats.is_empty()), "the phone is told");
+            reads.outbox_id = 0;
+        });
         reads
     };
     assert_eq!(without_id(due(&ingest, now_ms()).await), [expected(&["G2"])]);

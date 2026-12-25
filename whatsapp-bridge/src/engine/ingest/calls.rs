@@ -9,9 +9,9 @@
 //!   "call_answered_…"; one it declined ends with "rejected_elsewhere" and becomes "call_declined_…".
 //!   An offer replayed from the offline queue comes without its kind and is kept as "call_missed".
 //! - The phone's call log (`CallLogSync`, app state): the one way a linked device hears of a call the
-//!   user placed on the phone, which puts nothing on this socket, and of a call's length. C4 retest 2:
-//!   the phone showed "Voice call · 8 secs" where People had "Answered on another device", five call
-//!   log records had arrived and were only counted, and no call's end had carried a length.
+//!   user placed on the phone, which puts nothing on this socket, and of how a call that rang here
+//!   ended. A call's length isn't kept: none came by the C5 retest, and it was settled that People
+//!   shows none ("Answered on another device", as before C4 retest 3).
 //!
 //! A notice's message ID is the call's ID: a reaction or a reply to a call names the call by it (C4
 //! retest 2: two reactions waited for a message with the ID of a call that was there as "call-…").
@@ -32,9 +32,6 @@ use whatsapp_rust::waproto::whatsapp::call_log_record::CallResult;
 const ANSWERED_ELSEWHERE: &str = "accepted_elsewhere";
 const DECLINED_ELSEWHERE: &str = "rejected_elsewhere";
 
-/// A day: a longer length is no call's, whatever its unit.
-const LONGEST_CALL_S: i64 = 86_400;
-
 pub(crate) fn incoming(b: &mut Batch, call: &IncomingCall) -> Result<(), StoreError> {
     match &call.action {
         CallAction::Offer { call_id, call_creator, caller_pn, is_video, group_jid, .. } => {
@@ -44,18 +41,11 @@ pub(crate) fn incoming(b: &mut Batch, call: &IncomingCall) -> Result<(), StoreEr
             let kind = if call.offline { missed_type(group_jid.is_some(), *is_video) } else { ringing_type(group_jid.is_some(), *is_video) };
             keep(b, call_id, caller, group_jid.as_ref(), &kind, at)
         }
-        CallAction::Terminate { call_id, reason, duration, .. } => {
-            match reason.as_deref() {
-                Some(ANSWERED_ELSEWHERE) => ended_elsewhere(b, call_id, "CALL_ANSWERED_", "calls_answered_elsewhere")?,
-                Some(DECLINED_ELSEWHERE) => ended_elsewhere(b, call_id, "CALL_DECLINED_", "calls_declined_elsewhere")?,
-                _ => ended(b, call_id)?,
-            }
-            // Its length, when WhatsApp tells a linked device. None had by C4 retest 2: the call log has it.
-            match duration.filter(|&seconds| seconds > 0) {
-                Some(seconds) => lasted(b, call_id, i64::from(seconds)),
-                None => Ok(()),
-            }
-        }
+        CallAction::Terminate { call_id, reason, .. } => match reason.as_deref() {
+            Some(ANSWERED_ELSEWHERE) => ended_elsewhere(b, call_id, "CALL_ANSWERED_", "calls_answered_elsewhere"),
+            Some(DECLINED_ELSEWHERE) => ended_elsewhere(b, call_id, "CALL_DECLINED_", "calls_declined_elsewhere"),
+            _ => ended(b, call_id),
+        },
         _ => Ok(()),
     }
 }
@@ -115,15 +105,13 @@ pub(crate) fn rang_out(b: &mut Batch, before_ms: i64) -> Result<usize, StoreErro
     Ok(chats.len())
 }
 
-/// A record of the phone's call log. A call that rang here gets its length and how it ended; one that
-/// didn't (the user's own from the phone, or one that came while People was closed) is kept as the
-/// phone shows it. The user's own call keeps the "missed" type, which the app words for the caller's
-/// side as "Voice call" with its length or "No answer" (`MessageText.CallCard`).
+/// A record of the phone's call log. A call that rang here gets how it ended; one that didn't (the
+/// user's own from the phone, or one that came while People was closed) is kept as the phone shows it.
+/// The user's own call keeps the "missed" type, which the app words for the caller's side as "Voice
+/// call" with "No answer" (`MessageText.CallCard`).
 pub(super) fn logged(b: &mut Batch, sync: &CallLogSync) -> Result<(), StoreError> {
     b.count("later_calls");
     let record = &sync.record;
-    // Seconds, as WA Web's call log keeps them; not yet checked against a call of a known length.
-    let seconds = record.duration.filter(|&seconds| (1..LONGEST_CALL_S).contains(&seconds));
     let result = record.call_result;
     if stored(b, &sync.call_id)? {
         b.count("later_calls_known");
@@ -136,7 +124,7 @@ pub(super) fn logged(b: &mut Batch, sync: &CallLogSync) -> Result<(), StoreError
                 _ => ended(b, &sync.call_id)?,
             }
         }
-        return seconds.map_or(Ok(()), |seconds| lasted(b, &sync.call_id, seconds));
+        return Ok(());
     }
     let group = record.group_jid.as_deref().and_then(|group| group.parse::<Jid>().ok());
     let video = record.is_video.unwrap_or_default();
@@ -158,9 +146,6 @@ pub(super) fn logged(b: &mut Batch, sync: &CallLogSync) -> Result<(), StoreError
     };
     if kept {
         b.count(if sync.from_me { "later_calls_mine" } else { "later_calls_theirs" });
-        if let Some(seconds) = seconds {
-            lasted(b, &sync.call_id, seconds)?;
-        }
     }
     Ok(())
 }
@@ -277,23 +262,6 @@ fn ended_elsewhere(b: &mut Batch, call_id: &str, prefix: &str, counter: &'static
     Ok(())
 }
 
-/// The call's length in seconds, on its notice: `"seconds"` in the details.
-fn lasted(b: &mut Batch, call_id: &str, seconds: i64) -> Result<(), StoreError> {
-    let chat = row!(
-        b.c,
-        BigInt,
-        "UPDATE message SET details = json_set(details, '$.seconds', ?), rev = ? WHERE wa_id = ? AND kind = ? RETURNING chat_id",
-        seconds,
-        b.rev,
-        call_id,
-        Kind::System as i64,
-    )?;
-    if let Some(chat) = chat {
-        b.count("call_lengths");
-        b.touch(chat);
-    }
-    Ok(())
-}
 #[cfg(test)]
 mod tests {
     use crate::engine::ingest::tests::{ANA, ME_PN, Step, event, jid, message, one, play, reaction, shown, start, time};
@@ -383,7 +351,7 @@ mod tests {
             call("S4", end("C2", "accepted_elsewhere"), 55),
             // The same offer again changes nothing.
             call("S5", offer("C1", false), 60),
-            // The answered call's end, with its length, if WhatsApp sends it to this device.
+            // An answered call's length, if WhatsApp sends one, isn't kept (C5: none is shown).
             call("S6", lasting("C2", "hangup", Some(8)), 70),
             call("S7", offer("C3", false), 80),
             call("S8", end("C3", "rejected_elsewhere"), 85),
@@ -400,7 +368,7 @@ mod tests {
             })
             .await
             .expect("read");
-        assert_eq!(types, ["C1 CALL_MISSED_VOICE", "C2 call_answered_video 8", "C3 call_declined_voice"]);
+        assert_eq!(types, ["C1 CALL_MISSED_VOICE", "C2 call_answered_video", "C3 call_declined_voice"]);
         let chats: Vec<String> = shown(&ingest).await.into_iter().filter(|line| line.starts_with("chat ")).collect();
         assert_eq!(chats.len(), 1, "{chats:?}");
         // The newest call is the chat's line and time, as on the phone (C4 retest).
@@ -437,9 +405,9 @@ mod tests {
     }
 
     /// C4 retest 2: the phone's call log is how a linked device hears of the user's own calls from the
-    /// phone and of a call's length ("Voice call · 8 secs" on the phone, "Answered on another device" here).
+    /// phone. Lengths aren't kept (C5).
     #[tokio::test]
-    async fn the_phones_call_log_brings_own_calls_and_lengths() {
+    async fn the_phones_call_log_brings_own_calls() {
         let (_folder, ingest) = start("call-log").await;
         let answered = wa::CallLogRecord { call_result: Some(CallResult::CONNECTED), duration: Some(8), ..Default::default() };
         let mine = wa::CallLogRecord {
@@ -463,9 +431,9 @@ mod tests {
         ]).await;
         let shown = types(&ingest).await;
         assert_eq!(shown.len(), 3, "{shown:?}");
-        assert!(shown[0].starts_with("C1 ") && shown[0].ends_with(" call_answered_voice 8 10000"), "the length of a call that rang here: {shown:?}");
-        assert_eq!(shown[1], "C2 0 CALL_MISSED_VOICE 10 50000", "the user's own call, from the phone, in seconds");
-        assert_eq!(shown[2], "C3 0 CALL_MISSED_VOICE 1700000000000", "milliseconds stay milliseconds; no length: \"No answer\"");
+        assert!(shown[0].starts_with("C1 ") && shown[0].ends_with(" call_answered_voice 10000"), "a call that rang here, no length: {shown:?}");
+        assert_eq!(shown[1], "C2 0 CALL_MISSED_VOICE 50000", "the user's own call, from the phone, its start in seconds");
+        assert_eq!(shown[2], "C3 0 CALL_MISSED_VOICE 1700000000000", "milliseconds stay milliseconds");
         assert_eq!(one(&ingest, "SELECT value FROM counter WHERE name = 'later_calls_without_chat'").await, 1, "a call with nobody named");
     }
 

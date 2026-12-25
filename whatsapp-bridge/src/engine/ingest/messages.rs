@@ -53,7 +53,7 @@ impl Stored {
 
 pub(crate) fn apply(b: &mut Batch, arrival: &Arrival, content: Content) -> Result<(), StoreError> {
     if !is_id(arrival.wa_id) {
-        b.count("skipped_without_id");
+        b.count("kept_away_without_id");
         return Ok(());
     }
     match content {
@@ -98,8 +98,10 @@ pub(crate) fn apply(b: &mut Batch, arrival: &Arrival, content: Content) -> Resul
             let body = Body { details: notice("ephemeral", &[seconds.to_string()]), ..Body::of(Kind::System) };
             add(b, arrival, &body)
         }
-        Content::Nothing(name) => {
-            b.count(name);
+        // Only the history comes here with nothing (a live message is counted before): its own names,
+        // so that the live ones add up (`REASONS`).
+        Content::Nothing(_) => {
+            b.count("history_nothing_to_show");
             Ok(())
         }
     }

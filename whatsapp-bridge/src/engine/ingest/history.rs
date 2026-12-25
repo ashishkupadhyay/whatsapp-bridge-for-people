@@ -189,9 +189,9 @@ fn conversation(b: &mut Batch, conversation: &wa::Conversation) -> Result<(), St
         self::message(b, chat, person, message)?;
     }
     let newest = messages.iter().filter_map(|message| message.message_timestamp).max();
-    unread(b, chat, conversation.unread_count.unwrap_or_default(), millis(newest))?;
-
     let phone = millis(conversation.conversation_timestamp.or(conversation.last_msg_timestamp).max(newest));
+    unread(b, chat, conversation.unread_count.unwrap_or_default(), millis(newest), phone)?;
+
     sql!(
         b.c,
         "UPDATE chat SET last_phone_ts_ms = max(last_phone_ts_ms, ?), history_complete = max(history_complete, ?)
@@ -227,7 +227,7 @@ fn settings(b: &mut Batch, chat: i64, conversation: &wa::Conversation) -> Result
 
 /// The phone counted the unread messages up to its newest one; here only messages after that one
 /// are counted. A chunk that is no newer than what is known says nothing new.
-fn unread(b: &mut Batch, chat: i64, count: u32, newest_ms: i64) -> Result<(), StoreError> {
+fn unread(b: &mut Batch, chat: i64, count: u32, newest_ms: i64, phone_ms: i64) -> Result<(), StoreError> {
     let newest: Option<(i64, i64)> = row!(
         b.c,
         (BigInt, BigInt),
@@ -236,7 +236,27 @@ fn unread(b: &mut Batch, chat: i64, count: u32, newest_ms: i64) -> Result<(), St
         chat,
         newest_ms,
     )?;
-    let Some((ts_ms, message)) = newest else { return Ok(()) };
+    let Some((ts_ms, message)) = newest else {
+        // Nothing here to put the count after (C5 test: a chat unread on the phone whose message never
+        // came): the phone's unread ones are all messages People doesn't have. The read place goes to
+        // the phone's time for the chat, so that the count stays until the chat is read here or on the
+        // phone, an older chunk can't undo it, and a newer message still counts.
+        if phone_ms > 0 {
+            let kept = sql!(
+                b.c,
+                "UPDATE chat SET unread_older = ?, read_ts_ms = ?, read_msg_id = 0
+                 WHERE chat_id = ? AND (read_ts_ms, read_msg_id) < (?, 0)",
+                i64::from(count),
+                phone_ms,
+                chat,
+                phone_ms,
+            )?;
+            if kept > 0 && count > 0 {
+                b.count("history_unread_without_messages");
+            }
+        }
+        return Ok(());
+    };
     sql!(
         b.c,
         "UPDATE chat SET unread_older = ?, read_ts_ms = ?, read_msg_id = ?
@@ -271,7 +291,7 @@ fn message(b: &mut Batch, chat: i64, peer: Option<i64>, message: &wa::WebMessage
             ME
         }
         None => {
-            b.count("skipped_without_sender");
+            b.count("history_without_sender");
             return Ok(());
         }
     };

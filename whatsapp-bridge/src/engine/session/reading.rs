@@ -117,6 +117,12 @@ pub(super) async fn keep_sending(
         }
         committed.borrow_and_update();
         let due = ingest.store().read(|c| outbox::due_reads(c, now_ms())).await.unwrap_or_default();
+        if !due.is_empty() {
+            // The outbox keeps them in the store: closing People or going offline loses none (REL-SEND-01).
+            let again = due.iter().filter(|reads| reads.attempts > 0).count();
+            let phone = due.iter().filter(|reads| reads.tell_phone.is_some()).count();
+            receipt_log(&format!("{} chats read here are due ({again} tried before, {phone} to be marked read on the phone too)", due.len()));
+        }
         let mut going = true;
         let mut setting = Setting::default();
         for reads in due {
@@ -125,7 +131,11 @@ pub(super) async fn keep_sending(
                 let _ = note(ingest, reads.outbox_id, false).await;
                 continue;
             }
-            let went = send(sender, &reads).await && tell_phone(sender, &reads).await;
+            let sent = send(sender, &reads).await;
+            if !sent {
+                receipt_log(&format!("read receipts for a {} didn't go (try {}); it is tried again later", if reads.group { "group" } else { "chat of two" }, reads.attempts + 1));
+            }
+            let went = sent && tell_phone(sender, &reads).await;
             if went {
                 let count: usize = reads.messages.iter().map(|(_, ids)| ids.len()).sum();
                 let kind = if reads.group { "group" } else { "chat of two" };

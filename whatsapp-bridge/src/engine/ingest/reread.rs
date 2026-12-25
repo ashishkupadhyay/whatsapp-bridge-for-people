@@ -17,7 +17,7 @@ use whatsapp_rust::waproto::whatsapp as wa;
 const PER_START: i64 = 2000;
 
 /// How many messages became texts.
-pub(super) fn texts(b: &mut Batch) -> Result<usize, StoreError> {
+pub(crate) fn texts(b: &mut Batch) -> Result<usize, StoreError> {
     let stored = rows::<(BigInt, BigInt, Binary), (i64, i64, Vec<u8>)>(
         b.c,
         "SELECT msg_id, chat_id, raw FROM message WHERE kind = ? AND raw IS NOT NULL ORDER BY msg_id LIMIT ?",

@@ -24,6 +24,10 @@ fn preview(preview: &Preview) -> Value {
         "sender": person(&preview.sender),
         // A reaction newer than the message, which the row shows instead (C4 item 4).
         "reaction": preview.reaction.as_deref().and_then(|text| serde_json::from_str::<Value>(text).ok()),
+        // A notice that is the line (C5 retest): its details and people, as an open chat has them.
+        "notice": preview.notice.as_deref().and_then(|text| serde_json::from_str::<Value>(text).ok()),
+        // The names of the people the words mention, by their digits (C5 retest).
+        "mentions": preview.mentions.as_deref().and_then(|text| serde_json::from_str::<Value>(text).ok()),
     })
 }
 

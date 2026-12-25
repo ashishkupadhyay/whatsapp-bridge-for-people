@@ -27,8 +27,9 @@ struct Range {
     from: (i64, i64),
     /// Read up to here, this one too.
     to: (i64, i64),
-    /// The phone is told the chat was read (C4, Ashish's yes of 25 Dec): it was marked unread, or
-    /// its count came from the phone's history, which receipts don't always clear.
+    /// The phone is told the chat was read (C4, Ashish's yes of 25 Dec). Since C5 every read here
+    /// tells it, as receipts alone didn't always clear the phone (C5 test: 15 archived chats read here
+    /// stayed unread there). A read waiting from an older build keeps what it had.
     #[serde(default)]
     sync: bool,
     /// The chat counted unread when it was read here: if no receipt can go, the phone is told instead.
@@ -62,7 +63,8 @@ pub(crate) fn mark_read(b: &mut Batch, chat: i64, to: Place) -> Result<bool, Sto
     let waiting = waiting.and_then(|payload| serde_json::from_slice::<Range>(&payload).ok());
     let from = waiting.map_or(start, |range| range.from.min(start));
     let to = (to.ts_ms, to.id).max((ts_ms, msg_id)).max(waiting.map_or((0, 0), |range| range.to));
-    let sync = marked != 0 || older > 0 || waiting.is_some_and(|range| range.sync);
+    let sync = true;
+    let _ = (marked, older);
     let counted = unread > 0 || waiting.is_some_and(|range| range.counted);
     if marked != 0 {
         // Read here after the phone marked it unread: an older change from the phone, coming late, loses.

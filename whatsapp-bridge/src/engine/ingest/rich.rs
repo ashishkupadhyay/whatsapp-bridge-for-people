@@ -3,6 +3,12 @@
 //! phone shows them one under the other: words as they are, code between ``` lines (the bubble's
 //! formatting shows it in a fixed-width font), a table's rows with " | " between their cells.
 //! Pictures, maps and other parts aren't shown yet.
+//!
+//! Newer replies (C5 test: the three that read "can't be shown here yet", of January, November and
+//! December) have no parts: they come as `unifiedResponse`, JSON of sections, each a layout of
+//! "primitives" such as `GenAIMarkdownTextUXPrimitive` (its `text`) and `GenAIImagePrimitive` (a
+//! picture behind a link that runs out). Their words are read the same way, in order; so are the
+//! words of a card, such as a scheduled task's title and time. Pictures aren't shown.
 
 use whatsapp_rust::waproto::whatsapp as wa;
 
@@ -33,8 +39,50 @@ pub(super) fn reply(message: &wa::AIRichResponseMessage, max: usize) -> Option<S
             break;
         }
     }
+    if let Some(data) = message.unified_response.as_option().and_then(|unified| unified.data.as_deref())
+        && let Ok(json) = serde_json::from_slice::<serde_json::Value>(data)
+    {
+        let mut found = Vec::new();
+        words_in(&json, &mut found, 0);
+        for words in found {
+            // The same words as a part above: a reply can have both.
+            if !parts.iter().any(|part| part.contains(&words)) {
+                parts.push(words);
+            }
+            if parts.iter().map(String::len).sum::<usize>() > max {
+                break;
+            }
+        }
+    }
     let text = parts.join("\n\n");
     (!text.is_empty()).then(|| clip(&text, max).to_owned())
+}
+
+/// The words of a unified reply's sections, in order: what a key that names words holds. Links, IDs,
+/// hashes and type names aren't words.
+fn words_in(value: &serde_json::Value, out: &mut Vec<String>, depth: usize) {
+    const WORDS: &[&str] = &["text", "title", "subtitle", "description", "label", "caption", "time_text", "schedule_text"];
+    if depth > 12 || out.len() > 64 {
+        return;
+    }
+    match value {
+        // The keys come sorted, not in the order sent: an object's words go in the order of `WORDS`
+        // (a title before its time), then what is inside its other keys.
+        serde_json::Value::Object(map) => {
+            for key in WORDS {
+                if let Some(words) = map.get(*key).and_then(serde_json::Value::as_str).map(str::trim).filter(|words| !words.is_empty()) {
+                    out.push(words.to_owned());
+                }
+            }
+            for (key, value) in map {
+                if !(value.is_string() && WORDS.contains(&key.as_str())) {
+                    words_in(value, out, depth + 1);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter().for_each(|item| words_in(item, out, depth + 1)),
+        _ => {}
+    }
 }
 
 #[cfg(test)]
@@ -71,6 +119,22 @@ mod tests {
         let message = wa::AIRichResponseMessage { submessages: vec![words("Hello!"), code, table, words("  ")], ..Default::default() };
 
         assert_eq!(reply(&message, 1000).as_deref(), Some("Hello!\n\n```\nlet x = 1;\n```\n\na | b"));
+    }
+
+    #[test]
+    fn a_unified_reply_reads_as_its_words_without_the_pictures() {
+        let json = r#"{"response_id":"r1","sections":[
+            {"view_model":{"__typename":"GenAIGridLayoutViewModel","primitives":[
+                {"__typename":"GenAIImagePrimitive","full_image":{"url":"https://example.com/a.jpg","width":10}}]}},
+            {"view_model":{"__typename":"GenAISingleLayoutViewModel","primitive":{"__typename":"GenAIMarkdownTextUXPrimitive","text":"Here are **three** ideas."}}},
+            {"view_model":{"__typename":"GenAITaskCardViewModel","primitive":{"title":"A daily note","subtitle":"Today at 7:30 PM"}}}]}"#;
+        let message = wa::AIRichResponseMessage {
+            unified_response: MessageField::some(wa::AIRichResponseUnifiedResponse { data: Some(json.as_bytes().to_vec()), ..Default::default() }),
+            ..Default::default()
+        };
+        assert_eq!(reply(&message, 1000).as_deref(), Some("Here are **three** ideas.\n\nA daily note\n\nToday at 7:30 PM"));
+        let both = wa::AIRichResponseMessage { submessages: vec![words("Here are **three** ideas.")], ..message };
+        assert_eq!(reply(&both, 1000).as_deref(), Some("Here are **three** ideas.\n\nA daily note\n\nToday at 7:30 PM"), "the same words once");
     }
 
     #[test]

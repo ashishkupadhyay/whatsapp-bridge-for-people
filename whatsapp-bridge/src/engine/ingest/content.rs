@@ -145,6 +145,21 @@ pub(crate) enum Content<'a> {
     Nothing(&'static str),
 }
 
+impl Content<'_> {
+    /// What a received message was, for the counters (`REASONS` in `mod.rs`).
+    pub(crate) fn reason(&self) -> &'static str {
+        match self {
+            Self::Message(_) => "got_message",
+            Self::Edit { .. } => "got_edit",
+            Self::Revoke { .. } => "got_delete",
+            Self::Reaction { .. } => "got_reaction",
+            Self::HdCopy { .. } => "got_hd_copy",
+            Self::Timer { .. } => "got_timer",
+            Self::Nothing(name) => name,
+        }
+    }
+}
+
 pub(crate) fn read(message: &wa::Message) -> Content<'_> {
     let mut current = message;
     let mut view_once = false;

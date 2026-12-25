@@ -86,6 +86,11 @@ impl<'c> Batch<'c> {
     /// The preview is the newest message there is to show, whatever happened to the ones before
     /// it. Notices (kind 16) and rows that wait for their message (kind 0) don't count, but calls do,
     /// as on the phone (C4 retest: a chat whose newest thing was a call showed an older message).
+    /// Without such a message the newest notice that the phone shows as a line is the line, with its
+    /// own date, while the row keeps its place by the phone's time for the chat (C5 retest, from the
+    /// phone's list: a username notice gave the line and the date but didn't move its chat up; a group
+    /// with only the encryption notice had no line and no date). Whether the chat is shown still goes by
+    /// messages only (UX-CHAT-47).
     fn settle(&mut self, chat: i64) -> Result<(), StoreError> {
         let newest: Option<(i64, i64)> = row!(
             self.c,
@@ -96,6 +101,19 @@ impl<'c> Batch<'c> {
              ORDER BY ts_ms DESC, msg_id DESC LIMIT 1",
             chat,
         )?;
+        let line = match newest {
+            Some(newest) => Some(newest),
+            None => row!(
+                self.c,
+                (BigInt, BigInt),
+                &format!(
+                    "SELECT msg_id, ts_ms FROM message WHERE chat_id = ? AND kind = 16 AND deleted_for_me = 0
+                         AND json_extract(details, '$.type') IN ({LINE_NOTICES})
+                     ORDER BY ts_ms DESC, msg_id DESC LIMIT 1"
+                ),
+                chat,
+            )?,
+        };
         // Without a message only groups are shown, and chats the user did something to: they must have
         // been in the list on the phone. In a first sync most chats have nothing but the notice that
         // messages are encrypted (UX-CHAT-47).
@@ -116,7 +134,7 @@ impl<'c> Batch<'c> {
                        -- A live pin by someone else counts, as on the phone (C4 retest 3).
                        AND (m.kind NOT IN (0, 16) OR (m.kind = 16 AND json_extract(m.details, '$.type') = 'pinned')))
              WHERE chat_id = ?",
-            newest.map(|(id, _)| id),
+            line.map(|(id, _)| id),
             self.rev,
             newest.map(|(_, ts)| ts),
             newest.map(|(id, _)| id),
@@ -125,3 +143,15 @@ impl<'c> Batch<'c> {
         Ok(())
     }
 }
+
+/// The notices the phone shows as a chat's line when there is no message: group changes, a new
+/// number or username, the timer, a pin. Seen on the phone (C5 retest): a username notice is one, the
+/// encryption notice isn't. The others are a guess from what the phone shows in an open chat; notices
+/// about business accounts, communities and contact cards aren't lines.
+pub(crate) const LINE_NOTICES: &str = "'GROUP_CREATE', 'GROUP_CHANGE_SUBJECT', 'GROUP_CHANGE_ICON', 'GROUP_CHANGE_DESCRIPTION',
+    'GROUP_PARTICIPANT_ADD', 'GROUP_PARTICIPANT_REMOVE', 'GROUP_PARTICIPANT_LEAVE', 'GROUP_PARTICIPANT_INVITE',
+    'GROUP_PARTICIPANT_LINKED_GROUP_JOIN', 'GROUP_PARTICIPANT_ADD_REQUEST_JOIN', 'GROUP_PARTICIPANT_ACCEPT',
+    'GROUP_PARTICIPANT_PROMOTE', 'GROUP_PARTICIPANT_DEMOTE', 'GROUP_PARTICIPANT_CHANGE_NUMBER', 'INDIVIDUAL_CHANGE_NUMBER',
+    'CHANGE_EPHEMERAL_SETTING', 'CHANGE_USERNAME', 'PINNED_MESSAGE_IN_CHAT',
+    'create', 'subject', 'description', 'icon', 'add', 'remove', 'promote', 'demote', 'left', 'joined', 'joined_link',
+    'changed_number', 'ephemeral', 'pinned'";
