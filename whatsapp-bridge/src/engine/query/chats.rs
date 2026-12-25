@@ -135,12 +135,16 @@ fn reaction_sql() -> String {
 }
 
 /// What a message says in the list: its text or caption, or a shared contact's name (C4 retest: the
-/// phone has the name where the list said "Contact"), or a call's type. Kind 12 is a contact, whose
-/// details are the cards; kind 16 a notice, and the only notices a preview can be are calls (`settle`).
+/// phone has the name where the list said "Contact"), a place's name or else its address (C4 retest
+/// 2: the phone names the place; the app says "Location" without either), or a call's type. Kind 10 is
+/// a location, 12 a contact, whose details are the cards; kind 16 a notice, and the only notices a
+/// preview can be are calls (`settle`).
 fn words(m: &str) -> String {
     format!(
-        "coalesce({m}.text, {m}.caption, CASE {m}.kind WHEN 12 THEN json_extract({m}.details, '$[0].name')
-                                                 WHEN 16 THEN json_extract({m}.details, '$.type') END)"
+        "coalesce({m}.text, {m}.caption, CASE {m}.kind
+             WHEN 10 THEN coalesce(json_extract({m}.details, '$.name'), json_extract({m}.details, '$.address'))
+             WHEN 12 THEN json_extract({m}.details, '$[0].name')
+             WHEN 16 THEN json_extract({m}.details, '$.type') END)"
     )
 }
 

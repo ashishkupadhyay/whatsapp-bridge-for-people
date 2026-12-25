@@ -401,6 +401,37 @@ async fn version_9_marks_group_notices_whose_person_is_unknown() {
     store.close().await;
 }
 
+/// C4 retest 2: a call's notice takes the call's ID, and reactions that waited for that ID move to it.
+#[tokio::test]
+async fn version_10_gives_calls_their_own_ids() {
+    let folder = Folder::new("schema-v10");
+    let mut c = connect(&folder.database(), &folder.key().expect("key")).expect("open");
+    migrate(&mut c, &MIGRATIONS[..9]).expect("version 9");
+    let filled = r#"INSERT INTO person (person_id) VALUES (1);
+        INSERT INTO chat (chat_id, kind, person_id, jid) VALUES (1, 0, 1, NULL);
+        INSERT INTO message (msg_id, chat_id, sender_key, wa_id, local_ts_ms, ts_ms, kind, details) VALUES
+            (1, 1, 1, 'call-A', 1, 60, 16, '{"type":"CALL_MISSED_VOICE","values":[]}'),
+            (2, 1, 1, 'A', 1, 0, 0, NULL),
+            (3, 1, 1, 'call-B', 1, 70, 16, '{"type":"call_missed","values":[]}'),
+            (4, 1, 1, 'C', 1, 0, 0, NULL);
+        INSERT INTO reaction (msg_id, sender_key, emoji, ts_ms) VALUES (2, 0, 'x', 80), (4, 0, 'y', 90);"#;
+    c.batch_execute(filled).expect("filled");
+    drop(c);
+
+    let store = folder.open();
+    let checks = store.read(|c| {
+        Ok([
+            "SELECT group_concat(msg_id || ':' || wa_id || ':' || kind) FROM (SELECT * FROM message ORDER BY msg_id)",
+            "SELECT group_concat(msg_id || ':' || emoji) FROM (SELECT * FROM reaction ORDER BY msg_id)",
+        ]
+        .map(|sql| diesel::dsl::sql::<Text>(&format!("SELECT CAST(({sql}) AS TEXT)")).get_result::<String>(c).ok()))
+    });
+    // A waiting row for an ID that is no call's stays.
+    let expected = ["1:A:16,3:B:16,4:C:0", "1:x,4:y"].map(|text| Some(text.to_owned()));
+    assert_eq!(checks.await.expect("read"), expected);
+    store.close().await;
+}
+
 const BATCH: i64 = 25;
 
 /// Not a test of its own: the process that `a_killed_app_keeps_every_confirmed_message` kills.

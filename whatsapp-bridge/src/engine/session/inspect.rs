@@ -296,6 +296,57 @@ async fn unsaved_people() {
     println!("{report}");
     store.close().await;
 }
+/// C4 retest 2: the Archived row counts 15 fewer than the phone's, and reactions to calls never show.
+/// Counts and kinds only (SEC-LOG-01).
+const ARCHIVED_AND_CALLS: &[(&str, &str)] = &[
+    ("archived flag by folder: archived folder kind count counted", "SELECT printf('%d %d %d %d %d', archived, folder, kind, count(*), sum(unread > 0 OR marked_unread)) FROM chat WHERE archived = 1 OR folder = 2 GROUP BY archived, folder, kind"),
+    ("archived and counted: unread_older_only after_read_only both marked_only", "SELECT printf('%d %d %d %d', sum(unread_older > 0 AND unread = unread_older), sum(unread_older = 0 AND unread > 0), sum(unread_older > 0 AND unread > unread_older), sum(unread = 0 AND marked_unread)) FROM chat WHERE folder = 2"),
+    ("archived, not counted: newest_from_others newest_mine newest_call_or_notice no_message", "SELECT printf('%d %d %d %d',
+        sum(n.kind IS NOT NULL AND n.kind NOT IN (0, 16) AND n.sender_key <> 0), sum(n.kind IS NOT NULL AND n.kind NOT IN (0, 16) AND n.sender_key = 0),
+        sum(n.kind IN (0, 16)), sum(n.kind IS NULL))
+        FROM chat AS c LEFT JOIN message AS n ON n.msg_id = (SELECT m.msg_id FROM message AS m WHERE m.chat_id = c.chat_id AND m.deleted_for_me = 0 ORDER BY m.ts_ms DESC, m.msg_id DESC LIMIT 1)
+        WHERE c.folder = 2 AND c.unread = 0 AND c.marked_unread = 0"),
+    ("archived, not counted, newest from others: read_point_set read_point_at_newest days_since_newest<=2 <=7 older", "SELECT printf('%d %d %d %d %d', sum(c.read_ts_ms > 0), sum((c.read_ts_ms, c.read_msg_id) >= (n.ts_ms, n.msg_id)),
+        sum(n.ts_ms >= now - 2 * 86400000), sum(n.ts_ms < now - 2 * 86400000 AND n.ts_ms >= now - 7 * 86400000), sum(n.ts_ms < now - 7 * 86400000))
+        FROM chat AS c JOIN message AS n ON n.msg_id = (SELECT m.msg_id FROM message AS m WHERE m.chat_id = c.chat_id AND m.deleted_for_me = 0 AND m.kind NOT IN (0, 16) ORDER BY m.ts_ms DESC, m.msg_id DESC LIMIT 1),
+             (SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER) AS now)
+        WHERE c.folder = 2 AND c.unread = 0 AND c.marked_unread = 0 AND n.sender_key <> 0"),
+    ("archived, not counted, newest from others: newest_after_link received_live", "SELECT printf('%d %d', sum(n.ts_ms >= ((SELECT min(day) FROM counter) + 1) * 86400000), sum(n.ts_source = 0 AND n.local_ts_ms - n.ts_ms < 600000))
+        FROM chat AS c JOIN message AS n ON n.msg_id = (SELECT m.msg_id FROM message AS m WHERE m.chat_id = c.chat_id AND m.deleted_for_me = 0 AND m.kind NOT IN (0, 16) ORDER BY m.ts_ms DESC, m.msg_id DESC LIMIT 1)
+        WHERE c.folder = 2 AND c.unread = 0 AND c.marked_unread = 0 AND n.sender_key <> 0"),
+    ("merged chats and people", "SELECT printf('%d %d', (SELECT count(*) FROM merged_chat), (SELECT count(*) FROM merged_person))"),
+    ("counters about reading, archiving and app state, all days", "SELECT printf('%s %d', name, sum(value)) FROM counter WHERE name LIKE '%read%' OR name LIKE '%archiv%' OR name LIKE '%unread%' OR name LIKE '%state%' OR name LIKE '%mark%' GROUP BY name ORDER BY name"),
+    ("calls: type with_seconds count", "SELECT printf('%s %d %d', json_extract(details, '$.type'), json_extract(details, '$.seconds') IS NOT NULL, count(*)) FROM message WHERE kind = 16 AND lower(json_extract(details, '$.type')) GLOB 'call_*' GROUP BY json_extract(details, '$.type'), json_extract(details, '$.seconds') IS NOT NULL"),
+    ("calls: mine count", "SELECT printf('%d %d', sender_key = 0, count(*)) FROM message WHERE kind = 16 AND json_extract(details, '$.type') LIKE '%call%' GROUP BY sender_key = 0"),
+    ("counters about calls, all days", "SELECT printf('%s %d', name, sum(value)) FROM counter WHERE name LIKE '%call%' GROUP BY name"),
+    ("waiting rows: count with_reactions id_of_a_call", "SELECT printf('%d %d %d', count(*), sum(EXISTS (SELECT 1 FROM reaction AS r WHERE r.msg_id = m.msg_id)),
+        sum(EXISTS (SELECT 1 FROM message AS k WHERE k.chat_id = m.chat_id AND k.wa_id = 'call-' || m.wa_id))) FROM message AS m WHERE m.kind = 0"),
+    ("waiting rows with reactions: mine_reaction days_old<=2 id_length", "SELECT printf('%d %d %d', r.sender_key = 0, r.ts_ms >= CAST(unixepoch('subsec') * 1000 AS INTEGER) - 2 * 86400000, length(m.wa_id)) FROM message AS m JOIN reaction AS r ON r.msg_id = m.msg_id WHERE m.kind = 0 ORDER BY r.ts_ms DESC LIMIT 20"),
+    ("call notices: id_length", "SELECT printf('%d %d', length(wa_id) - 5, count(*)) FROM message WHERE wa_id LIKE 'call-%' GROUP BY length(wa_id)"),
+];
+
+#[tokio::test]
+#[ignore = "looks at a copy of the app's store; see the file's comment"]
+async fn archived_and_calls() {
+    let store = open_copy();
+    let report = store
+        .read(|c: &mut SqliteConnection| {
+            let mut out = String::new();
+            for (title, sql) in ARCHIVED_AND_CALLS {
+                out.push_str(&format!("== {title}\n"));
+                match rows::<Text, String>(c, sql, &[]) {
+                    Ok(lines) => lines.iter().for_each(|line| out.push_str(&format!("{line}\n"))),
+                    Err(error) => out.push_str(&format!("(failed: {error:?})\n")),
+                }
+            }
+            Ok::<_, StoreError>(out)
+        })
+        .await
+        .expect("read");
+    println!("{report}");
+    store.close().await;
+}
+
 /// The kinds of messages People can't show yet and of notices, for plan-09 C4 (Meta AI replies,
 /// business messages, calls). Kinds, field numbers, notice types and counts only (SEC-LOG-01).
 const TYPES: &[(&str, &str)] = &[

@@ -42,7 +42,9 @@ struct Recording {
 
 fn recordings() -> Vec<Recording> {
     let native = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("the native folder");
-    let Ok(runs) = std::fs::read_dir(native.join("fixtures-local")) else { return Vec::new() };
+    // A copy of the folders can read the recordings where they are (PEOPLE_FIXTURES), only reading them.
+    let folder = std::env::var_os("PEOPLE_FIXTURES").map_or_else(|| native.join("fixtures-local"), std::path::PathBuf::from);
+    let Ok(runs) = std::fs::read_dir(folder) else { return Vec::new() };
     let mut runs: Vec<_> = runs.flatten().map(|run| run.path()).filter(|run| run.join("events.jsonl").is_file()).collect();
     runs.sort();
     runs.iter().map(|run| read(run)).collect()
@@ -520,6 +522,44 @@ fn who_group_notices_name() {
         }
         println!("== {}", recording.name);
         report.iter().for_each(|(key, n)| println!("{key}: {n}"));
+    }
+}
+
+/// Whom the stored group notices can still name (C4 retest, old notices): for each ID in a notice's
+/// values, what the store knows of that person after the recording, by the notice's type. Counts only.
+#[tokio::test]
+#[ignore = "reads the local recordings; counts only"]
+async fn whom_stored_notices_can_name() {
+    for recording in recordings() {
+        let (_folder, ingest) = play(&recording, Way { per_commit: 256, history_at_once: false, times: 1 }).await;
+        println!("== {}", recording.name);
+        let report = ids(
+            &ingest,
+            "SELECT t || ' | ' || what || ': ' || count(*) FROM (
+                 SELECT json_extract(m.details, '$.type') AS t,
+                        CASE WHEN j.jid IS NULL THEN 'no one by that ID'
+                             WHEN coalesce(p.saved_name, p.verified_name, p.push_name) IS NOT NULL THEN 'a name'
+                             WHEN p.pn IS NOT NULL THEN 'a number'
+                             WHEN p.hidden_number IS NOT NULL THEN 'a partly hidden number'
+                             ELSE 'only the LID' END
+                        || CASE WHEN v.value LIKE '%@lid' THEN ' (named by LID)' ELSE ' (named by number)' END AS what
+                 FROM message AS m JOIN chat AS c ON c.chat_id = m.chat_id AND c.kind = 1,
+                      json_each(m.details, '$.values') AS v
+                 LEFT JOIN person_jid AS j ON j.jid = v.value LEFT JOIN person AS p ON p.person_id = j.person_id
+                 WHERE m.kind = 16 AND json_valid(m.details) AND v.value LIKE '%@%')
+             GROUP BY t, what ORDER BY t, what",
+        )
+        .await;
+        report.iter().for_each(|line| println!("  {line}"));
+        let marked = ids(
+            &ingest,
+            "SELECT json_extract(details, '$.type') || ': ' || count(*) || ' notices, ' || count(CASE WHEN json_extract(details, '$.by') = 'unknown' THEN 1 END)
+                 || ' by unknown, ' || count(CASE WHEN coalesce(json_array_length(details, '$.values'), 0) = 0 THEN 1 END) || ' without values'
+             FROM message WHERE kind = 16 AND json_valid(details) AND chat_id IN (SELECT chat_id FROM chat WHERE kind = 1)
+             GROUP BY json_extract(details, '$.type') ORDER BY 1",
+        )
+        .await;
+        marked.iter().for_each(|line| println!("  {line}"));
     }
 }
 

@@ -316,6 +316,37 @@ async fn a_new_reaction_shows_in_the_chat_list() {
     assert_eq!(row(folder(&ingest, Folder::Chats).await, ANA), None, "Ana's to her own message doesn't show");
 }
 
+/// A place in the list and in a reaction line: its name, else its address, else nothing, which the
+/// app shows as "Location" (C4 retest 2: the phone names the place).
+#[tokio::test]
+async fn a_place_is_named_in_the_chat_list() {
+    use whatsapp_rust::buffa::MessageField;
+    use whatsapp_rust::waproto::whatsapp as wa;
+    let place = |name: Option<&str>, address: Option<&str>| wa::Message {
+        location_message: MessageField::some(wa::message::LocationMessage {
+            degrees_latitude: Some(52.5),
+            degrees_longitude: Some(13.4),
+            name: name.map(Into::into),
+            address: address.map(Into::into),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let (_folder, ingest) = start("place-words").await;
+    let shown = |chats: Vec<Chat>| chats.into_iter().next().and_then(|chat| chat.preview).expect("a preview");
+    play(&ingest, &[message(ANA, ANA, "L1", 100, place(Some("A made-up cafe"), Some("1 Made-up Road")))]).await;
+    assert_eq!(shown(folder(&ingest, Folder::Chats).await).text.as_deref(), Some("A made-up cafe"));
+    play(&ingest, &[message(ANA, ANA, "L2", 110, place(None, Some("1 Made-up Road")))]).await;
+    assert_eq!(shown(folder(&ingest, Folder::Chats).await).text.as_deref(), Some("1 Made-up Road"));
+    play(&ingest, &[message(ANA, ANA, "L3", 120, place(None, None))]).await;
+    assert_eq!(shown(folder(&ingest, Folder::Chats).await).text, None, "the app says \"Location\"");
+
+    play(&ingest, &[message(ANA, ME_PN, "R1", 130, reaction("L2", false, None, "👍", 130))]).await;
+    let line = shown(folder(&ingest, Folder::Chats).await).reaction.expect("the user's reaction");
+    let line: serde_json::Value = serde_json::from_str(&line).expect("json");
+    assert_eq!((line["kind"].as_i64(), line["text"].as_str()), (Some(10), Some("1 Made-up Road")));
+}
+
 #[tokio::test]
 async fn a_chat_that_became_part_of_another_is_still_found() {
     let (_folder, ingest) = start("merged").await;

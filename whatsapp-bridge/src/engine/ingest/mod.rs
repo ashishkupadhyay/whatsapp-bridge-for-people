@@ -428,7 +428,7 @@ fn happened(b: &mut Batch, event: &Event) -> Result<(), StoreError> {
         }
         Event::IncomingCall(call) => calls::incoming(b, call)?,
         Event::MissedCall(call) => calls::missed(b, call)?,
-        Event::CallLogSync(_) => b.count("later_calls"),
+        Event::CallLogSync(sync) => calls::logged(b, sync)?,
         _ => b.count("later_others"),
     }
     Ok(())
