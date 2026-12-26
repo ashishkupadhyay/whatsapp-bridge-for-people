@@ -55,6 +55,8 @@ pub(super) fn chat(chat: &Chat) -> Value {
         // The file's name in the avatars folder; "pictureDue": the app asks with `pe_picture` (C3b).
         "picture": chat.picture.as_ref().and_then(|p| p.local_path.as_deref()),
         "pictureDue": picture_due(chat),
+        // The draft the row shows, "Draft: …", dated `lastTsMs` (D2).
+        "draft": chat.draft.as_ref().map(|(text, _)| text),
     })
 }
 

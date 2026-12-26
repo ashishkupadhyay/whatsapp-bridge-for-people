@@ -44,6 +44,8 @@ pub(crate) struct Chat {
     pub(crate) preview: Option<Preview>,
     /// The profile photo, once it was asked for (C3b).
     pub(crate) picture: Option<Picture>,
+    /// The draft the list shows instead of the newest message (D2): its text and when the user left it.
+    pub(crate) draft: Option<(String, i64)>,
 }
 type ChatColumns = (
     BigInt,
@@ -63,6 +65,7 @@ type ChatColumns = (
     Nullable<PersonColumns>,
     Nullable<PreviewColumns>,
     Nullable<(Nullable<Text>, BigInt)>,
+    Nullable<(Text, BigInt)>,
 );
 
 /// A chat's profile photo as far as the list shows it: the file in the avatars folder, if any, and
@@ -233,13 +236,14 @@ fn select(rest: &str) -> String {
                 c.history_complete, {writing}, {},
                 m.msg_id, m.kind, substr({}, 1, 300), f.file_name, f.duration_ms, m.revoked,
                 {ack}, m.send_error, {}, {}, {}, {}, {},
-                v.local_path, v.asked_ms
+                v.local_path, v.asked_ms, substr(d.listed_text, 1, 300), d.listed_ms
          FROM chat AS c
          LEFT JOIN person AS p ON p.person_id = c.person_id
          LEFT JOIN message AS m ON m.msg_id = c.last_msg_id
          LEFT JOIN media AS f ON f.msg_id = c.last_msg_id
          LEFT JOIN person AS s ON s.person_id = m.sender_key
          LEFT JOIN picture AS v ON v.kind = iif(c.kind = 0, 0, 1) AND v.owner_id = iif(c.kind = 0, c.person_id, c.chat_id)
+         LEFT JOIN draft AS d ON d.chat_id = c.chat_id AND d.listed_text IS NOT NULL
          {rest}",
         person("p.person_id", "p"),
         words("m"),

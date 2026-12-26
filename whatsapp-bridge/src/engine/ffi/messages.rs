@@ -39,7 +39,11 @@ pub unsafe extern "C" fn pe_open_chat(engine: *mut c_void, chat: i64, count: c_i
             let page = messages::page(c, chat, Part::Newest, i64::from(count))?;
             let named = crate::engine::query::mentions::named(c, &page.messages)?;
             let draft = crate::engine::sends::draft(c, chat)?;
-            Ok(rows::opened(rev, &opening, &page, &named, draft.as_deref()))
+            let quoted = match draft.as_ref().and_then(|draft| draft.quoted) {
+                Some(id) => messages::by_id(c, chat, id)?,
+                None => None,
+            };
+            Ok(rows::opened(rev, &opening, &page, &named, draft.as_ref().map(|draft| draft.text.as_str()), quoted.as_ref()))
         })
     })
 }

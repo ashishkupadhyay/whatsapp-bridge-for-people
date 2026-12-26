@@ -26,16 +26,17 @@ unsafe fn text_of(text: *const c_char, most: usize, empty_ok: bool) -> Result<St
     Ok(text)
 }
 
-/// The user sent `text` (UTF-8) in `chat`: stored at once, and sent while the connection is up, as
-/// `{"id": …}`, the message's ID. `WA_ERR_NOT_FOUND`: no such chat; `WA_ERR_REMOTE`: the user can't
-/// write there (the chat row's `writing`); `WA_ERR_TOO_LARGE`: longer than WhatsApp takes.
+/// The user sent `text` (UTF-8) in `chat`, answering message `quoted` (0: none; D2): stored at once,
+/// and sent while the connection is up, as `{"id": …}`, the message's ID. `WA_ERR_NOT_FOUND`: no such
+/// chat; `WA_ERR_REMOTE`: the user can't write there (the chat row's `writing`); `WA_ERR_TOO_LARGE`:
+/// longer than WhatsApp takes. A `quoted` that went meanwhile is left out.
 ///
 /// SAFETY: see `engine` in `mod.rs`; `text` is null or a NUL-terminated string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pe_send_text(engine: *mut c_void, chat: i64, text: *const c_char, request_id: u64) -> c_int {
+pub unsafe extern "C" fn pe_send_text(engine: *mut c_void, chat: i64, text: *const c_char, quoted: i64, request_id: u64) -> c_int {
     ffi_guard("pe_send_text", WA_ERR_PANIC, || {
         let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
-        if chat <= 0 {
+        if chat <= 0 || quoted < 0 {
             return WA_ERR_INVALID_ARGUMENT;
         }
         let text = match unsafe { text_of(text, sends::MAX_TEXT_CHARS, false) } {
@@ -43,7 +44,7 @@ pub unsafe extern "C" fn pe_send_text(engine: *mut c_void, chat: i64, text: *con
             Err(status) => return status,
         };
         let sending = match engine.slot.lock_or_recover().running() {
-            Some(running) => running.session.send_text(chat, text),
+            Some(running) => running.session.send_text(chat, text, (quoted > 0).then_some(quoted)),
             None => return WA_ERR_NO_CLIENT,
         };
         let completion = match Completion::try_new(request_id) {
@@ -94,15 +95,24 @@ fn futures_either(
     Box::pin(doing)
 }
 
-/// The text left in `chat`'s message box (UX-CHAT-22); empty forgets it. It comes back with
-/// `pe_open_chat` as `draft`.
+/// The text left in `chat`'s message box (UX-CHAT-22) and the message its reply bar answers
+/// (`quoted`, 0: none; D2); both empty forget it. It comes back with `pe_open_chat` as `draft` and
+/// `draftQuoted`. `leaving` 1: the user left the chat, or People closes: the chat list shows it now;
+/// 0: a save while typing, which the list doesn't show yet.
 ///
 /// SAFETY: see `engine` in `mod.rs`; `text` is null or a NUL-terminated string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pe_save_draft(engine: *mut c_void, chat: i64, text: *const c_char, request_id: u64) -> c_int {
+pub unsafe extern "C" fn pe_save_draft(
+    engine: *mut c_void,
+    chat: i64,
+    text: *const c_char,
+    quoted: i64,
+    leaving: c_int,
+    request_id: u64,
+) -> c_int {
     ffi_guard("pe_save_draft", WA_ERR_PANIC, || {
         let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
-        if chat <= 0 {
+        if chat <= 0 || quoted < 0 || !(0..=1).contains(&leaving) {
             return WA_ERR_INVALID_ARGUMENT;
         }
         let text = match unsafe { text_of(text, sends::MAX_DRAFT_CHARS, true) } {
@@ -110,7 +120,7 @@ pub unsafe extern "C" fn pe_save_draft(engine: *mut c_void, chat: i64, text: *co
             Err(status) => return status,
         };
         let saving = match engine.slot.lock_or_recover().running() {
-            Some(running) => running.session.save_draft(chat, text),
+            Some(running) => running.session.save_draft(chat, text, (quoted > 0).then_some(quoted), leaving == 1),
             None => return WA_ERR_NO_CLIENT,
         };
         let completion = match Completion::try_new(request_id) {
@@ -136,25 +146,28 @@ mod tests {
         let null = std::ptr::null_mut();
         // SAFETY: every pointer is null, a live engine, or a NUL-terminated string that outlives the call.
         unsafe {
-            assert_eq!(pe_send_text(null, 1, text.as_ptr(), 1), WA_ERR_NO_CLIENT);
+            assert_eq!(pe_send_text(null, 1, text.as_ptr(), 0, 1), WA_ERR_NO_CLIENT);
             assert_eq!(pe_unsent(null, 1, 1, 1), WA_ERR_NO_CLIENT);
-            assert_eq!(pe_save_draft(null, 1, text.as_ptr(), 1), WA_ERR_NO_CLIENT);
+            assert_eq!(pe_save_draft(null, 1, text.as_ptr(), 0, 0, 1), WA_ERR_NO_CLIENT);
         }
         let engine = pe_create();
         assert!(!engine.is_null());
         unsafe {
-            assert_eq!(pe_send_text(engine, 0, text.as_ptr(), 1), WA_ERR_INVALID_ARGUMENT);
-            assert_eq!(pe_send_text(engine, 1, std::ptr::null(), 1), WA_ERR_INVALID_ARGUMENT);
-            assert_eq!(pe_send_text(engine, 1, spaces.as_ptr(), 1), WA_ERR_INVALID_ARGUMENT, "nothing to send");
-            assert_eq!(pe_send_text(engine, 1, long.as_ptr(), 1), WA_ERR_TOO_LARGE);
+            assert_eq!(pe_send_text(engine, 0, text.as_ptr(), 0, 1), WA_ERR_INVALID_ARGUMENT);
+            assert_eq!(pe_send_text(engine, 1, std::ptr::null(), 0, 1), WA_ERR_INVALID_ARGUMENT);
+            assert_eq!(pe_send_text(engine, 1, spaces.as_ptr(), 0, 1), WA_ERR_INVALID_ARGUMENT, "nothing to send");
+            assert_eq!(pe_send_text(engine, 1, long.as_ptr(), 0, 1), WA_ERR_TOO_LARGE);
             assert_eq!(pe_unsent(engine, 0, 1, 1), WA_ERR_INVALID_ARGUMENT);
             assert_eq!(pe_unsent(engine, 1, 2, 1), WA_ERR_INVALID_ARGUMENT);
-            assert_eq!(pe_save_draft(engine, 0, text.as_ptr(), 1), WA_ERR_INVALID_ARGUMENT);
-            assert_eq!(pe_save_draft(engine, 1, long.as_ptr(), 1), WA_ERR_TOO_LARGE);
+            assert_eq!(pe_save_draft(engine, 0, text.as_ptr(), 0, 0, 1), WA_ERR_INVALID_ARGUMENT);
+            assert_eq!(pe_save_draft(engine, 1, long.as_ptr(), 0, 0, 1), WA_ERR_TOO_LARGE);
+            assert_eq!(pe_save_draft(engine, 1, text.as_ptr(), -1, 0, 1), WA_ERR_INVALID_ARGUMENT);
+            assert_eq!(pe_save_draft(engine, 1, text.as_ptr(), 0, 2, 1), WA_ERR_INVALID_ARGUMENT);
+            assert_eq!(pe_send_text(engine, 1, text.as_ptr(), -1, 1), WA_ERR_INVALID_ARGUMENT);
             // Not started yet; an empty draft is a draft to forget.
-            assert_eq!(pe_send_text(engine, 1, text.as_ptr(), 1), WA_ERR_NO_CLIENT);
+            assert_eq!(pe_send_text(engine, 1, text.as_ptr(), 0, 1), WA_ERR_NO_CLIENT);
             assert_eq!(pe_unsent(engine, 1, 0, 1), WA_ERR_NO_CLIENT);
-            assert_eq!(pe_save_draft(engine, 1, spaces.as_ptr(), 1), WA_ERR_NO_CLIENT);
+            assert_eq!(pe_save_draft(engine, 1, spaces.as_ptr(), 0, 1, 1), WA_ERR_NO_CLIENT);
             pe_destroy(engine);
         }
     }

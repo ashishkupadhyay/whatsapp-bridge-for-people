@@ -98,8 +98,9 @@ pub(crate) enum Refused {
 /// The user sent `text` in `chat`: the message and its outbox row, under the WhatsApp ID `wa_id`,
 /// with the chat's draft gone and the chat read up to it, as on the phone (SEC-PRIV-06: the user
 /// acted). Returns the message's ID. The chat is the one the text was written in, whatever is on the
-/// screen by now (pitfall on `CurrentChat`).
-pub(crate) fn send_text(b: &mut Batch, chat: i64, wa_id: &str, text: &str) -> Result<Result<i64, Refused>, StoreError> {
+/// screen by now (pitfall on `CurrentChat`). `quoted`: the message it answers (D2, `replies.rs`); one
+/// that went meanwhile is left out, and the text goes on its own.
+pub(crate) fn send_text(b: &mut Batch, chat: i64, wa_id: &str, text: &str, quoted: Option<i64>) -> Result<Result<i64, Refused>, StoreError> {
     match writing(b.c, chat)? {
         None => return Ok(Err(Refused::NoChat)),
         Some(can) if can == Writing::Yes as i64 => {}
@@ -133,6 +134,10 @@ pub(crate) fn send_text(b: &mut Batch, chat: i64, wa_id: &str, text: &str) -> Re
         Some(&[][..]),
         now,
     )?;
+    if let Some(quoted) = quoted {
+        let answered = super::replies::answer(b, id, chat, quoted)?;
+        b.count(if answered { "replies_stored" } else { "replies_without_their_message" });
+    }
     sql!(b.c, "DELETE FROM draft WHERE chat_id = ?", chat)?;
     if unread {
         super::outbox::mark_read(b, chat, Place { ts_ms: now, id })?;
@@ -147,6 +152,8 @@ pub(crate) fn send_text(b: &mut Batch, chat: i64, wa_id: &str, text: &str) -> Re
 pub(crate) struct Due {
     pub(crate) outbox_id: i64,
     pub(crate) chat_id: i64,
+    /// The message's row, for what it answers (`replies::quoted`).
+    pub(crate) msg_id: i64,
     pub(crate) wa_id: String,
     /// Where it goes: the group's ID, or the person's, the LID first, as the read receipts go.
     pub(crate) to: String,
@@ -194,9 +201,9 @@ pub(crate) fn due(c: &mut SqliteConnection, now_ms: i64) -> Result<Vec<Due>, Sto
         // The message went (deleted for the user): `drop_unsendable` takes it. A chat without an
         // address goes with an empty one, which counts as a failed try and ends "Not sent": skipped
         // here, it would stay due and keep the loop awake.
-        let (Some(_), Some(text)) = (message, text) else { continue };
+        let (Some(msg_id), Some(text)) = (message, text) else { continue };
         let to = to.unwrap_or_default();
-        due.push(Due { outbox_id, chat_id, wa_id, to, group: kind == 1, text, expiry_s, attempts, unanswered: state == WRITTEN, late_from_ms: next_ms });
+        due.push(Due { outbox_id, chat_id, msg_id, wa_id, to, group: kind == 1, text, expiry_s, attempts, unanswered: state == WRITTEN, late_from_ms: next_ms });
         // One at a time per chat: the next goes after this one was written.
         waiting_chats.push(chat_id);
     }
@@ -361,24 +368,86 @@ pub(crate) fn next_due(c: &mut SqliteConnection, now_ms: i64) -> Result<Option<i
         .map(Option::flatten)
 }
 
-/// The user's unsent text in `chat`, kept for when it opens again (UX-CHAT-22). Empty text forgets it.
-pub(crate) fn save_draft(b: &mut Batch, chat: i64, text: &str) -> Result<(), StoreError> {
+/// What the user left in a chat's message box: the text, and the message the reply bar answers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Draft {
+    pub(crate) text: String,
+    pub(crate) quoted: Option<i64>,
+}
+
+/// The user's unsent text in `chat`, kept for when it opens again (UX-CHAT-22), with the message it
+/// answers (D2); nothing in both forgets it. `leaving`: the user left the chat (or People closes), so
+/// the chat list shows it now, "Draft: …" with this time, and the chat takes its place by it (D2, as
+/// the phone shows it). Saves while typing keep what the list shows: the row doesn't move under the
+/// user's eyes, and a crash loses at most the last pause.
+pub(crate) fn save_draft(b: &mut Batch, chat: i64, text: &str, quoted: Option<i64>, leaving: bool) -> Result<(), StoreError> {
     let text = clean_text(text);
-    if text.trim().is_empty() {
-        sql!(b.c, "DELETE FROM draft WHERE chat_id = ?", chat)?;
-    } else {
-        sql!(
-            b.c,
-            "INSERT INTO draft (chat_id, text, saved_ms) SELECT chat_id, ?, ? FROM chat WHERE chat_id = ?
-             ON CONFLICT (chat_id) DO UPDATE SET text = excluded.text, saved_ms = excluded.saved_ms",
-            &text,
-            b.now_ms,
-            chat,
-        )?;
+    let quoted = match quoted {
+        Some(quoted) if super::replies::answerable(b.c, chat, quoted)? => Some(quoted),
+        _ => None,
+    };
+    let empty = text.trim().is_empty() && quoted.is_none();
+    if empty {
+        if leaving {
+            if sql!(b.c, "DELETE FROM draft WHERE chat_id = ?", chat)? > 0 {
+                b.touch(chat);
+            }
+        } else {
+            // Emptied while typing: the list keeps its line until the user leaves.
+            sql!(b.c, "DELETE FROM draft WHERE chat_id = ? AND listed_text IS NULL", chat)?;
+            sql!(b.c, "UPDATE draft SET text = '', quoted_msg_id = NULL, saved_ms = ? WHERE chat_id = ?", b.now_ms, chat)?;
+        }
+        return Ok(());
+    }
+    let listed = (leaving && !text.trim().is_empty()).then_some(text.as_str());
+    let saved = sql!(
+        b.c,
+        "INSERT INTO draft (chat_id, text, saved_ms, quoted_msg_id, listed_text, listed_ms)
+         SELECT chat_id, ?, ?, ?, ?, iif(? IS NULL, 0, ?) FROM chat WHERE chat_id = ?
+         ON CONFLICT (chat_id) DO UPDATE SET text = excluded.text, saved_ms = excluded.saved_ms,
+             quoted_msg_id = excluded.quoted_msg_id,
+             listed_text = iif(?, excluded.listed_text, draft.listed_text),
+             listed_ms = iif(?, excluded.listed_ms, draft.listed_ms)",
+        &text,
+        b.now_ms,
+        quoted,
+        listed,
+        listed,
+        b.now_ms,
+        chat,
+        leaving,
+        leaving,
+    )?;
+    if leaving && saved > 0 {
+        b.touch(chat);
     }
     Ok(())
 }
 
-pub(crate) fn draft(c: &mut SqliteConnection, chat: i64) -> Result<Option<String>, StoreError> {
-    row!(c, Text, "SELECT text FROM draft WHERE chat_id = ?", chat)
+pub(crate) fn draft(c: &mut SqliteConnection, chat: i64) -> Result<Option<Draft>, StoreError> {
+    let found: Option<(String, Option<i64>)> =
+        row!(c, (Text, Nullable<BigInt>), "SELECT text, quoted_msg_id FROM draft WHERE chat_id = ?", chat)?;
+    Ok(found
+        .map(|(text, quoted)| Draft { text, quoted })
+        .filter(|draft| !draft.text.is_empty() || draft.quoted.is_some()))
+}
+/// At start no chat is open, so a draft that was only saved while typing is one the user left, when
+/// People closed or stopped: the list shows it now, from when it was last typed (D2). One left empty
+/// goes. No write when there is nothing to do (REL-SEND-07).
+pub(crate) fn list_left_drafts(b: &mut Batch) -> Result<(), StoreError> {
+    let left = "listed_text IS NOT nullif(text, '') OR (text = '' AND quoted_msg_id IS NULL)";
+    let chats = rows::<BigInt, i64>(b.c, &format!("SELECT chat_id FROM draft WHERE {left}"), &[])?;
+    if chats.is_empty() {
+        return Ok(());
+    }
+    sql!(b.c, "DELETE FROM draft WHERE text = '' AND quoted_msg_id IS NULL")?;
+    sql!(
+        b.c,
+        "UPDATE draft SET listed_text = nullif(text, ''), listed_ms = iif(text = '', 0, saved_ms)
+         WHERE listed_text IS NOT nullif(text, '')"
+    )?;
+    for chat in chats {
+        b.touch(chat);
+    }
+    Ok(())
 }

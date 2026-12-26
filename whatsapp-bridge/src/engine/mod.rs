@@ -9,6 +9,9 @@ mod names;
 #[cfg(test)]
 mod names_tests;
 mod outbox;
+mod replies;
+#[cfg(test)]
+mod replies_tests;
 mod sends;
 #[cfg(test)]
 mod sends_tests;

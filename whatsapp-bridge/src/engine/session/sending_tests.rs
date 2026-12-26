@@ -6,6 +6,7 @@ use super::status::{Phase, Status};
 use crate::engine::ingest::Ingest;
 use crate::engine::ingest::tests::{BEN, event, jid, message, one, play, start, text, time};
 use crate::engine::outbox_tests::chat_and_places;
+use crate::engine::replies::Quoted;
 use crate::engine::sends;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -22,7 +23,7 @@ struct Library {
 
 #[async_trait]
 impl Writer for Library {
-    async fn write_text(&self, to: &Jid, wa_id: &str, _text: &str, expiry_s: u32) -> Result<(), NotWritten> {
+    async fn write_text(&self, to: &Jid, wa_id: &str, _text: &str, expiry_s: u32, _quoted: Option<&Quoted>) -> Result<(), NotWritten> {
         self.written.lock().expect("written").push((to.to_string(), wa_id.to_owned(), expiry_s));
         Ok(())
     }
@@ -54,7 +55,7 @@ async fn a_message_waits_offline_goes_once_connected_and_again_under_its_id_afte
     let (_folder, ingest) = start("sending-reconnect").await;
     play(&ingest, &[message(BEN, BEN, "B1", 10, text("hi"))]).await;
     let (ben, _) = chat_and_places(&ingest, BEN).await;
-    ingest.write(move |b| sends::send_text(b, ben, "3EB0LOOP1", "made up")).await.expect("stored").expect("sent");
+    ingest.write(move |b| sends::send_text(b, ben, "3EB0LOOP1", "made up", None)).await.expect("stored").expect("sent");
 
     let library = Library::default();
     let (status, connected) = watch::channel(Status::START);
@@ -88,7 +89,7 @@ async fn messages_of_a_chat_go_in_order_each_after_the_ack_of_the_one_before() {
     play(&ingest, &[message(BEN, BEN, "B1", 10, text("hi"))]).await;
     let (ben, _) = chat_and_places(&ingest, BEN).await;
     for id in ["3EB0ORD1", "3EB0ORD2", "3EB0ORD3"] {
-        ingest.write(move |b| sends::send_text(b, ben, id, "made up")).await.expect("stored").expect("sent");
+        ingest.write(move |b| sends::send_text(b, ben, id, "made up", None)).await.expect("stored").expect("sent");
     }
     let library = Library::default();
     let (_status, connected) = watch::channel(up());
@@ -126,7 +127,7 @@ async fn connected_with_nothing_to_send_or_waiting_for_an_ack_it_makes_no_commit
         assert_eq!(*committed.borrow(), settled, "nothing to send: no commit");
         // Two messages: the first is written and waits for its ack, the second waits behind it.
         for id in ["3EB0IDLE1", "3EB0IDLE2"] {
-            ingest.write(move |b| sends::send_text(b, ben, id, "made up")).await.expect("stored").expect("sent");
+            ingest.write(move |b| sends::send_text(b, ben, id, "made up", None)).await.expect("stored").expect("sent");
         }
         timeout(Duration::from_secs(10), library.wait_for(1)).await.expect("the first is written");
         sleep(Duration::from_millis(400)).await;

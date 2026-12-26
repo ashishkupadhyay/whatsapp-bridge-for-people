@@ -9,6 +9,7 @@
 
 use super::status::{Phase, Status};
 use crate::engine::ingest::{Ingest, now_ms, stopped};
+use crate::engine::replies::{self, Quoted};
 use crate::engine::sends::{self, Due};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -34,23 +35,26 @@ const LATE_MS: i64 = 60_000;
 /// Who writes them. The tests have their own.
 #[async_trait]
 pub(super) trait Writer: Send + Sync {
-    /// Writes text `text` to `to` under the ID `wa_id`, with the chat's disappearing timer.
-    async fn write_text(&self, to: &Jid, wa_id: &str, text: &str, expiry_s: u32) -> Result<(), NotWritten>;
+    /// Writes text `text` to `to` under the ID `wa_id`, with the chat's disappearing timer, answering
+    /// `quoted` if it is a reply (D2).
+    async fn write_text(&self, to: &Jid, wa_id: &str, text: &str, expiry_s: u32, quoted: Option<&Quoted>) -> Result<(), NotWritten>;
 }
 
 pub(super) struct NotWritten;
 
 #[async_trait]
 impl Writer for Client {
-    async fn write_text(&self, to: &Jid, wa_id: &str, text: &str, expiry_s: u32) -> Result<(), NotWritten> {
+    async fn write_text(&self, to: &Jid, wa_id: &str, text: &str, expiry_s: u32, quoted: Option<&Quoted>) -> Result<(), NotWritten> {
         let mut options = SendOptions::default().with_message_id(wa_id);
-        // The timer goes in the message's context, which plain `conversation` text lacks.
-        let message = if expiry_s > 0 {
+        if expiry_s > 0 {
             options = options.with_ephemeral_expiration(expiry_s);
+        }
+        // The timer and the quote go in the message's context, which plain `conversation` text lacks.
+        let message = if expiry_s > 0 || quoted.is_some() {
             wa::Message {
                 extended_text_message: MessageField::some(wa::message::ExtendedTextMessage {
                     text: Some(text.to_owned()),
-                    context_info: MessageField::some(wa::ContextInfo::default()),
+                    context_info: MessageField::some(quoted.map(replies::context_info).unwrap_or_default()),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -175,7 +179,9 @@ async fn send(ingest: &Ingest, writer: &impl Writer, status: &watch::Receiver<St
         return ingest.write(move |b| sends::not_written(b, id, true)).await.is_ok();
     };
     let expiry_s = u32::try_from(text.expiry_s).unwrap_or(0);
-    let wrote = writer.write_text(&to, &text.wa_id, &text.text, expiry_s).await.is_ok();
+    let msg_id = text.msg_id;
+    let quoted = ingest.store().read(move |c| replies::quoted(c, msg_id)).await.ok().flatten();
+    let wrote = writer.write_text(&to, &text.wa_id, &text.text, expiry_s, quoted.as_ref()).await.is_ok();
     let up = connected(status);
     let kind = if text.group { "group" } else { "chat of two" };
     // A try that waited for its ack on an up connection counts; one the PC slept through doesn't.

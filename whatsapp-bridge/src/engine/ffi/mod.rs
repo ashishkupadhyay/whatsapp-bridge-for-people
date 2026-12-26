@@ -33,8 +33,10 @@ use std::time::Duration;
 // 4: `pe_download` and `pe_cancel_download` (C3a). 5: `pe_network` (C3a retest) and C3b's exports.
 // 6: `again` in `pe_download` (C3b retest 3). 7: `pe_frame_kept` (plan-09 performance, 2026-12-23).
 // 8: `pe_person_picture` and `pe_chat` (C3c). 9: sending (D1): `pe_send_text`, `pe_unsent`,
-// `pe_save_draft`, a chat's `writing` and an opened chat's `draft`.
-pub const PE_ABI_VERSION: u32 = 9;
+// `pe_save_draft`, a chat's `writing` and an opened chat's `draft`. 10: replies and listed drafts
+// (D2): `quoted` in `pe_send_text` and `pe_save_draft`, `leaving` in `pe_save_draft`, a chat's
+// `draft`, an opened chat's `draftQuoted`.
+pub const PE_ABI_VERSION: u32 = 10;
 
 /// Chats or messages one page may ask for.
 const MAX_PAGE: c_int = 500;

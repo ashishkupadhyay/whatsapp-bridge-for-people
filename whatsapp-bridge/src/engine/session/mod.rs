@@ -144,6 +144,8 @@ impl Session {
             ingest.restore_names_from(folder.to_owned());
         }
         recover::compare(&ingest, &*library).await?;
+        // No chat is open yet: drafts typed before People closed show in the list (D2).
+        ingest.write(super::sends::list_left_drafts).await?;
 
         let (inbox, events) = Ingest::inbox();
         let (send_status, status) = watch::channel(Status::START);
@@ -231,9 +233,10 @@ impl Session {
         &self,
         chat: i64,
         text: String,
+        quoted: Option<i64>,
     ) -> impl Future<Output = Result<Result<i64, super::sends::Refused>, StoreError>> + Send + 'static {
         let (ingest, wa_id) = (self.ingest.clone(), self.bot.client().generate_message_id());
-        async move { ingest.write(move |b| super::sends::send_text(b, chat, &wa_id, &text)).await }
+        async move { ingest.write(move |b| super::sends::send_text(b, chat, &wa_id, &text, quoted)).await }
     }
 
     /// The user's "Try again" on message `id` that wasn't sent. `false`: it isn't such a message.
@@ -248,10 +251,17 @@ impl Session {
         async move { ingest.write(move |b| super::sends::delete_unsent(b, id)).await }
     }
 
-    /// The text the user left in `chat`'s box, kept for when it opens again (UX-CHAT-22).
-    pub(crate) fn save_draft(&self, chat: i64, text: String) -> impl Future<Output = Result<(), StoreError>> + Send + 'static {
+    /// The text the user left in `chat`'s box and the message it answers, kept for when it opens again
+    /// (UX-CHAT-22); `leaving`: the list shows it now (`sends::save_draft`).
+    pub(crate) fn save_draft(
+        &self,
+        chat: i64,
+        text: String,
+        quoted: Option<i64>,
+        leaving: bool,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send + 'static {
         let ingest = self.ingest.clone();
-        async move { ingest.write(move |b| super::sends::save_draft(b, chat, &text)).await }
+        async move { ingest.write(move |b| super::sends::save_draft(b, chat, &text, quoted, leaving)).await }
     }
 
     /// The user played received voice note `id` here. The receipt goes when the connection is up.

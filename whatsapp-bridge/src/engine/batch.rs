@@ -130,9 +130,11 @@ impl<'c> Batch<'c> {
         sql!(
             self.c,
             "UPDATE chat SET last_msg_id = ?, rev = ?,
-                 last_ts_ms = coalesce(?, nullif(last_phone_ts_ms, 0), (
+                 last_ts_ms = max(coalesce(?, nullif(last_phone_ts_ms, 0), (
                      SELECT n.ts_ms FROM message AS n WHERE n.chat_id = chat.chat_id AND n.kind = 16
                      ORDER BY n.ts_ms DESC LIMIT 1), 0),
+                     -- A draft the list shows dates the row, as on the phone (D2; its place by it is a guess).
+                     coalesce((SELECT d.listed_ms FROM draft AS d WHERE d.chat_id = chat.chat_id AND d.listed_text IS NOT NULL), 0)),
                  folder = CASE
                      WHEN ? IS NULL AND (deleted_ms > 0 OR (kind = 0 AND cleared_before_ms = 0
                          AND NOT (pinned_ts_ms OR archived OR locked OR marked_unread))) THEN 0

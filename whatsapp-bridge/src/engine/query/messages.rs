@@ -309,6 +309,14 @@ pub(crate) fn by_key(
     Ok(found.pop())
 }
 
+/// Message `id` of `chat`, as the list shows it: the one a draft's reply bar answers (D2).
+pub(crate) fn by_id(c: &mut SqliteConnection, chat: i64, id: i64) -> Result<Option<Message>, StoreError> {
+    let sql = select("m.chat_id = ? AND m.msg_id = ?");
+    let mut found = load(c, &sql, &[chat.into(), id.into()])?;
+    add_reactions(c, &mut found)?;
+    Ok(found.pop())
+}
+
 /// Read one by one when they come on the screen: they are the largest part of a message.
 pub(crate) fn thumbnail(c: &mut SqliteConnection, id: i64) -> Result<Option<Vec<u8>>, StoreError> {
     row!(c, Binary, "SELECT jpeg FROM thumbnail WHERE msg_id = ?", id)

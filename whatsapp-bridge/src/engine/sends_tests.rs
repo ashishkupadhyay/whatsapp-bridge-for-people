@@ -24,7 +24,7 @@ async fn two_chats(ingest: &Ingest) -> (i64, i64) {
 }
 
 async fn send(ingest: &Ingest, chat: i64, wa_id: &'static str, now_ms: i64) -> Result<i64, Refused> {
-    at(ingest, now_ms, move |b| sends::send_text(b, chat, wa_id, "made up")).await
+    at(ingest, now_ms, move |b| sends::send_text(b, chat, wa_id, "made up", None)).await
 }
 
 async fn due(ingest: &Ingest, now_ms: i64) -> Vec<sends::Due> {
@@ -189,14 +189,14 @@ async fn a_disappearing_chats_message_carries_and_keeps_its_timer() {
 async fn drafts_are_kept_per_chat_and_go_when_sent() {
     let (_folder, ingest) = start("send-drafts").await;
     let (ben, group) = two_chats(&ingest).await;
-    at(&ingest, NOW, move |b| sends::save_draft(b, ben, "for Ben")).await;
-    at(&ingest, NOW, move |b| sends::save_draft(b, group, "for all")).await;
+    at(&ingest, NOW, move |b| sends::save_draft(b, ben, "for Ben", None, false)).await;
+    at(&ingest, NOW, move |b| sends::save_draft(b, group, "for all", None, false)).await;
     let draft = |chat: i64| ingest.store().read(move |c| sends::draft(c, chat));
-    assert_eq!(draft(ben).await.expect("read").as_deref(), Some("for Ben"));
-    assert_eq!(draft(group).await.expect("read").as_deref(), Some("for all"));
+    assert_eq!(draft(ben).await.expect("read").map(|d| d.text).as_deref(), Some("for Ben"));
+    assert_eq!(draft(group).await.expect("read").map(|d| d.text).as_deref(), Some("for all"));
     send(&ingest, ben, "3EB0SEND9", NOW).await.expect("stored");
     assert_eq!(draft(ben).await.expect("read"), None, "sent");
-    at(&ingest, NOW, move |b| sends::save_draft(b, group, "  ")).await;
+    at(&ingest, NOW, move |b| sends::save_draft(b, group, "  ", None, false)).await;
     assert_eq!(draft(group).await.expect("read"), None, "emptied");
 }
 
@@ -319,10 +319,10 @@ async fn the_stored_text_the_sent_text_and_the_draft_are_the_same_bytes() {
     let (_folder, ingest) = start("send-line-breaks").await;
     let (ben, _) = two_chats(&ingest).await;
     let typed = "Made\r\nup\rtext\u{1}";
-    at(&ingest, NOW, move |b| sends::save_draft(b, ben, typed)).await;
+    at(&ingest, NOW, move |b| sends::save_draft(b, ben, typed, None, false)).await;
     let draft = ingest.store().read(move |c| sends::draft(c, ben)).await.expect("read");
-    assert_eq!(draft.as_deref().map(str::as_bytes), Some(&b"Made\nup\ntext"[..]));
-    at(&ingest, NOW, move |b| sends::send_text(b, ben, "3EB0LINES", typed)).await.expect("stored");
+    assert_eq!(draft.as_ref().map(|d| d.text.as_bytes()), Some(&b"Made\nup\ntext"[..]));
+    at(&ingest, NOW, move |b| sends::send_text(b, ben, "3EB0LINES", typed, None)).await.expect("stored");
     let exact = "SELECT text = 'Made' || char(10) || 'up' || char(10) || 'text' FROM message WHERE wa_id = '3EB0LINES'";
     assert_eq!(one(&ingest, exact).await, 1, "stored with \\n only");
     assert_eq!(due(&ingest, NOW).await[0].text.as_bytes(), b"Made\nup\ntext", "what goes is what is stored");
@@ -335,8 +335,8 @@ async fn in_the_chat_with_oneself_a_message_the_server_has_shows_read() {
     play(&ingest, &[message(ME_PN, ME_PN, "S1", 20, text("note"))]).await;
     let me = chat_and_places(&ingest, ME_PN).await.0;
     assert_eq!(number(&ingest, format!("SELECT person_id FROM chat WHERE chat_id = {me}")).await, 0);
-    at(&ingest, NOW, move |b| sends::send_text(b, me, "3EB0SELF1", "made up")).await.expect("stored");
-    at(&ingest, NOW, move |b| sends::send_text(b, ben, "3EB0BEN9", "made up")).await.expect("stored");
+    at(&ingest, NOW, move |b| sends::send_text(b, me, "3EB0SELF1", "made up", None)).await.expect("stored");
+    at(&ingest, NOW, move |b| sends::send_text(b, ben, "3EB0BEN9", "made up", None)).await.expect("stored");
     assert_eq!(shown(&ingest, "3EB0SELF1").await, 0, "the clock while it goes");
     play(&ingest, &[ack("3EB0SELF1", ME_PN, None), ack("3EB0BEN9", BEN, None)]).await;
     assert_eq!(shown(&ingest, "3EB0SELF1").await, super::ingest::receipts::READ, "two blue ticks, as on the phone");
@@ -373,9 +373,9 @@ async fn a_batch_that_changes_nothing_makes_no_new_revision() {
     assert!(before > 0);
     ingest.write(|b| sends::drop_unsendable(b).map(drop)).await.expect("written");
     ingest.write(sends::connection_lost).await.expect("written");
-    ingest.write(|b| sends::save_draft(b, 999, "made up")).await.expect("written");
+    ingest.write(|b| sends::save_draft(b, 999, "made up", None, false)).await.expect("written");
     assert_eq!(*committed.borrow(), before, "nothing changed: no revision, nothing woken");
     let next = one(&ingest, "SELECT value FROM meta WHERE key = 'next_rev'").await;
-    ingest.write(move |b| sends::save_draft(b, ben, "made up")).await.expect("written");
+    ingest.write(move |b| sends::save_draft(b, ben, "made up", None, false)).await.expect("written");
     assert_eq!(*committed.borrow(), next, "a change is the next revision");
 }

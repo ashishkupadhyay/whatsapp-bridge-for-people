@@ -426,7 +426,10 @@ fn update_look(database: &std::path::Path, key: &Key) -> String {
     let someone = rows::<Text, String>(&mut c, someone, &[]).expect("someone").join("");
     let due = "SELECT printf('groups_to_ask=%d', count(*)) FROM chat WHERE notices_ask = 1";
     let due = rows::<Text, String>(&mut c, due, &[]).map_or_else(|_| "groups_to_ask=-".to_owned(), |due| due.join(""));
-    format!("{} {someone} {due} integrity={} {}", counts.join(" "), integrity.join(","), keys.join(" "))
+    // Schema 15 (D2): drafts listed in the chat list, and drafts with a reply.
+    let drafts = "SELECT printf('drafts=%d listed=%d listed_as_typed=%d with_reply=%d', count(*), count(listed_text), sum(listed_text IS text), count(quoted_msg_id)) FROM draft";
+    let drafts = rows::<Text, String>(&mut c, drafts, &[]).map_or_else(|_| "drafts=-".to_owned(), |drafts| drafts.join(""));
+    format!("{} {someone} {due} {drafts} integrity={} {}", counts.join(" "), integrity.join(","), keys.join(" "))
 }
 
 #[tokio::test]
