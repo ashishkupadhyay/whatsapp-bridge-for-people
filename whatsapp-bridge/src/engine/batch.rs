@@ -148,11 +148,11 @@ impl<'c> Batch<'c> {
 /// number or username, the timer, a pin. Seen on the phone (C5 retest): a username notice is one, the
 /// encryption notice isn't. The others are a guess from what the phone shows in an open chat; notices
 /// about business accounts, communities and contact cards aren't lines. `store/schema_v12.sql` has a copy
-/// for the chats that hadn't changed since this list came.
+/// for the chats that hadn't changed since this list came, `schema_v13.sql` for the default timer.
 pub(crate) const LINE_NOTICES: &str = "'GROUP_CREATE', 'GROUP_CHANGE_SUBJECT', 'GROUP_CHANGE_ICON', 'GROUP_CHANGE_DESCRIPTION',
     'GROUP_PARTICIPANT_ADD', 'GROUP_PARTICIPANT_REMOVE', 'GROUP_PARTICIPANT_LEAVE', 'GROUP_PARTICIPANT_INVITE',
     'GROUP_PARTICIPANT_LINKED_GROUP_JOIN', 'GROUP_PARTICIPANT_ADD_REQUEST_JOIN', 'GROUP_PARTICIPANT_ACCEPT',
     'GROUP_PARTICIPANT_PROMOTE', 'GROUP_PARTICIPANT_DEMOTE', 'GROUP_PARTICIPANT_CHANGE_NUMBER', 'INDIVIDUAL_CHANGE_NUMBER',
-    'CHANGE_EPHEMERAL_SETTING', 'CHANGE_USERNAME', 'PINNED_MESSAGE_IN_CHAT',
+    'CHANGE_EPHEMERAL_SETTING', 'CHANGE_USERNAME', 'PINNED_MESSAGE_IN_CHAT', 'DISAPPEARING_MODE',
     'create', 'subject', 'description', 'icon', 'add', 'remove', 'promote', 'demote', 'left', 'joined', 'joined_link',
     'changed_number', 'ephemeral', 'pinned'";

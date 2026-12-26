@@ -461,12 +461,39 @@ async fn version_12_gives_chats_of_notices_their_line() {
     store.close().await;
 }
 
-/// The schema step's copy of the notices that are a line, which can't name the Rust constant, has them all.
+/// C5 retest 2: a chat of two with only someone's default timer takes it as its line; a chat with a line
+/// keeps it, and one with only the encryption notice still has none.
+#[tokio::test]
+async fn version_13_gives_chats_of_a_default_timer_their_line() {
+    let folder = Folder::new("schema-v13");
+    let mut c = connect(&folder.database(), &folder.key().expect("key")).expect("open");
+    migrate(&mut c, &MIGRATIONS[..12]).expect("version 12");
+    let filled = r#"INSERT INTO person (person_id) VALUES (1), (2), (3);
+        INSERT INTO chat (chat_id, kind, person_id, last_msg_id) VALUES (1, 0, 1, NULL), (2, 0, 2, NULL), (3, 0, 3, 4);
+        INSERT INTO message (msg_id, chat_id, sender_key, wa_id, local_ts_ms, ts_ms, kind, details) VALUES
+            (1, 1, 0, 'A', 1, 50, 16, '{"type":"DISAPPEARING_MODE","values":["7776000","x@lid"]}'),
+            (2, 2, 0, 'B', 1, 60, 16, '{"type":"E2E_ENCRYPTED","values":[]}'),
+            (3, 3, 0, 'C', 1, 70, 16, '{"type":"DISAPPEARING_MODE","values":["7776000","y@lid"]}'),
+            (4, 3, 3, 'D', 1, 10, 1, NULL);"#;
+    c.batch_execute(filled).expect("filled");
+    drop(c);
+
+    let store = folder.open();
+    let lines = store.read(|c| {
+        diesel::dsl::sql::<Text>("SELECT CAST((SELECT group_concat(chat_id || ':' || coalesce(last_msg_id, '-')) FROM (SELECT * FROM chat ORDER BY chat_id)) AS TEXT)")
+            .get_result::<String>(c)
+            .map_err(Into::into)
+    });
+    assert_eq!(lines.await.expect("read"), "1:1,2:-,3:4", "the default timer; none for an encryption notice; a line stays");
+    store.close().await;
+}
+
+/// The schema steps' copies of the notices that are a line, which can't name the Rust constant, have them all.
 #[test]
-fn version_12_knows_every_line_notice() {
-    let step = include_str!("schema_v12.sql");
+fn versions_12_and_13_know_every_line_notice() {
+    let steps = [include_str!("schema_v12.sql"), include_str!("schema_v13.sql")].concat();
     for name in crate::engine::batch::LINE_NOTICES.split(',').map(str::trim) {
-        assert!(step.contains(name), "{name} is in schema_v12.sql");
+        assert!(steps.contains(name), "{name} is in schema_v12.sql or schema_v13.sql");
     }
 }
 

@@ -359,7 +359,8 @@ async fn it_tells_what_happens_to_archived_chats() {
         all
     };
     let ((), all) = tokio::join!(following, steps);
-    assert!(all.iter().all(|text| !text.contains("secret") && !text.contains("49")), "numbers only: {all:#?}");
+    // The made-up numbers' digits, not "49": "CLOSED in 149 ms" failed it once (26 Dec).
+    assert!(all.iter().all(|text| !text.contains("secret") && !text.contains("491111") && !text.contains("71111")), "numbers only: {all:#?}");
     assert_eq!(all.iter().filter(|text| text.contains("a message came")).count(), 1, "{all:#?}");
 }
 
