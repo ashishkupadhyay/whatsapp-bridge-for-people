@@ -15,7 +15,7 @@ pub(crate) const ME: i64 = 0;
 const MAX_NAME: usize = 512;
 
 /// The IDs WhatsApp gave for one person, without the device.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Ids {
     lid: Option<String>,
     pn: Option<String>,

@@ -436,8 +436,11 @@ fn words(message: &wa::Message) -> Found<'_> {
     if let Some(m) = message.extended_text_message.as_option() {
         let mut body = Body::text(m.text.as_deref().unwrap_or_default());
         if let Some(link) = filled(&m.matched_text, MAX_LABEL) {
+            // A video's page (a reel, a clip): its card has a play mark, as on the phone (D2 test).
+            let video = m.preview_type == Some(wa::message::extended_text_message::PreviewType::VIDEO);
             body = body.with_details(json!({
                 "link": link, "title": filled(&m.title, MAX_LABEL), "description": filled(&m.description, MAX_LABEL),
+                "video": video.then_some(true),
             }));
             body.thumbnail = jpeg(&m.jpeg_thumbnail);
             body.preview = preview(&m.thumbnail_direct_path, &m.media_key, &m.thumbnail_sha256, &m.thumbnail_enc_sha256, (m.thumbnail_width, m.thumbnail_height));

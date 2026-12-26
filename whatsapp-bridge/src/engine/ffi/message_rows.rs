@@ -14,7 +14,15 @@ fn place(place: Place) -> Value {
 }
 
 fn quote(quote: &Quote) -> Value {
-    json!({ "waId": quote.wa_id, "kind": quote.kind, "preview": quote.preview, "sender": quote.sender.as_ref().map(person) })
+    json!({
+        "waId": quote.wa_id,
+        "kind": quote.kind,
+        "preview": quote.preview,
+        "sender": quote.sender.as_ref().map(person),
+        "msgId": quote.msg_id,
+        "hasThumbnail": quote.has_thumbnail,
+        "durationMs": quote.duration_ms,
+    })
 }
 
 fn media(media: &Media) -> Value {
@@ -54,7 +62,8 @@ fn message(message: &Message, named: &Named) -> Value {
     let people = details.as_ref().and_then(|details| details.get("values")?.as_array()).map(|values| {
         values.iter().map(|value| value.as_str().and_then(|id| named.people.get(id)).map(person)).collect::<Vec<_>>()
     });
-    let words = || [row.text.as_deref(), row.caption.as_deref()].into_iter().flatten();
+    // The quote's words too: its mentions show as names (D2 test).
+    let words = || [row.text.as_deref(), row.caption.as_deref(), message.quote.as_ref().and_then(|quote| quote.preview.as_deref())].into_iter().flatten();
     // The words' mentions the core knows, by their digits, with the person's chat (C4 item 5).
     let mut mentioned = serde_json::Map::new();
     for digits in words().flat_map(mentions::mentions) {

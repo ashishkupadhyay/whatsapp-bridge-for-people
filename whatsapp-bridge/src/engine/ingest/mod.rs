@@ -64,6 +64,8 @@ pub(crate) struct Ingest {
     /// The newest revision on the disk. Whoever shows data reads what changed since the revision
     /// they have (REL-INGEST-06).
     committed: watch::Sender<i64>,
+    /// The larger pictures of links the user sent, until they go (`links::Picture`, D2 test).
+    link_pictures: Mutex<std::collections::HashMap<i64, super::links::Picture>>,
 }
 
 /// What the library calls before it confirms a message to WhatsApp.
@@ -144,9 +146,12 @@ async fn name_recipient(client: &Client, message: &mut InboundMessage) {
     }
 }
 
+/// Larger link pictures waiting at once (each at most `links::MAX_PICTURE`).
+const KEPT_LINK_PICTURES: usize = 16;
+
 impl Ingest {
     pub(crate) fn new(store: Arc<Store>) -> Self {
-        Self { store, me: Mutex::default(), names: Mutex::default(), committed: watch::Sender::new(0) }
+        Self { store, me: Mutex::default(), names: Mutex::default(), committed: watch::Sender::new(0), link_pictures: Mutex::default() }
     }
 
     pub(crate) fn committed(&self) -> watch::Receiver<i64> {
@@ -285,6 +290,25 @@ impl Ingest {
         let (result, rev) = batch::write(&self.store, now_ms(), work).await?;
         tell(&self.committed, rev);
         Ok(result)
+    }
+
+    /// Keeps message `id`'s larger link picture until it goes; at most `KEPT_LINK_PICTURES` wait,
+    /// the rest go with their small one.
+    pub(crate) fn keep_link_picture(&self, id: i64, picture: super::links::Picture) {
+        let mut kept = self.link_pictures.lock().unwrap_or_else(PoisonError::into_inner);
+        if kept.len() < KEPT_LINK_PICTURES {
+            kept.insert(id, picture);
+        }
+    }
+
+    /// Message `id`'s larger link picture, if it waits.
+    pub(crate) fn link_picture(&self, id: i64) -> Option<super::links::Picture> {
+        self.link_pictures.lock().unwrap_or_else(PoisonError::into_inner).get(&id).cloned()
+    }
+
+    /// Message `id` went, or was deleted: its picture isn't needed any more.
+    pub(crate) fn drop_link_picture(&self, id: i64) {
+        self.link_pictures.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
     }
 
     pub(crate) fn store(&self) -> &Arc<Store> {

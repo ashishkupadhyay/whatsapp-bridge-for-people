@@ -101,6 +101,18 @@ pub(crate) enum Refused {
 /// screen by now (pitfall on `CurrentChat`). `quoted`: the message it answers (D2, `replies.rs`); one
 /// that went meanwhile is left out, and the text goes on its own.
 pub(crate) fn send_text(b: &mut Batch, chat: i64, wa_id: &str, text: &str, quoted: Option<i64>) -> Result<Result<i64, Refused>, StoreError> {
+    send_text_with(b, chat, wa_id, text, quoted, None)
+}
+
+/// `send_text` with the preview of a link in the text (D2, `links.rs`), which goes with it.
+pub(crate) fn send_text_with(
+    b: &mut Batch,
+    chat: i64,
+    wa_id: &str,
+    text: &str,
+    quoted: Option<i64>,
+    link: Option<&super::links::Link>,
+) -> Result<Result<i64, Refused>, StoreError> {
     match writing(b.c, chat)? {
         None => return Ok(Err(Refused::NoChat)),
         Some(can) if can == Writing::Yes as i64 => {}
@@ -134,6 +146,9 @@ pub(crate) fn send_text(b: &mut Batch, chat: i64, wa_id: &str, text: &str, quote
         Some(&[][..]),
         now,
     )?;
+    if let Some(link) = link.filter(|link| text.contains(&link.link)) {
+        super::links::store(b, id, link)?;
+    }
     if let Some(quoted) = quoted {
         let answered = super::replies::answer(b, id, chat, quoted)?;
         b.count(if answered { "replies_stored" } else { "replies_without_their_message" });

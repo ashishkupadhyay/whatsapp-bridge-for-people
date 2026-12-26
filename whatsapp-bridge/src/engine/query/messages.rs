@@ -82,10 +82,16 @@ type RowColumns = (
 pub(crate) struct Quote {
     pub(crate) wa_id: String,
     pub(crate) kind: Option<i64>,
+    /// Its words: a contact's or a place's name when the store has the message (D2 test).
     pub(crate) preview: Option<String>,
     pub(crate) sender: Option<Person>,
+    /// The message itself, when the store has it: its small picture shows in the quote (D2 test).
+    pub(crate) msg_id: Option<i64>,
+    pub(crate) has_thumbnail: Option<bool>,
+    /// A voice note's or a video's length.
+    pub(crate) duration_ms: Option<i64>,
 }
-type QuoteColumns = (Text, Nullable<BigInt>, Nullable<Text>, Nullable<PersonColumns>);
+type QuoteColumns = (Text, Nullable<BigInt>, Nullable<Text>, Nullable<PersonColumns>, Nullable<BigInt>, Nullable<Bool>, Nullable<BigInt>);
 
 #[derive(Clone, PartialEq, Eq, Queryable)]
 #[cfg_attr(test, derive(Debug))]
@@ -161,12 +167,21 @@ fn select(rest: &str) -> String {
         "SELECT m.msg_id, m.wa_id, m.ts_ms, m.ts_source, m.kind, m.text, m.caption, m.details, m.forwarded, {ack},
                 m.send_error, m.edited_ts_ms, m.expires_ms, m.revoked, m.starred,
                 EXISTS (SELECT 1 FROM thumbnail AS t WHERE t.msg_id = m.msg_id),
-                {}, m.quoted_wa_id, m.quoted_kind, m.quoted_preview, {},
+                {}, m.quoted_wa_id, m.quoted_kind,
+                CASE qm.kind WHEN 12 THEN coalesce(json_extract(qm.details, '$[0].name'), m.quoted_preview)
+                             WHEN 10 THEN coalesce(json_extract(qm.details, '$.name'), json_extract(qm.details, '$.address'), m.quoted_preview)
+                             ELSE m.quoted_preview END,
+                {}, qm.msg_id,
+                CASE WHEN qm.msg_id IS NULL THEN NULL ELSE EXISTS (SELECT 1 FROM thumbnail AS qt WHERE qt.msg_id = qm.msg_id) END,
+                qf.duration_ms,
                 f.state, f.hd, f.mime, f.file_name, f.size, f.width, f.height, f.duration_ms, f.waveform, f.local_path,
                 v.state, v.width, v.height, v.local_path
          FROM message AS m
          LEFT JOIN person AS s ON s.person_id = m.sender_key
          LEFT JOIN person AS q ON q.person_id = m.quoted_sender_key
+         LEFT JOIN message AS qm ON m.quoted_wa_id IS NOT NULL AND qm.chat_id = m.chat_id AND qm.sender_key = m.quoted_sender_key
+             AND qm.wa_id = m.quoted_wa_id AND qm.deleted_for_me = 0 AND qm.revoked = 0
+         LEFT JOIN media AS qf ON qf.msg_id = qm.msg_id
          LEFT JOIN media AS f ON f.msg_id = m.msg_id
          LEFT JOIN preview AS v ON v.msg_id = m.msg_id
          WHERE m.kind <> 0 AND m.deleted_for_me = 0 AND {rest}",

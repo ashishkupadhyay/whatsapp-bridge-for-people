@@ -5,6 +5,7 @@
 use super::account::failed;
 use super::engine;
 use super::message_rows as rows;
+use crate::engine::links;
 use crate::engine::sends::{self, Refused};
 use crate::{
     Completion, LockOrRecover, WA_ERR_INVALID_ARGUMENT, WA_ERR_NO_CLIENT, WA_ERR_NOT_FOUND, WA_ERR_PANIC, WA_ERR_REMOTE,
@@ -31,20 +32,51 @@ unsafe fn text_of(text: *const c_char, most: usize, empty_ok: bool) -> Result<St
 /// chat; `WA_ERR_REMOTE`: the user can't write there (the chat row's `writing`); `WA_ERR_TOO_LARGE`:
 /// longer than WhatsApp takes. A `quoted` that went meanwhile is left out.
 ///
-/// SAFETY: see `engine` in `mod.rs`; `text` is null or a NUL-terminated string.
+/// `link` (D2, null: none): the preview of a link in the text, `{"link", "title", "description"}`,
+/// with its small JPEG in `thumbnail` (`thumbnail_len` bytes; null and 0: none). A preview whose link
+/// isn't in the text, or that says nothing, is left out, and a picture that isn't a small JPEG.
+/// `picture` (`picture_len` bytes; null and 0: none; D2 test): its larger JPEG, whose sides are the
+/// link's `"width"` and `"height"`; it goes to WhatsApp's media server with the message, so that the
+/// phone shows the card large.
+///
+/// SAFETY: see `engine` in `mod.rs`; `text` and `link` are null or NUL-terminated strings, and
+/// `thumbnail` and `picture` are null or that many readable bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pe_send_text(engine: *mut c_void, chat: i64, text: *const c_char, quoted: i64, request_id: u64) -> c_int {
+pub unsafe extern "C" fn pe_send_text(
+    engine: *mut c_void,
+    chat: i64,
+    text: *const c_char,
+    quoted: i64,
+    link: *const c_char,
+    thumbnail: *const u8,
+    thumbnail_len: usize,
+    picture: *const u8,
+    picture_len: usize,
+    request_id: u64,
+) -> c_int {
     ffi_guard("pe_send_text", WA_ERR_PANIC, || {
         let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
-        if chat <= 0 || quoted < 0 {
+        if chat <= 0 || quoted < 0 || (thumbnail.is_null() && thumbnail_len > 0) || (picture.is_null() && picture_len > 0) {
             return WA_ERR_INVALID_ARGUMENT;
         }
         let text = match unsafe { text_of(text, sends::MAX_TEXT_CHARS, false) } {
             Ok(text) => text,
             Err(status) => return status,
         };
+        // A preview that fails its checks is left out: the text matters more.
+        let small = (!thumbnail.is_null() && (1..=links::MAX_THUMBNAIL).contains(&thumbnail_len))
+            // SAFETY: the caller's promise above; the length is bounded.
+            .then(|| unsafe { std::slice::from_raw_parts(thumbnail, thumbnail_len) }.to_vec());
+        let large = (!picture.is_null() && (1..=links::MAX_PICTURE).contains(&picture_len))
+            // SAFETY: as above.
+            .then(|| unsafe { std::slice::from_raw_parts(picture, picture_len) }.to_vec());
+        let link = (unsafe { owned_str(link) }).and_then(|json| {
+            let mut link = links::from_app(&json, small, &text)?;
+            link.picture = links::picture_of(&json, large);
+            Some(link)
+        });
         let sending = match engine.slot.lock_or_recover().running() {
-            Some(running) => running.session.send_text(chat, text, (quoted > 0).then_some(quoted)),
+            Some(running) => running.session.send_text(chat, text, (quoted > 0).then_some(quoted), link),
             None => return WA_ERR_NO_CLIENT,
         };
         let completion = match Completion::try_new(request_id) {
@@ -132,6 +164,46 @@ pub unsafe extern "C" fn pe_save_draft(
     })
 }
 
+/// The user is at People's window (`present` 1: it is active; 0: minimised, in the tray or behind
+/// another window), with chat `chat` open (0: none). People is "online" only while present (D2,
+/// `session::presence`). Returns at once.
+///
+/// SAFETY: see `engine` in `mod.rs`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_present(engine: *mut c_void, present: c_int, chat: i64) -> c_int {
+    ffi_guard("pe_present", WA_ERR_PANIC, || {
+        let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
+        if !(0..=1).contains(&present) || chat < 0 {
+            return WA_ERR_INVALID_ARGUMENT;
+        }
+        match engine.slot.lock_or_recover().running() {
+            Some(running) => running.session.set_present(present == 1, chat),
+            None => return WA_ERR_NO_CLIENT,
+        }
+        WA_OK
+    })
+}
+
+/// The user types in `chat`'s box (`typing` 1) or stopped (0): "typing…" or "paused" goes to the chat
+/// while connected, and "typing…" only while the user is present. Nothing is stored or sent later.
+/// Returns at once.
+///
+/// SAFETY: see `engine` in `mod.rs`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_typing(engine: *mut c_void, chat: i64, typing: c_int) -> c_int {
+    ffi_guard("pe_typing", WA_ERR_PANIC, || {
+        let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
+        if chat <= 0 || !(0..=1).contains(&typing) {
+            return WA_ERR_INVALID_ARGUMENT;
+        }
+        let sending = match engine.slot.lock_or_recover().running() {
+            Some(running) => running.session.chat_state(chat, typing == 1),
+            None => return WA_ERR_NO_CLIENT,
+        };
+        engine.runtime.spawn(sending);
+        WA_OK
+    })
+}
 #[cfg(test)]
 mod tests {
     use super::super::{pe_create, pe_destroy};
@@ -146,26 +218,36 @@ mod tests {
         let null = std::ptr::null_mut();
         // SAFETY: every pointer is null, a live engine, or a NUL-terminated string that outlives the call.
         unsafe {
-            assert_eq!(pe_send_text(null, 1, text.as_ptr(), 0, 1), WA_ERR_NO_CLIENT);
+            assert_eq!(pe_send_text(null, 1, text.as_ptr(), 0, std::ptr::null(), std::ptr::null(), 0, std::ptr::null(), 0, 1), WA_ERR_NO_CLIENT);
             assert_eq!(pe_unsent(null, 1, 1, 1), WA_ERR_NO_CLIENT);
             assert_eq!(pe_save_draft(null, 1, text.as_ptr(), 0, 0, 1), WA_ERR_NO_CLIENT);
+            assert_eq!(pe_present(null, 1, 0), WA_ERR_NO_CLIENT);
+            assert_eq!(pe_typing(null, 1, 1), WA_ERR_NO_CLIENT);
         }
         let engine = pe_create();
         assert!(!engine.is_null());
         unsafe {
-            assert_eq!(pe_send_text(engine, 0, text.as_ptr(), 0, 1), WA_ERR_INVALID_ARGUMENT);
-            assert_eq!(pe_send_text(engine, 1, std::ptr::null(), 0, 1), WA_ERR_INVALID_ARGUMENT);
-            assert_eq!(pe_send_text(engine, 1, spaces.as_ptr(), 0, 1), WA_ERR_INVALID_ARGUMENT, "nothing to send");
-            assert_eq!(pe_send_text(engine, 1, long.as_ptr(), 0, 1), WA_ERR_TOO_LARGE);
+            assert_eq!(pe_send_text(engine, 0, text.as_ptr(), 0, std::ptr::null(), std::ptr::null(), 0, std::ptr::null(), 0, 1), WA_ERR_INVALID_ARGUMENT);
+            assert_eq!(pe_send_text(engine, 1, std::ptr::null(), 0, std::ptr::null(), std::ptr::null(), 0, std::ptr::null(), 0, 1), WA_ERR_INVALID_ARGUMENT);
+            assert_eq!(pe_send_text(engine, 1, spaces.as_ptr(), 0, std::ptr::null(), std::ptr::null(), 0, std::ptr::null(), 0, 1), WA_ERR_INVALID_ARGUMENT, "nothing to send");
+            assert_eq!(pe_send_text(engine, 1, long.as_ptr(), 0, std::ptr::null(), std::ptr::null(), 0, std::ptr::null(), 0, 1), WA_ERR_TOO_LARGE);
             assert_eq!(pe_unsent(engine, 0, 1, 1), WA_ERR_INVALID_ARGUMENT);
             assert_eq!(pe_unsent(engine, 1, 2, 1), WA_ERR_INVALID_ARGUMENT);
             assert_eq!(pe_save_draft(engine, 0, text.as_ptr(), 0, 0, 1), WA_ERR_INVALID_ARGUMENT);
             assert_eq!(pe_save_draft(engine, 1, long.as_ptr(), 0, 0, 1), WA_ERR_TOO_LARGE);
             assert_eq!(pe_save_draft(engine, 1, text.as_ptr(), -1, 0, 1), WA_ERR_INVALID_ARGUMENT);
             assert_eq!(pe_save_draft(engine, 1, text.as_ptr(), 0, 2, 1), WA_ERR_INVALID_ARGUMENT);
-            assert_eq!(pe_send_text(engine, 1, text.as_ptr(), -1, 1), WA_ERR_INVALID_ARGUMENT);
+            assert_eq!(pe_send_text(engine, 1, text.as_ptr(), -1, std::ptr::null(), std::ptr::null(), 0, std::ptr::null(), 0, 1), WA_ERR_INVALID_ARGUMENT);
+            assert_eq!(pe_send_text(engine, 1, text.as_ptr(), 0, std::ptr::null(), std::ptr::null(), 5, std::ptr::null(), 0, 1), WA_ERR_INVALID_ARGUMENT, "a length without bytes");
+            assert_eq!(pe_send_text(engine, 1, text.as_ptr(), 0, std::ptr::null(), std::ptr::null(), 0, std::ptr::null(), 5, 1), WA_ERR_INVALID_ARGUMENT, "a picture's length without bytes");
+            assert_eq!(pe_present(engine, 2, 0), WA_ERR_INVALID_ARGUMENT);
+            assert_eq!(pe_present(engine, 1, -1), WA_ERR_INVALID_ARGUMENT);
+            assert_eq!(pe_typing(engine, 0, 1), WA_ERR_INVALID_ARGUMENT);
+            assert_eq!(pe_typing(engine, 1, 2), WA_ERR_INVALID_ARGUMENT);
+            assert_eq!(pe_present(engine, 1, 0), WA_ERR_NO_CLIENT);
+            assert_eq!(pe_typing(engine, 1, 1), WA_ERR_NO_CLIENT);
             // Not started yet; an empty draft is a draft to forget.
-            assert_eq!(pe_send_text(engine, 1, text.as_ptr(), 0, 1), WA_ERR_NO_CLIENT);
+            assert_eq!(pe_send_text(engine, 1, text.as_ptr(), 0, std::ptr::null(), std::ptr::null(), 0, std::ptr::null(), 0, 1), WA_ERR_NO_CLIENT);
             assert_eq!(pe_unsent(engine, 1, 0, 1), WA_ERR_NO_CLIENT);
             assert_eq!(pe_save_draft(engine, 1, spaces.as_ptr(), 0, 1, 1), WA_ERR_NO_CLIENT);
             pe_destroy(engine);

@@ -2,6 +2,7 @@
 //! The exports in `mod.rs` only check their arguments and hand over to this.
 
 use super::rows;
+use crate::engine::session::typing::{Typing, typists};
 use crate::engine::session::{DATABASE, DEVICE_DATABASE, KEY_FILE, Network, Session, SessionError, Status};
 use crate::engine::names;
 use crate::engine::store::{Key, Store, StoreError};
@@ -104,17 +105,28 @@ pub(super) async fn start(
         }
     };
     let store = session.store();
-    let telling = tokio::spawn(tell(session.status(), session.committed()));
+    let telling = tokio::spawn(tell(session.status(), session.committed(), session.typing(), store.clone()));
     *slot = Slot::Running(Running { session, store, telling });
     Ok(String::new())
 }
 
-/// Hands every change of the connection and of the store's revision to the event stream.
-async fn tell(mut status: watch::Receiver<Status>, mut committed: watch::Receiver<i64>) {
+/// Hands every change of the connection, of the store's revision and of who types (D2) to the
+/// event stream.
+async fn tell(mut status: watch::Receiver<Status>, mut committed: watch::Receiver<i64>, typing: Arc<Typing>, store: Arc<Store>) {
     events::push_encoded(rows::status(&status.borrow_and_update()));
     events::push_progress("engineRev".into(), rows::committed(*committed.borrow_and_update()));
+    let mut typed = typing.changes();
     loop {
         tokio::select! {
+            changed = typed.changed() => {
+                if changed.is_err() { return; }
+                typed.borrow_and_update();
+                let (heard, _) = typing.at(tokio::time::Instant::now());
+                // Only the newest matters: an older list waiting in the queue is replaced.
+                if let Ok(typists) = store.read(move |c| typists(c, &heard)).await {
+                    events::push_progress("engineTyping".into(), rows::typing(&typists));
+                }
+            }
             changed = status.changed() => {
                 if changed.is_err() { return; }
                 events::push_encoded(rows::status(&status.borrow_and_update()));

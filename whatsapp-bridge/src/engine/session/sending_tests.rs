@@ -1,12 +1,11 @@
 //! The user's messages go while connected, wait offline and go again under the same ID after a
 //! reconnect, one at a time per chat. A fake writer stands for the library; made-up data (SEC-REL-03).
 
-use super::sending::{NotWritten, Writer, keep_sending};
+use super::sending::{NotWritten, Sent, Writer, keep_sending};
 use super::status::{Phase, Status};
 use crate::engine::ingest::Ingest;
 use crate::engine::ingest::tests::{BEN, event, jid, message, one, play, start, text, time};
 use crate::engine::outbox_tests::chat_and_places;
-use crate::engine::replies::Quoted;
 use crate::engine::sends;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -23,8 +22,8 @@ struct Library {
 
 #[async_trait]
 impl Writer for Library {
-    async fn write_text(&self, to: &Jid, wa_id: &str, _text: &str, expiry_s: u32, _quoted: Option<&Quoted>) -> Result<(), NotWritten> {
-        self.written.lock().expect("written").push((to.to_string(), wa_id.to_owned(), expiry_s));
+    async fn write_text(&self, to: &Jid, wa_id: &str, sent: &Sent<'_>) -> Result<(), NotWritten> {
+        self.written.lock().expect("written").push((to.to_string(), wa_id.to_owned(), sent.expiry_s));
         Ok(())
     }
 }
@@ -140,4 +139,18 @@ async fn connected_with_nothing_to_send_or_waiting_for_an_ack_it_makes_no_commit
     timeout(Duration::from_secs(30), async { tokio::join!(keep_sending(&ingest, &library, connected, stopping), steps) })
         .await
         .expect("ends");
+}
+
+#[test]
+fn a_link_preview_goes_in_an_extended_text() {
+    use crate::engine::links::Link;
+    let link = Link { link: "https://example.com/a".into(), title: Some("Made up".into()), description: Some("words".into()), thumbnail: Some(vec![0xFF, 0xD8, 0xFF]) };
+    let sent = Sent { text: "see https://example.com/a", expiry_s: 0, quoted: None, link: Some(&link) };
+    let message = super::sending::message(&sent);
+    let text = message.extended_text_message.as_option().expect("an extended text");
+    assert_eq!(text.matched_text.as_deref(), Some("https://example.com/a"));
+    assert_eq!((text.title.as_deref(), text.description.as_deref()), (Some("Made up"), Some("words")));
+    assert_eq!(text.jpeg_thumbnail.as_deref(), Some(&[0xFF, 0xD8, 0xFF][..]));
+    let plain = super::sending::message(&Sent { link: None, ..sent });
+    assert_eq!(plain.conversation.as_deref(), Some("see https://example.com/a"), "without one, plain text as before");
 }

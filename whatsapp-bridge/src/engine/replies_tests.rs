@@ -184,3 +184,35 @@ async fn at_start_a_draft_typed_before_people_closed_shows_in_the_list() {
     at(&ingest, NOW + 4, sends::list_left_drafts).await;
     assert_eq!(number(&ingest, next_rev).await, before, "the next start has nothing to do: no revision");
 }
+
+#[tokio::test]
+async fn a_reply_to_a_message_with_a_mention_carries_whom_it_mentions() {
+    let (_folder, ingest) = start("reply-mention").await;
+    let (_, group) = two_chats(&ingest).await;
+    let digits = BEN.split('@').next().expect("digits").to_owned();
+    let mentioning = wa::Message {
+        extended_text_message: MessageField::some(wa::message::ExtendedTextMessage {
+            text: Some(format!("@{digits} made up")),
+            context_info: MessageField::some(wa::ContextInfo { mentioned_jid: vec![BEN.into()], non_jid_mentions: Some(1), ..Default::default() }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    play(&ingest, &[message(GROUP, BEN, "M1", 14, mentioning)]).await;
+    let m1 = msg(&ingest, "M1").await;
+    let id = at(&ingest, NOW, move |b| sends::send_text(b, group, "3EB0MEN1", "yes", Some(m1))).await.expect("stored");
+    let quote = quoted(&ingest, id).await.expect("a reply");
+    assert_eq!((quote.mentions.as_slice(), quote.everyone), (&[BEN.to_owned()][..], true));
+    let context = replies::context_info(&quote);
+    let copy = context.quoted_message.as_option().and_then(|m| m.extended_text_message.as_option()).expect("an extended text");
+    assert_eq!(copy.text.as_deref(), Some(format!("@{digits} made up").as_str()));
+    let mentioned = copy.context_info.as_option().expect("its mentions");
+    assert_eq!((mentioned.mentioned_jid.as_slice(), mentioned.non_jid_mentions), (&[BEN.to_owned()][..], Some(1)), "the phone names them only with these");
+    // The quote in the chat: the message itself, so its mention shows as a name.
+    let page = ingest.store().read(move |c| super::query::messages::page(c, group, super::query::messages::Part::Newest, 10)).await.expect("read");
+    let reply = page.messages.iter().find(|m| m.row.id == id).expect("the reply");
+    let shown = reply.quote.as_ref().expect("a quote");
+    assert_eq!((shown.msg_id, shown.has_thumbnail), (Some(m1), Some(false)));
+    let named = ingest.store().read(move |c| super::query::mentions::named(c, &page.messages)).await.expect("read");
+    assert!(named.mentioned(&digits).is_some(), "the quote's mention is named");
+}

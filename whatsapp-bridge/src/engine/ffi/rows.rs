@@ -4,6 +4,7 @@
 
 use crate::engine::query::Person;
 use crate::engine::query::chats::{Chat, Changes, Preview, Unread};
+use crate::engine::session::typing::Typist;
 use crate::engine::session::{End, Phase, Status};
 use serde_json::{Value, json};
 
@@ -119,6 +120,20 @@ fn ended(end: &End) -> Value {
         End::Outdated => json!({ "end": "outdated" }),
         End::Refused => json!({ "end": "refused" }),
     }
+}
+
+/// Also an event: who types now, by chat (D2). The whole list each time; only the newest matters.
+pub(super) fn typing(typists: &[Typist]) -> String {
+    let mut chats: Vec<(i64, Vec<Value>)> = Vec::new();
+    for typist in typists {
+        let who = json!({ "person": person(&typist.person), "audio": typist.audio });
+        match chats.last_mut() {
+            Some((chat, who_types)) if *chat == typist.chat => who_types.push(who),
+            _ => chats.push((typist.chat, vec![who])),
+        }
+    }
+    let chats: Vec<Value> = chats.into_iter().map(|(chat, who)| json!({ "id": chat, "who": who })).collect();
+    json!({ "type": "engineTyping", "chats": chats }).to_string()
 }
 
 /// Also an event: the store has something newer than `rev`. Only the newest one matters.

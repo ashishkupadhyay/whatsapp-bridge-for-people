@@ -79,6 +79,23 @@ pub(crate) struct Quoted {
     pub(crate) thumbnail: Option<Vec<u8>>,
     /// The words the store has for a kind that goes as text (a place's name, a contact's).
     pub(crate) words: Option<String>,
+    /// Whom its words mention, as WhatsApp addresses them, and whether they mention everyone: the
+    /// other side shows names in the quote only with them (D2 test: the phone showed "@" and digits).
+    pub(crate) mentions: Vec<String>,
+    pub(crate) everyone: bool,
+}
+
+/// The mentions kept in a message's details (`ingest::content::with_mentions`).
+fn mentions_of(details: Option<&str>) -> (Vec<String>, bool) {
+    let Some(details) = details.and_then(|details| serde_json::from_str::<serde_json::Value>(details).ok()) else {
+        return (Vec::new(), false);
+    };
+    let mentions = details
+        .get("mentions")
+        .and_then(serde_json::Value::as_array)
+        .map(|all| all.iter().filter_map(|jid| jid.as_str().map(str::to_owned)).collect())
+        .unwrap_or_default();
+    (mentions, details.get("everyone").and_then(serde_json::Value::as_bool).unwrap_or_default())
 }
 
 /// What reply `msg_id` answers, as it goes, if it answers anything. A message that went since is still
@@ -102,6 +119,7 @@ pub(crate) fn quoted(c: &mut SqliteConnection, msg_id: i64) -> Result<Option<Quo
         Nullable<Binary>,
         Nullable<Binary>,
         Nullable<Text>,
+        Nullable<Text>,
     );
     type Row = (
         String,
@@ -121,6 +139,7 @@ pub(crate) fn quoted(c: &mut SqliteConnection, msg_id: i64) -> Result<Option<Quo
         Option<Vec<u8>>,
         Option<Vec<u8>>,
         Option<String>,
+        Option<String>,
     );
     let found = super::store::sql::rows::<Columns, Row>(
         c,
@@ -130,7 +149,8 @@ pub(crate) fn quoted(c: &mut SqliteConnection, msg_id: i64) -> Result<Option<Quo
                 f.mime, f.file_name, f.size, f.width, f.height, f.duration_ms, f.direct_path, f.media_key,
                 f.file_sha256, f.file_enc_sha256, t.jpeg,
                 CASE q.kind WHEN 10 THEN coalesce(json_extract(q.details, '$.name'), json_extract(q.details, '$.address'))
-                            WHEN 12 THEN json_extract(q.details, '$[0].name') ELSE r.quoted_preview END
+                            WHEN 12 THEN json_extract(q.details, '$[0].name') ELSE r.quoted_preview END,
+                q.details
          FROM message AS r
          LEFT JOIN person AS p ON p.person_id = r.quoted_sender_key
          LEFT JOIN message AS q ON q.chat_id = r.chat_id AND q.wa_id = r.quoted_wa_id AND q.sender_key = r.quoted_sender_key
@@ -140,7 +160,9 @@ pub(crate) fn quoted(c: &mut SqliteConnection, msg_id: i64) -> Result<Option<Quo
         &[msg_id.into()],
     )?;
     Ok(found.into_iter().next().map(
-        |(wa_id, participant, kind, text, caption, mime, file_name, size, width, height, duration_ms, direct_path, media_key, file_sha256, file_enc_sha256, thumbnail, words)| Quoted {
+        |(wa_id, participant, kind, text, caption, mime, file_name, size, width, height, duration_ms, direct_path, media_key, file_sha256, file_enc_sha256, thumbnail, words, details)| {
+            let (mentions, everyone) = mentions_of(details.as_deref());
+            Quoted {
             wa_id,
             participant,
             kind,
@@ -158,8 +180,23 @@ pub(crate) fn quoted(c: &mut SqliteConnection, msg_id: i64) -> Result<Option<Quo
             file_enc_sha256,
             thumbnail,
             words,
+            mentions,
+            everyone,
+            }
         },
     ))
+}
+
+/// Who the copy's words mention, in its context, as the phone sends it; none without mentions.
+fn mentioning(q: &Quoted) -> MessageField<wa::ContextInfo> {
+    if q.mentions.is_empty() && !q.everyone {
+        return MessageField::none();
+    }
+    MessageField::some(wa::ContextInfo {
+        mentioned_jid: q.mentions.clone(),
+        non_jid_mentions: q.everyone.then_some(1),
+        ..Default::default()
+    })
 }
 
 /// What goes with a reply to WhatsApp: the answered message's ID and sender, and a copy of it, as the
@@ -192,6 +229,7 @@ fn copy(q: &Quoted) -> Option<wa::Message> {
                 file_sha256: q.file_sha256.clone(),
                 file_enc_sha256: q.file_enc_sha256.clone(),
                 jpeg_thumbnail: q.thumbnail.clone(),
+                context_info: mentioning(q),
                 ..Default::default()
             }),
             ..Default::default()
@@ -210,6 +248,7 @@ fn copy(q: &Quoted) -> Option<wa::Message> {
                 file_sha256: q.file_sha256.clone(),
                 file_enc_sha256: q.file_enc_sha256.clone(),
                 jpeg_thumbnail: q.thumbnail.clone(),
+                context_info: mentioning(q),
                 ..Default::default()
             };
             if q.kind == 4 {
@@ -243,6 +282,7 @@ fn copy(q: &Quoted) -> Option<wa::Message> {
                 file_sha256: q.file_sha256.clone(),
                 file_enc_sha256: q.file_enc_sha256.clone(),
                 jpeg_thumbnail: q.thumbnail.clone(),
+                context_info: mentioning(q),
                 ..Default::default()
             }),
             ..Default::default()
@@ -263,7 +303,18 @@ fn copy(q: &Quoted) -> Option<wa::Message> {
         },
         _ => {
             let words = q.text.clone().or_else(|| q.caption.clone()).or_else(|| q.words.clone())?;
-            wa::Message { conversation: Some(words), ..Default::default() }
+            match mentioning(q) {
+                // Mentions go in an extended text's context, which plain `conversation` text lacks.
+                context if context.is_set() => wa::Message {
+                    extended_text_message: MessageField::some(wa::message::ExtendedTextMessage {
+                        text: Some(words),
+                        context_info: context,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                _ => wa::Message { conversation: Some(words), ..Default::default() },
+            }
         }
     };
     Some(message)

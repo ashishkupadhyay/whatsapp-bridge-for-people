@@ -35,8 +35,9 @@ use std::time::Duration;
 // 8: `pe_person_picture` and `pe_chat` (C3c). 9: sending (D1): `pe_send_text`, `pe_unsent`,
 // `pe_save_draft`, a chat's `writing` and an opened chat's `draft`. 10: replies and listed drafts
 // (D2): `quoted` in `pe_send_text` and `pe_save_draft`, `leaving` in `pe_save_draft`, a chat's
-// `draft`, an opened chat's `draftQuoted`.
-pub const PE_ABI_VERSION: u32 = 10;
+// `draft`, an opened chat's `draftQuoted`. 11: typing and link previews (D2 part 2): `pe_present`,
+// `pe_typing`, the `engineTyping` event, and a link's preview in `pe_send_text`.
+pub const PE_ABI_VERSION: u32 = 11;
 
 /// Chats or messages one page may ask for.
 const MAX_PAGE: c_int = 500;

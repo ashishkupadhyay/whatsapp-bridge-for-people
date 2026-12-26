@@ -14,6 +14,9 @@ mod inspect_c7;
 mod inspect_pii;
 mod network;
 mod notices;
+mod presence;
+#[cfg(test)]
+mod presence_tests;
 mod privacy;
 #[cfg(test)]
 mod privacy_tests;
@@ -30,6 +33,9 @@ mod status;
 pub(crate) mod tests;
 #[cfg(test)]
 mod trial;
+pub(crate) mod typing;
+#[cfg(test)]
+mod typing_tests;
 
 use super::ingest::{Hook, Ingest};
 use super::media::pictures::Pictures;
@@ -115,6 +121,10 @@ pub(crate) struct Session {
     pictures: Arc<Pictures>,
     /// Who did old group changes, asked when such a group is opened.
     notices: notices::Notices,
+    /// Who types now, held in memory only (D2).
+    typing: Arc<typing::Typing>,
+    /// Whether the user is at the window, and their open chat (D2, `presence.rs`).
+    wanted: Arc<watch::Sender<presence::Wanted>>,
     /// Puts what the library brings into the store.
     storing: Task,
     /// Reconnecting, and asking for what is missing.
@@ -148,6 +158,8 @@ impl Session {
         ingest.write(super::sends::list_left_drafts).await?;
 
         let (inbox, events) = Ingest::inbox();
+        let typing = Arc::new(typing::Typing::default());
+        let wanted = Arc::new(watch::Sender::new(presence::Wanted::default()));
         let (send_status, status) = watch::channel(Status::START);
         let connection = Arc::new(send_status);
         let signals = Arc::new(reconnect::Signals::default());
@@ -162,6 +174,7 @@ impl Session {
             .with_presence_policy(PresencePolicy::Manual)
             .with_inbound_durability_hook(Hook(ingest.clone()))
             .with_event_handler(inbox)
+            .with_event_handler(typing::TypingEvents(typing.clone()))
             .with_event_handler(ConnectionEvents { status: connection.clone(), signals: signals.clone() })
             .build()
             .await
@@ -187,6 +200,11 @@ impl Session {
         helping.running.spawn(async move { privacy::keep_in_step(&to, &*client, connected, stop).await });
         let (to, connected, stop) = (ingest.clone(), status.clone(), helping.stop.subscribe());
         helping.running.spawn(async move { ringing::settle(&to, connected, stop).await });
+        let (heard, connected, stop) = (typing.clone(), status.clone(), helping.stop.subscribe());
+        helping.running.spawn(async move { heard.keep_fresh(connected, stop).await });
+        let (to, client, connected) = (ingest.clone(), bot.client(), status.clone());
+        let (asked, stop) = (wanted.subscribe(), helping.stop.subscribe());
+        helping.running.spawn(async move { presence::keep_in_step(&to, &*client, connected, asked, stop).await });
         let to = ingest.clone();
         helping.running.spawn(async move { bots::link_default(&to).await });
         let (to, connected, stop) = (ingest.clone(), status.clone(), helping.stop.subscribe());
@@ -194,7 +212,7 @@ impl Session {
         let media = Arc::new(Downloads::new(ingest.clone(), Box::new(Arc::downgrade(&bot.client())), FOLDER_LIMIT));
         let pictures = Arc::new(Pictures::new(ingest.clone(), Box::new(Arc::downgrade(&bot.client())), Some(status.clone())));
         let notices = notices::Notices::new(ingest.clone(), Arc::downgrade(&bot.client()), status.clone());
-        Ok(Self { store, ingest, bot: bot.spawn(), status, connection, signals, media, pictures, notices, storing, helping })
+        Ok(Self { store, ingest, bot: bot.spawn(), status, connection, signals, media, pictures, notices, typing, wanted, storing, helping })
     }
 
     pub(crate) fn status(&self) -> watch::Receiver<Status> {
@@ -234,9 +252,17 @@ impl Session {
         chat: i64,
         text: String,
         quoted: Option<i64>,
+        link: Option<super::links::Link>,
     ) -> impl Future<Output = Result<Result<i64, super::sends::Refused>, StoreError>> + Send + 'static {
         let (ingest, wa_id) = (self.ingest.clone(), self.bot.client().generate_message_id());
-        async move { ingest.write(move |b| super::sends::send_text(b, chat, &wa_id, &text, quoted)).await }
+        async move {
+            let picture = link.as_ref().and_then(|link| link.picture.clone());
+            let stored = ingest.write(move |b| super::sends::send_text_with(b, chat, &wa_id, &text, quoted, link.as_ref())).await;
+            if let (Ok(Ok(id)), Some(picture)) = (&stored, picture) {
+                ingest.keep_link_picture(*id, picture);
+            }
+            stored
+        }
     }
 
     /// The user's "Try again" on message `id` that wasn't sent. `false`: it isn't such a message.
@@ -248,7 +274,13 @@ impl Session {
     /// The user's "Delete" on message `id` that wasn't sent. `false`: it isn't such a message.
     pub(crate) fn delete_unsent(&self, id: i64) -> impl Future<Output = Result<bool, StoreError>> + Send + 'static {
         let ingest = self.ingest.clone();
-        async move { ingest.write(move |b| super::sends::delete_unsent(b, id)).await }
+        async move {
+            let deleted = ingest.write(move |b| super::sends::delete_unsent(b, id)).await;
+            if matches!(deleted, Ok(true)) {
+                ingest.drop_link_picture(id);
+            }
+            deleted
+        }
     }
 
     /// The text the user left in `chat`'s box and the message it answers, kept for when it opens again
@@ -298,6 +330,27 @@ impl Session {
     pub(crate) fn frame_kept(&self, id: i64, bytes: i64, folder: PathBuf) -> impl Future<Output = Result<bool, std::ffi::c_int>> + Send + 'static {
         let media = self.media.clone();
         async move { media.frame_kept(id, bytes, folder).await }
+    }
+
+    /// Who types now, for the app (D2): changes whenever that does.
+    pub(crate) fn typing(&self) -> Arc<typing::Typing> {
+        self.typing.clone()
+    }
+
+    /// The user is at the window (`present`: active, not minimised or in the tray), with chat `chat`
+    /// open, 0 none (D2, `presence.rs`).
+    pub(crate) fn set_present(&self, present: bool, chat: i64) {
+        self.wanted.send_if_modified(|wanted| {
+            let now = presence::Wanted { present, chat };
+            std::mem::replace(wanted, now) != now
+        });
+    }
+
+    /// The user types in chat `chat` (`typing`) or stopped: "typing…" goes to it, or "paused" (D2).
+    /// False when nothing went: offline, the user away, or a chat that takes none.
+    pub(crate) fn chat_state(&self, chat: i64, typing: bool) -> impl Future<Output = bool> + Send + 'static {
+        let (ingest, client, status, wanted) = (self.ingest.clone(), self.bot.client(), self.status.clone(), *self.wanted.borrow());
+        async move { presence::typing(&ingest, &*client, &status, wanted, chat, typing).await }
     }
 
     /// The user opened chat `chat`: a group with old "Someone" notices is asked about, once (UX-CHAT-68).

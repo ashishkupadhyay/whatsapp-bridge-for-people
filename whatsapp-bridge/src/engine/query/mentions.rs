@@ -39,9 +39,10 @@ impl Named {
     }
 }
 
-/// A message's words: its text and its caption.
+/// A message's words: its text, its caption and its quote's (D2 test: a quote showed "@" and digits).
 fn words(message: &Message) -> impl Iterator<Item = &str> {
-    [message.row.text.as_deref(), message.row.caption.as_deref()].into_iter().flatten()
+    let quoted = message.quote.as_ref().and_then(|quote| quote.preview.as_deref());
+    [message.row.text.as_deref(), message.row.caption.as_deref(), quoted].into_iter().flatten()
 }
 
 pub(crate) fn named(c: &mut SqliteConnection, messages: &[Message]) -> Result<Named, StoreError> {

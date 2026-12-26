@@ -9,6 +9,7 @@
 
 use super::status::{Phase, Status};
 use crate::engine::ingest::{Ingest, now_ms, stopped};
+use crate::engine::links::{self, Link};
 use crate::engine::replies::{self, Quoted};
 use crate::engine::sends::{self, Due};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,7 +17,9 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 use whatsapp_rust::buffa::MessageField;
+use whatsapp_rust::UploadOptions;
 use whatsapp_rust::send::SendOptions;
+use whatsapp_rust::wacore::download::MediaType;
 use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::{Client, Jid, async_trait};
 
@@ -36,37 +39,107 @@ const LATE_MS: i64 = 60_000;
 #[async_trait]
 pub(super) trait Writer: Send + Sync {
     /// Writes text `text` to `to` under the ID `wa_id`, with the chat's disappearing timer, answering
-    /// `quoted` if it is a reply (D2).
-    async fn write_text(&self, to: &Jid, wa_id: &str, text: &str, expiry_s: u32, quoted: Option<&Quoted>) -> Result<(), NotWritten>;
+    /// `quoted` if it is a reply, with the preview of a link in it (D2).
+    async fn write_text(&self, to: &Jid, wa_id: &str, sent: &Sent<'_>) -> Result<(), NotWritten>;
 }
 
 pub(super) struct NotWritten;
 
+/// What goes in one text message.
+pub(super) struct Sent<'a> {
+    pub(super) text: &'a str,
+    pub(super) expiry_s: u32,
+    pub(super) quoted: Option<&'a Quoted>,
+    pub(super) link: Option<&'a Link>,
+}
+
 #[async_trait]
 impl Writer for Client {
-    async fn write_text(&self, to: &Jid, wa_id: &str, text: &str, expiry_s: u32, quoted: Option<&Quoted>) -> Result<(), NotWritten> {
+    async fn write_text(&self, to: &Jid, wa_id: &str, sent: &Sent<'_>) -> Result<(), NotWritten> {
         let mut options = SendOptions::default().with_message_id(wa_id);
-        if expiry_s > 0 {
-            options = options.with_ephemeral_expiration(expiry_s);
+        if sent.expiry_s > 0 {
+            options = options.with_ephemeral_expiration(sent.expiry_s);
         }
-        // The timer and the quote go in the message's context, which plain `conversation` text lacks.
-        let message = if expiry_s > 0 || quoted.is_some() {
-            wa::Message {
-                extended_text_message: MessageField::some(wa::message::ExtendedTextMessage {
-                    text: Some(text.to_owned()),
-                    context_info: MessageField::some(quoted.map(replies::context_info).unwrap_or_default()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }
-        } else {
-            wa::Message { conversation: Some(text.to_owned()), ..Default::default() }
+        let uploaded = match sent.link.and_then(|link| link.picture.as_ref()) {
+            Some(picture) => upload_picture(self, picture).await,
+            None => None,
         };
+        let message = message_with(sent, uploaded.as_ref());
         match timeout(WRITE_TIMEOUT, self.send_message_with_options(to.clone(), message, options)).await {
             Ok(Ok(_)) => Ok(()),
             _ => Err(NotWritten),
         }
     }
+}
+
+/// A link's larger picture on WhatsApp's media server, as the phone puts its own (D2 test): then the
+/// phone shows the card large. Encrypted with a key of its own, as a "thumbnail-link".
+pub(super) struct Uploaded {
+    pub(super) direct_path: String,
+    pub(super) media_key: Vec<u8>,
+    pub(super) sha256: Vec<u8>,
+    pub(super) enc_sha256: Vec<u8>,
+    pub(super) key_at_s: i64,
+    pub(super) width: u32,
+    pub(super) height: u32,
+}
+
+/// The longest an upload of a link's picture may take; then the message goes with its small one.
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// None when it can't go now: the message goes with the small picture only, which still shows.
+async fn upload_picture(client: &Client, picture: &links::Picture) -> Option<Uploaded> {
+    let upload = client.upload(picture.jpeg.clone(), MediaType::LinkThumbnail, UploadOptions::default());
+    match timeout(UPLOAD_TIMEOUT, upload).await {
+        Ok(Ok(up)) => Some(Uploaded {
+            direct_path: up.direct_path,
+            media_key: up.media_key.to_vec(),
+            sha256: up.file_sha256.to_vec(),
+            enc_sha256: up.file_enc_sha256.to_vec(),
+            key_at_s: up.media_key_timestamp,
+            width: picture.width,
+            height: picture.height,
+        }),
+        _ => {
+            send_log("a link's larger picture couldn't be uploaded; the message goes with the small one");
+            None
+        }
+    }
+}
+
+/// The message as it goes. The timer, the quote and a link's preview go in an extended text, which
+/// plain `conversation` text lacks.
+#[cfg(test)]
+pub(super) fn message(sent: &Sent<'_>) -> wa::Message {
+    message_with(sent, None)
+}
+
+/// As `message`, with the link's larger picture once it is on the media server.
+pub(super) fn message_with(sent: &Sent<'_>, uploaded: Option<&Uploaded>) -> wa::Message {
+    if sent.expiry_s == 0 && sent.quoted.is_none() && sent.link.is_none() {
+        return wa::Message { conversation: Some(sent.text.to_owned()), ..Default::default() };
+    }
+    let mut text = wa::message::ExtendedTextMessage {
+        text: Some(sent.text.to_owned()),
+        context_info: MessageField::some(sent.quoted.map(replies::context_info).unwrap_or_default()),
+        ..Default::default()
+    };
+    if let Some(link) = sent.link {
+        text.matched_text = Some(link.link.clone());
+        text.title = link.title.clone();
+        text.description = link.description.clone();
+        text.jpeg_thumbnail = link.thumbnail.clone();
+        if let Some(up) = uploaded {
+            text.thumbnail_direct_path = Some(up.direct_path.clone());
+            text.media_key = Some(up.media_key.clone());
+            text.thumbnail_sha256 = Some(up.sha256.clone());
+            text.thumbnail_enc_sha256 = Some(up.enc_sha256.clone());
+            text.media_key_timestamp = Some(up.key_at_s);
+            text.thumbnail_width = Some(up.width);
+            text.thumbnail_height = Some(up.height);
+        }
+    }
+    wa::Message { extended_text_message: MessageField::some(text), ..Default::default() }
 }
 
 fn connected(status: &watch::Receiver<Status>) -> bool {
@@ -181,7 +254,15 @@ async fn send(ingest: &Ingest, writer: &impl Writer, status: &watch::Receiver<St
     let expiry_s = u32::try_from(text.expiry_s).unwrap_or(0);
     let msg_id = text.msg_id;
     let quoted = ingest.store().read(move |c| replies::quoted(c, msg_id)).await.ok().flatten();
-    let wrote = writer.write_text(&to, &text.wa_id, &text.text, expiry_s, quoted.as_ref()).await.is_ok();
+    let mut link = ingest.store().read(move |c| links::of(c, msg_id)).await.ok().flatten();
+    if let Some(link) = link.as_mut() {
+        link.picture = ingest.link_picture(msg_id);
+    }
+    let sent = Sent { text: &text.text, expiry_s, quoted: quoted.as_ref(), link: link.as_ref() };
+    let wrote = writer.write_text(&to, &text.wa_id, &sent).await.is_ok();
+    if wrote {
+        ingest.drop_link_picture(msg_id);
+    }
     let up = connected(status);
     let kind = if text.group { "group" } else { "chat of two" };
     // A try that waited for its ack on an up connection counts; one the PC slept through doesn't.
