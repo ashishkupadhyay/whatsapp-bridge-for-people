@@ -11,6 +11,8 @@ mod inspect;
 #[cfg(test)]
 mod inspect_c7;
 #[cfg(test)]
+mod inspect_d2;
+#[cfg(test)]
 mod inspect_pii;
 mod network;
 mod notices;

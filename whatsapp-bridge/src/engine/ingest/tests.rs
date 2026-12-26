@@ -579,6 +579,23 @@ async fn the_servers_time_and_errors_reach_the_sent_message() {
     assert_eq!(one(&ingest, "SELECT send_error FROM message WHERE wa_id = 'M2' AND ack = 0").await, 479);
 }
 
+/// A message written here while offline went later: the bubble shows when it was written, as the
+/// phone does (D2 test: 13:18 there, 13:19 here); the order stays WhatsApp's time.
+#[tokio::test]
+async fn a_message_written_here_shows_when_it_was_written() {
+    let (_folder, ingest) = start("shown-time").await;
+    play(&ingest, &[message(ANA, ME_PN, "M1", 10, text("sent"))]).await;
+    let queued = "INSERT INTO message (msg_id, chat_id, sender_key, wa_id, ts_ms, ts_source, local_ts_ms, kind) VALUES (901, 1, 0, 'Q1', 30000, 1, 30000, 1)";
+    ingest.write(move |b| sql!(b.c, queued).map(drop)).await.expect("queued");
+    let ack = ServerAck::builder().id("Q1".into()).class("message".into()).from(jid(ANA)).timestamp(time(51)).build();
+    play(&ingest, &[event(Event::ServerAck(ack))]).await;
+    let shown: &'static str = Box::leak(format!("SELECT {} FROM message AS m WHERE wa_id = 'Q1'", crate::engine::query::messages::shown_time("m")).into_boxed_str());
+    assert_eq!(one(&ingest, "SELECT ts_ms FROM message WHERE wa_id = 'Q1'").await, 51_000, "the order: WhatsApp's time");
+    assert_eq!(one(&ingest, shown).await, 30_000, "shown: when it was written");
+    let from_phone: &'static str = Box::leak(format!("SELECT {} FROM message AS m WHERE wa_id = 'M1'", crate::engine::query::messages::shown_time("m")).into_boxed_str());
+    assert_eq!(one(&ingest, from_phone).await, 10_000, "one from the phone: its own time");
+}
+
 #[tokio::test]
 async fn what_cant_be_shown_is_kept_or_counted() {
     let (_folder, ingest) = start("unsupported").await;

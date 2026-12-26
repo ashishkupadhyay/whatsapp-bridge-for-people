@@ -41,6 +41,7 @@ pub(super) fn chat(chat: &Chat) -> Value {
         "folder": chat.folder,
         "pinnedTsMs": chat.pinned_ts_ms,
         "lastTsMs": chat.last_ts_ms,
+        "shownMs": chat.shown_ms,
         "jid": chat.jid,
         "title": chat.title,
         "avatarId": chat.avatar_id,

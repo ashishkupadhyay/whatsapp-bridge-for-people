@@ -80,6 +80,7 @@ fn message(message: &Message, named: &Named) -> Value {
         "id": row.id,
         "waId": row.wa_id,
         "tsMs": row.ts_ms,
+        "shownMs": row.shown_ms,
         "tsSource": row.ts_source,
         "kind": row.kind,
         "text": row.text,

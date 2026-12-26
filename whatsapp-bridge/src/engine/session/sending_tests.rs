@@ -144,13 +144,38 @@ async fn connected_with_nothing_to_send_or_waiting_for_an_ack_it_makes_no_commit
 #[test]
 fn a_link_preview_goes_in_an_extended_text() {
     use crate::engine::links::Link;
-    let link = Link { link: "https://example.com/a".into(), title: Some("Made up".into()), description: Some("words".into()), thumbnail: Some(vec![0xFF, 0xD8, 0xFF]) };
+    let link = Link { link: "https://example.com/a".into(), title: Some("Made up".into()), description: Some("words".into()), thumbnail: Some(vec![0xFF, 0xD8, 0xFF]), picture: None };
     let sent = Sent { text: "see https://example.com/a", expiry_s: 0, quoted: None, link: Some(&link) };
     let message = super::sending::message(&sent);
     let text = message.extended_text_message.as_option().expect("an extended text");
     assert_eq!(text.matched_text.as_deref(), Some("https://example.com/a"));
     assert_eq!((text.title.as_deref(), text.description.as_deref()), (Some("Made up"), Some("words")));
     assert_eq!(text.jpeg_thumbnail.as_deref(), Some(&[0xFF, 0xD8, 0xFF][..]));
+    assert_eq!(text.thumbnail_direct_path, None, "no larger picture: the small one only");
     let plain = super::sending::message(&Sent { link: None, ..sent });
     assert_eq!(plain.conversation.as_deref(), Some("see https://example.com/a"), "without one, plain text as before");
+}
+
+#[test]
+fn a_link_with_its_larger_picture_on_the_media_server_says_where_it_is() {
+    use super::sending::{Uploaded, message_with};
+    use crate::engine::links::Link;
+    let link = Link { link: "https://example.com/a".into(), title: Some("Made up".into()), thumbnail: Some(vec![0xFF, 0xD8, 0xFF]), ..Default::default() };
+    let sent = Sent { text: "see https://example.com/a", expiry_s: 0, quoted: None, link: Some(&link) };
+    let up = Uploaded {
+        direct_path: "/made/up/path".into(),
+        media_key: vec![1; 32],
+        sha256: vec![2; 32],
+        enc_sha256: vec![3; 32],
+        key_at_s: 1_800_000_000,
+        width: 1024,
+        height: 576,
+    };
+    let message = message_with(&sent, Some(&up));
+    let text = message.extended_text_message.as_option().expect("an extended text");
+    assert_eq!(text.thumbnail_direct_path.as_deref(), Some("/made/up/path"));
+    assert_eq!(text.media_key.as_deref(), Some(&[1; 32][..]));
+    assert_eq!((text.thumbnail_sha256.as_deref(), text.thumbnail_enc_sha256.as_deref()), (Some(&[2; 32][..]), Some(&[3; 32][..])));
+    assert_eq!((text.thumbnail_width, text.thumbnail_height, text.media_key_timestamp), (Some(1024), Some(576), Some(1_800_000_000)));
+    assert_eq!(text.jpeg_thumbnail.as_deref(), Some(&[0xFF, 0xD8, 0xFF][..]), "the small one goes too, as the phone's");
 }

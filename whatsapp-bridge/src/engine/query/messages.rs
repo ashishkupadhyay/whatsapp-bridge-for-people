@@ -56,6 +56,9 @@ pub(crate) struct Row {
     pub(crate) starred: bool,
     /// `thumbnail` has a small picture.
     pub(crate) has_thumbnail: bool,
+    /// The time the bubble shows (D2 test): for the user's message written on this PC, when it was
+    /// written, as the phone shows it, also when it went later; else `ts_ms`. The order stays `ts_ms`.
+    pub(crate) shown_ms: i64,
 }
 type RowColumns = (
     BigInt,
@@ -74,6 +77,7 @@ type RowColumns = (
     Bool,
     Bool,
     Bool,
+    BigInt,
 );
 
 /// The message this one answers, as it was sent along. `by_key` finds the message itself.
@@ -162,11 +166,23 @@ pub(crate) struct Page {
     pub(crate) more: bool,
 }
 
+/// The longest a message of the user's may have waited to go and still show when it was written.
+const LONGEST_WAIT_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+/// What `Row::shown_ms` is, in SQL, for the message table as `m`. A message written on this PC is
+/// stored before WhatsApp's time (its `local_ts_ms` is earlier); one from the user's phone after it.
+pub(crate) fn shown_time(m: &str) -> String {
+    format!(
+        "CASE WHEN {m}.sender_key = 0 AND {m}.local_ts_ms < {m}.ts_ms AND {m}.ts_ms - {m}.local_ts_ms <= {LONGEST_WAIT_MS}
+              THEN {m}.local_ts_ms ELSE {m}.ts_ms END"
+    )
+}
+
 fn select(rest: &str) -> String {
     format!(
         "SELECT m.msg_id, m.wa_id, m.ts_ms, m.ts_source, m.kind, m.text, m.caption, m.details, m.forwarded, {ack},
                 m.send_error, m.edited_ts_ms, m.expires_ms, m.revoked, m.starred,
-                EXISTS (SELECT 1 FROM thumbnail AS t WHERE t.msg_id = m.msg_id),
+                EXISTS (SELECT 1 FROM thumbnail AS t WHERE t.msg_id = m.msg_id), {shown},
                 {}, m.quoted_wa_id, m.quoted_kind,
                 CASE qm.kind WHEN 12 THEN coalesce(json_extract(qm.details, '$[0].name'), m.quoted_preview)
                              WHEN 10 THEN coalesce(json_extract(qm.details, '$.name'), json_extract(qm.details, '$.address'), m.quoted_preview)
@@ -188,6 +204,7 @@ fn select(rest: &str) -> String {
         person("m.sender_key", "s"),
         person("m.quoted_sender_key", "q"),
         ack = super::shown_ack("m"),
+        shown = shown_time("m"),
     )
 }
 
