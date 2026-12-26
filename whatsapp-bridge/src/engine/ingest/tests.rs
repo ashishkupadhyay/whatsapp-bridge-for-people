@@ -250,7 +250,7 @@ pub(in crate::engine) fn contact(of: &str, name: &str, lid: Option<&str>) -> Ste
     event(Event::ContactUpdate(update.build()))
 }
 
-fn group_change(id: &str, action: GroupNotificationAction, at: i64) -> Step {
+pub(in crate::engine) fn group_change(id: &str, action: GroupNotificationAction, at: i64) -> Step {
     let update = GroupUpdate::builder().group_jid(jid(GROUP)).notification_id(id.into()).participant(jid(ANA));
     event(Event::GroupUpdate(update.timestamp(time(at)).is_lid_addressing_mode(false).action(Box::new(action)).build()))
 }

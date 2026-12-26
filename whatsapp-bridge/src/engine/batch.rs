@@ -15,6 +15,8 @@ pub(crate) struct Batch<'c> {
     /// Every row this batch changes carries it.
     pub(crate) rev: i64,
     next_msg_id: i64,
+    /// SQLite's count of changed rows on this connection when the batch began.
+    changes_before: i64,
     changed: BTreeSet<i64>,
     counts: BTreeMap<&'static str, i64>,
 }
@@ -40,7 +42,8 @@ impl<'c> Batch<'c> {
             Ok::<_, StoreError>(row!(c, BigInt, "SELECT value FROM meta WHERE key = ?", name)?.unwrap_or(1))
         };
         let (next_msg_id, rev) = (number("next_msg_id")?, number("next_rev")?);
-        Ok(Self { c, now_ms, rev, next_msg_id, changed: BTreeSet::new(), counts: BTreeMap::new() })
+        let changes_before = row!(c, BigInt, "SELECT total_changes()")?.unwrap_or(0);
+        Ok(Self { c, now_ms, rev, next_msg_id, changes_before, changed: BTreeSet::new(), counts: BTreeMap::new() })
     }
 
     /// The next message row's ID. IDs only go up, so they also order messages of the same second.
@@ -64,7 +67,14 @@ impl<'c> Batch<'c> {
         *self.counts.entry(name).or_default() += 1;
     }
 
+    /// Commits the batch's revision, or none when it changed nothing: a new revision wakes everything
+    /// that waits for one (the loops, the app's reads), and a loop that writes nothing would wake
+    /// itself for ever (D1 build: the sending loop, every 64 ms). Then the newest revision stays.
     fn finish(mut self) -> Result<i64, StoreError> {
+        let nothing = self.changed.is_empty() && self.counts.is_empty();
+        if nothing && row!(self.c, BigInt, "SELECT total_changes()")?.unwrap_or(0) == self.changes_before {
+            return Ok(self.rev - 1);
+        }
         for chat in std::mem::take(&mut self.changed) {
             self.settle(chat)?;
         }

@@ -22,6 +22,9 @@ mod reading_tests;
 mod reconnect;
 mod ringing;
 mod recover;
+mod sending;
+#[cfg(test)]
+mod sending_tests;
 mod status;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -176,6 +179,9 @@ impl Session {
         helping.running.spawn(async move { reading::keep_sending(&to, &*client, connected, stop).await });
         let (to, client) = (ingest.clone(), bot.client());
         let (connected, stop) = (status.clone(), helping.stop.subscribe());
+        helping.running.spawn(async move { sending::keep_sending(&to, &*client, connected, stop).await });
+        let (to, client) = (ingest.clone(), bot.client());
+        let (connected, stop) = (status.clone(), helping.stop.subscribe());
         helping.running.spawn(async move { privacy::keep_in_step(&to, &*client, connected, stop).await });
         let (to, connected, stop) = (ingest.clone(), status.clone(), helping.stop.subscribe());
         helping.running.spawn(async move { ringing::settle(&to, connected, stop).await });
@@ -217,6 +223,35 @@ impl Session {
     ) -> impl Future<Output = Result<bool, StoreError>> + Send + 'static {
         let ingest = self.ingest.clone();
         async move { ingest.write(move |b| super::outbox::mark_read(b, chat, to)).await }
+    }
+
+    /// The user sent `text` in `chat`: stored at once with a new WhatsApp ID, then sent while the
+    /// connection is up (plan D1). Returns the message's ID, or why it wasn't stored.
+    pub(crate) fn send_text(
+        &self,
+        chat: i64,
+        text: String,
+    ) -> impl Future<Output = Result<Result<i64, super::sends::Refused>, StoreError>> + Send + 'static {
+        let (ingest, wa_id) = (self.ingest.clone(), self.bot.client().generate_message_id());
+        async move { ingest.write(move |b| super::sends::send_text(b, chat, &wa_id, &text)).await }
+    }
+
+    /// The user's "Try again" on message `id` that wasn't sent. `false`: it isn't such a message.
+    pub(crate) fn try_again(&self, id: i64) -> impl Future<Output = Result<bool, StoreError>> + Send + 'static {
+        let ingest = self.ingest.clone();
+        async move { ingest.write(move |b| super::sends::try_again(b, id)).await }
+    }
+
+    /// The user's "Delete" on message `id` that wasn't sent. `false`: it isn't such a message.
+    pub(crate) fn delete_unsent(&self, id: i64) -> impl Future<Output = Result<bool, StoreError>> + Send + 'static {
+        let ingest = self.ingest.clone();
+        async move { ingest.write(move |b| super::sends::delete_unsent(b, id)).await }
+    }
+
+    /// The text the user left in `chat`'s box, kept for when it opens again (UX-CHAT-22).
+    pub(crate) fn save_draft(&self, chat: i64, text: String) -> impl Future<Output = Result<(), StoreError>> + Send + 'static {
+        let ingest = self.ingest.clone();
+        async move { ingest.write(move |b| super::sends::save_draft(b, chat, &text)).await }
     }
 
     /// The user played received voice note `id` here. The receipt goes when the connection is up.

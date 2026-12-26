@@ -172,6 +172,7 @@ pub(crate) fn server_ack(b: &mut Batch, ack: &ServerAck) -> Result<(), StoreErro
             message,
         )?;
         b.count("send_errors");
+        crate::engine::sends::acked(b, chat, &ack.id, true)?;
     } else {
         sql!(
             b.c,
@@ -184,6 +185,7 @@ pub(crate) fn server_ack(b: &mut Batch, ack: &ServerAck) -> Result<(), StoreErro
             message,
         )?;
         b.count("server_acks");
+        crate::engine::sends::acked(b, chat, &ack.id, false)?;
     }
     b.touch(chat);
     Ok(())

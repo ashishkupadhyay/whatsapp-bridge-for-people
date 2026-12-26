@@ -10,7 +10,7 @@ use crate::engine::store::StoreError;
 use std::collections::BTreeSet;
 use std::time::Duration;
 use tokio::sync::watch;
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep};
 use whatsapp_rust::features::{GroupMetadata, GroupMetadataResult};
 use whatsapp_rust::store::traits::Backend;
 use whatsapp_rust::{AppStateResyncMode, Client, Jid, WAPatchName, async_trait};
@@ -22,11 +22,18 @@ const COLLECTIONS: [WAPatchName; 5] = [
     WAPatchName::RegularHigh,
     WAPatchName::Regular,
 ];
-/// Groups in one request.
-const GROUPS: usize = 50;
+/// Groups in one request, the most recently active first. After a store step that asks about every
+/// group again (schema 14: 109 groups on the developer's PC), that is a few requests, with a pause
+/// between them, and none before the start has settled, so the first sends go first.
+const GROUPS: usize = 20;
+/// Between two requests about groups.
+const BETWEEN_GROUPS: Duration = Duration::from_secs(5);
+/// After connecting, and once the messages that waited on the server are in, before groups are asked.
+const SETTLE: Duration = Duration::from_secs(10);
 /// New things are stored in bursts. One look afterwards is enough for all of them.
 const BETWEEN_LOOKS: Duration = Duration::from_secs(2);
-/// The wait after WhatsApp didn't answer, doubled each time. Asking too often can end in a ban.
+/// The wait after WhatsApp didn't answer, or refused because of too many requests, doubled each time.
+/// Asking too often can end in a ban.
 const FIRST_RETRY: Duration = Duration::from_secs(30);
 const LAST_RETRY: Duration = Duration::from_secs(15 * 60);
 
@@ -102,7 +109,12 @@ pub(super) async fn keep_complete(
     // Came again in this session. If that didn't help, the next start tries once more.
     let mut done = BTreeSet::new();
     let mut retry = FIRST_RETRY;
+    // Since when the connection is up and nothing waits on the server any more.
+    let mut settled_since: Option<Instant> = None;
     loop {
+        if status.borrow().phase != Phase::Connected {
+            settled_since = None;
+        }
         tokio::select! {
             connected = status.wait_for(|status| status.phase == Phase::Connected) => {
                 if connected.is_err() {
@@ -112,24 +124,46 @@ pub(super) async fn keep_complete(
             () = stopped(stop.clone()) => return,
         }
         committed.borrow_and_update();
-        let complete = look(ingest, server, &mut done).await.is_ok();
+        if status.borrow().catching_up > 0 {
+            settled_since = None;
+        } else if settled_since.is_none() {
+            settled_since = Some(Instant::now());
+        }
+        let groups_now = settled_since.is_some_and(|since| since.elapsed() >= SETTLE);
+        let looked = look(ingest, server, &mut done, groups_now).await;
         let pause = async {
-            if complete {
-                let _ = committed.changed().await;
-                sleep(BETWEEN_LOOKS).await;
-            } else {
-                sleep(retry).await;
+            match looked {
+                Ok(Looked::Complete) => {
+                    let _ = committed.changed().await;
+                    sleep(BETWEEN_LOOKS).await;
+                }
+                Ok(Looked::MoreGroups) => sleep(BETWEEN_GROUPS).await,
+                Ok(Looked::GroupsLater) => sleep(BETWEEN_LOOKS).await,
+                Err(NoAnswer) => sleep(retry).await,
             }
         };
         tokio::select! {
             () = pause => {}
             () = stopped(stop.clone()) => return,
         }
-        retry = if complete { FIRST_RETRY } else { (retry * 2).min(LAST_RETRY) };
+        retry = if looked.is_ok() { FIRST_RETRY } else { (retry * 2).min(LAST_RETRY) };
     }
 }
 
-async fn look(ingest: &Ingest, server: &impl Server, done: &mut BTreeSet<&'static str>) -> Result<(), NoAnswer> {
+enum Looked {
+    Complete,
+    /// Some groups were asked about; there may be more.
+    MoreGroups,
+    /// Groups wait until the start has settled.
+    GroupsLater,
+}
+
+async fn look(
+    ingest: &Ingest,
+    server: &impl Server,
+    done: &mut BTreeSet<&'static str>,
+    groups_now: bool,
+) -> Result<Looked, NoAnswer> {
     let missing = |c: &mut _| Ok((app_state::behind(c)?, groups::unknown(c, GROUPS as i64)?));
     let (behind, unknown) = ingest.store().read(missing).await?;
 
@@ -145,20 +179,28 @@ async fn look(ingest: &Ingest, server: &impl Server, done: &mut BTreeSet<&'stati
             return Err(NoAnswer);
         }
     }
-    if !unknown.is_empty() {
+    if unknown.is_empty() {
+        return Ok(Looked::Complete);
+    }
+    if !groups_now {
+        return Ok(Looked::GroupsLater);
+    }
+    {
         let asking = unknown.clone();
         ingest.write(move |b| asking.iter().try_for_each(|group| groups::asked(b, group))).await?;
         let ids: Vec<Jid> = unknown.iter().filter_map(|group| group.parse().ok()).collect();
-        let found = server.groups(&ids).await?;
-        let store = move |b: &mut Batch| {
-            unknown.iter().try_for_each(|group| {
-                let answer = found.iter().find(|answer| answer.id.to_string() == *group);
-                groups::answered(b, group, answer)
-            })
-        };
-        ingest.write(store).await?;
+        let found = std::sync::Arc::new(server.groups(&ids).await?);
+        // One write a group, so that a send, which is stored first, never waits behind all of them.
+        for group in unknown {
+            let found = found.clone();
+            let store = move |b: &mut Batch| {
+                let answer = found.iter().find(|answer| answer.id.to_string() == group);
+                groups::answered(b, &group, answer)
+            };
+            ingest.write(store).await?;
+        }
     }
-    Ok(())
+    Ok(Looked::MoreGroups)
 }
 
 /// The store can't be read or written now. Later, like an answer that didn't come.

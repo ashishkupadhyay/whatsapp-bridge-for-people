@@ -48,6 +48,8 @@ pub(super) fn chat(chat: &Chat) -> Value {
         "mutedUntilMs": chat.muted_until_ms,
         "ephemeralExpiryS": chat.ephemeral_expiry_s,
         "historyComplete": chat.history_complete,
+        // 0 the user can write; 1 only admins can; 2 the user left; 3 a broadcast list (plan D1).
+        "writing": chat.writing,
         "person": chat.person.as_ref().map(person),
         "preview": chat.preview.as_ref().map(preview),
         // The file's name in the avatars folder; "pictureDue": the app asks with `pe_picture` (C3b).

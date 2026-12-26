@@ -1,0 +1,142 @@
+//! The user's messages go while connected, wait offline and go again under the same ID after a
+//! reconnect, one at a time per chat. A fake writer stands for the library; made-up data (SEC-REL-03).
+
+use super::sending::{NotWritten, Writer, keep_sending};
+use super::status::{Phase, Status};
+use crate::engine::ingest::Ingest;
+use crate::engine::ingest::tests::{BEN, event, jid, message, one, play, start, text, time};
+use crate::engine::outbox_tests::chat_and_places;
+use crate::engine::sends;
+use std::sync::Mutex;
+use std::time::Duration;
+use tokio::sync::watch;
+use tokio::time::{sleep, timeout};
+use whatsapp_rust::types::events::{Event, ServerAck};
+use whatsapp_rust::{Jid, async_trait};
+
+/// Remembers each write: to whom, under which ID, with which timer.
+#[derive(Default)]
+struct Library {
+    written: Mutex<Vec<(String, String, u32)>>,
+}
+
+#[async_trait]
+impl Writer for Library {
+    async fn write_text(&self, to: &Jid, wa_id: &str, _text: &str, expiry_s: u32) -> Result<(), NotWritten> {
+        self.written.lock().expect("written").push((to.to_string(), wa_id.to_owned(), expiry_s));
+        Ok(())
+    }
+}
+
+impl Library {
+    fn ids(&self) -> Vec<String> {
+        self.written.lock().expect("written").iter().map(|(_, id, _)| id.clone()).collect()
+    }
+
+    async fn wait_for(&self, count: usize) {
+        while self.written.lock().expect("written").len() < count {
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+fn up() -> Status {
+    Status { phase: Phase::Connected, catching_up: 0 }
+}
+
+async fn ack(ingest: &Ingest, id: &str) {
+    let ack = ServerAck::builder().id(id.to_owned()).class("message".into()).from(jid(BEN)).timestamp(time(1_800_000_100));
+    play(ingest, &[event(Event::ServerAck(ack.build()))]).await;
+}
+
+#[tokio::test]
+async fn a_message_waits_offline_goes_once_connected_and_again_under_its_id_after_a_reconnect() {
+    let (_folder, ingest) = start("sending-reconnect").await;
+    play(&ingest, &[message(BEN, BEN, "B1", 10, text("hi"))]).await;
+    let (ben, _) = chat_and_places(&ingest, BEN).await;
+    ingest.write(move |b| sends::send_text(b, ben, "3EB0LOOP1", "made up")).await.expect("stored").expect("sent");
+
+    let library = Library::default();
+    let (status, connected) = watch::channel(Status::START);
+    let (stop, stopping) = watch::channel(false);
+    let steps = async {
+        sleep(Duration::from_millis(300)).await;
+        assert!(library.ids().is_empty(), "offline: nothing goes");
+        status.send_replace(up());
+        timeout(Duration::from_secs(10), library.wait_for(1)).await.expect("written once connected");
+        // The connection goes before the ack came: on the next one it goes again, the same ID.
+        status.send_replace(Status::START);
+        sleep(Duration::from_millis(200)).await;
+        status.send_replace(up());
+        timeout(Duration::from_secs(10), library.wait_for(2)).await.expect("written again");
+        ack(&ingest, "3EB0LOOP1").await;
+        sleep(Duration::from_millis(300)).await;
+        stop.send_replace(true);
+    };
+    timeout(Duration::from_secs(30), async { tokio::join!(keep_sending(&ingest, &library, connected, stopping), steps) })
+        .await
+        .expect("ends");
+
+    assert_eq!(library.ids(), ["3EB0LOOP1", "3EB0LOOP1"], "never under another ID, and not again after the ack");
+    assert_eq!(one(&ingest, "SELECT count(*) FROM outbox WHERE kind = 3").await, 0, "nothing left");
+    assert_eq!(one(&ingest, "SELECT count(*) FROM message WHERE wa_id = '3EB0LOOP1' AND ack = 1 AND send_error IS NULL").await, 1);
+}
+
+#[tokio::test]
+async fn messages_of_a_chat_go_in_order_each_after_the_ack_of_the_one_before() {
+    let (_folder, ingest) = start("sending-order").await;
+    play(&ingest, &[message(BEN, BEN, "B1", 10, text("hi"))]).await;
+    let (ben, _) = chat_and_places(&ingest, BEN).await;
+    for id in ["3EB0ORD1", "3EB0ORD2", "3EB0ORD3"] {
+        ingest.write(move |b| sends::send_text(b, ben, id, "made up")).await.expect("stored").expect("sent");
+    }
+    let library = Library::default();
+    let (_status, connected) = watch::channel(up());
+    let (stop, stopping) = watch::channel(false);
+    let steps = async {
+        for (n, id) in ["3EB0ORD1", "3EB0ORD2", "3EB0ORD3"].into_iter().enumerate() {
+            timeout(Duration::from_secs(10), library.wait_for(n + 1)).await.expect("written");
+            sleep(Duration::from_millis(150)).await;
+            assert_eq!(library.ids().len(), n + 1, "the next waits for this one's ack");
+            ack(&ingest, id).await;
+        }
+        stop.send_replace(true);
+    };
+    timeout(Duration::from_secs(30), async { tokio::join!(keep_sending(&ingest, &library, connected, stopping), steps) })
+        .await
+        .expect("ends");
+    assert_eq!(library.ids(), ["3EB0ORD1", "3EB0ORD2", "3EB0ORD3"]);
+}
+
+/// An idle loop makes no commit: each one is a revision, which wakes the loops again (D1 build: a
+/// write every 64 ms while connected, for as long as People ran).
+#[tokio::test]
+async fn connected_with_nothing_to_send_or_waiting_for_an_ack_it_makes_no_commit() {
+    let (_folder, ingest) = start("sending-idle").await;
+    play(&ingest, &[message(BEN, BEN, "B1", 10, text("hi"))]).await;
+    let (ben, _) = chat_and_places(&ingest, BEN).await;
+    let library = Library::default();
+    let (_status, connected) = watch::channel(up());
+    let (stop, stopping) = watch::channel(false);
+    let committed = ingest.committed();
+    let steps = async {
+        sleep(Duration::from_millis(400)).await;
+        let settled = *committed.borrow();
+        sleep(Duration::from_millis(1500)).await;
+        assert_eq!(*committed.borrow(), settled, "nothing to send: no commit");
+        // Two messages: the first is written and waits for its ack, the second waits behind it.
+        for id in ["3EB0IDLE1", "3EB0IDLE2"] {
+            ingest.write(move |b| sends::send_text(b, ben, id, "made up")).await.expect("stored").expect("sent");
+        }
+        timeout(Duration::from_secs(10), library.wait_for(1)).await.expect("the first is written");
+        sleep(Duration::from_millis(400)).await;
+        let waiting = *committed.borrow();
+        sleep(Duration::from_millis(1500)).await;
+        assert_eq!(*committed.borrow(), waiting, "waiting for an ack: no commit");
+        assert_eq!(library.ids(), ["3EB0IDLE1"], "the second still waits");
+        stop.send_replace(true);
+    };
+    timeout(Duration::from_secs(30), async { tokio::join!(keep_sending(&ingest, &library, connected, stopping), steps) })
+        .await
+        .expect("ends");
+}

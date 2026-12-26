@@ -100,7 +100,8 @@ fn messages(messages: &[Message], named: &Named) -> Value {
 }
 
 /// A chat as it opens: where it was read, its members, and its newest messages.
-pub(super) fn opened(rev: i64, opening: &Opening, page: &Page, named: &Named) -> String {
+/// `draft`: the text the user left in the chat's message box (plan D1).
+pub(super) fn opened(rev: i64, opening: &Opening, page: &Page, named: &Named, draft: Option<&str>) -> String {
     json!({
         "rev": rev,
         "read": place(opening.read),
@@ -110,6 +111,7 @@ pub(super) fn opened(rev: i64, opening: &Opening, page: &Page, named: &Named) ->
         "movedTo": opening.moved_to,
         "messages": messages(&page.messages, named),
         "more": page.more,
+        "draft": draft,
     })
     .to_string()
 }

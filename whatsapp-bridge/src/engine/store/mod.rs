@@ -34,6 +34,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema_v11.sql"),
     include_str!("schema_v12.sql"),
     include_str!("schema_v13.sql"),
+    include_str!("schema_v14.sql"),
 ];
 const READERS: usize = 3;
 /// Writes that may wait. With more than that, whoever asks for the next one waits.
@@ -229,7 +230,14 @@ fn migrate(connection: &mut SqliteConnection, steps: &[&str]) -> Result<(), Stor
     if done == steps.len() {
         return Ok(());
     }
+    // Read again under the write lock: another opener of the same file may have migrated meanwhile
+    // (seen when several store-copy looks opened one copy at once).
     connection.immediate_transaction(|c| {
+        let version: i32 = diesel::dsl::sql::<Integer>("PRAGMA user_version").get_result(c)?;
+        let done = usize::try_from(version).map_err(|_| StoreError::TooNew)?;
+        if done >= steps.len() {
+            return if done > steps.len() { Err(StoreError::TooNew) } else { Ok(()) };
+        }
         for step in &steps[done..] {
             c.batch_execute(step)?;
         }

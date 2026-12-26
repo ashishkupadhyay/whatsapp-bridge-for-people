@@ -488,6 +488,28 @@ async fn version_13_gives_chats_of_a_default_timer_their_line() {
     store.close().await;
 }
 
+#[tokio::test]
+async fn version_14_asks_about_every_group_again_and_lets_everyone_write() {
+    let folder = Folder::new("schema-v14");
+    let mut c = connect(&folder.database(), &folder.key().expect("key")).expect("open");
+    migrate(&mut c, &MIGRATIONS[..13]).expect("version 13");
+    let filled = r#"INSERT INTO person (person_id) VALUES (1);
+        INSERT INTO chat (chat_id, kind, person_id, jid, members_known) VALUES (1, 0, 1, NULL, 0), (2, 1, NULL, 'g1@g.us', 1), (3, 1, NULL, 'g2@g.us', 1);"#;
+    c.batch_execute(filled).expect("filled");
+    drop(c);
+
+    let store = folder.open();
+    let seen = store.read(|c| {
+        diesel::dsl::sql::<Text>(
+            "SELECT CAST((SELECT group_concat(chat_id || ':' || members_known || announce || not_member) FROM (SELECT * FROM chat ORDER BY chat_id)) AS TEXT)
+             || '/' || (SELECT count(*) FROM draft)",
+        )
+        .get_result::<String>(c)
+        .map_err(Into::into)
+    });
+    assert_eq!(seen.await.expect("read"), "1:000,2:000,3:000/0", "groups asked about again; nobody admins-only or gone yet");
+    store.close().await;
+}
 /// The schema steps' copies of the notices that are a line, which can't name the Rust constant, have them all.
 #[test]
 fn versions_12_and_13_know_every_line_notice() {

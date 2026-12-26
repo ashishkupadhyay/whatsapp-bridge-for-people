@@ -88,7 +88,15 @@ pub(crate) fn answered(b: &mut Batch, group: &str, answer: Option<&GroupMetadata
     let chat = "UPDATE chat SET members_known = ? WHERE jid = ? AND members_known = ? RETURNING chat_id";
     // A change that came after the request may be missing in the answer. Then it is asked again.
     let Some(chat) = row!(b.c, BigInt, chat, KNOWN, group, ASKED)? else { return Ok(()) };
-    let Some(answer) = answer else { return Ok(()) };
+    let Some(answer) = answer else {
+        // The server tells nothing of a group the user isn't in: the message box says so (plan D1).
+        if sql!(b.c, "UPDATE chat SET not_member = 1 WHERE chat_id = ? AND not_member = 0", chat)? > 0 {
+            b.touch(chat);
+        }
+        return Ok(());
+    };
+    // Who may send (plan D1): everyone, or only admins.
+    sql!(b.c, "UPDATE chat SET announce = ?, not_member = 0 WHERE chat_id = ?", answer.is_announcement, chat)?;
     set_title(b, chat, answer.subject.as_deref(), false)?;
     let expiry = answer.ephemeral.and_then(|ephemeral| ephemeral.expiration).unwrap_or_default();
     sql!(b.c, "UPDATE chat SET ephemeral_expiry_s = ? WHERE chat_id = ?", i64::from(expiry), chat)?;
@@ -211,6 +219,10 @@ pub(crate) fn update(b: &mut Batch, update: &GroupUpdate) -> Result<(), StoreErr
             set_title(b, chat, Some(subject), false)?;
             values.push(clip(subject, MAX_TITLE).to_owned());
         }
+        Change::Announce | Change::NotAnnounce => {
+            let only_admins = matches!(&*update.action, Change::Announce);
+            sql!(b.c, "UPDATE chat SET announce = ? WHERE chat_id = ?", only_admins, chat)?;
+        }
         Change::Ephemeral { expiration, .. } => {
             sql!(b.c, "UPDATE chat SET ephemeral_expiry_s = ? WHERE chat_id = ?", i64::from(*expiration), chat)?;
             values.push(expiration.to_string());
@@ -253,6 +265,10 @@ fn change_members(
             from_now,
             ASKED,
         )?;
+        if person == ME {
+            // Removed, or left; or added again (plan D1: the message box follows).
+            sql!(b.c, "UPDATE chat SET not_member = ? WHERE chat_id = ?", role.is_none(), chat)?;
+        }
         if let Some(role) = role {
             set_role(b, chat, person, role)?;
         } else {

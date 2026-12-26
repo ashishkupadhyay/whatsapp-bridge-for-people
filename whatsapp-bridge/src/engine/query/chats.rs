@@ -37,6 +37,8 @@ pub(crate) struct Chat {
     pub(crate) ephemeral_expiry_s: i64,
     /// The phone has nothing older than what the store has (REL-SYNC-06).
     pub(crate) history_complete: bool,
+    /// Whether the user can write here (plan D1): `sends::Writing`.
+    pub(crate) writing: i64,
     /// The other person in a chat of two.
     pub(crate) person: Option<Person>,
     pub(crate) preview: Option<Preview>,
@@ -57,6 +59,7 @@ type ChatColumns = (
     BigInt,
     BigInt,
     Bool,
+    BigInt,
     Nullable<PersonColumns>,
     Nullable<PreviewColumns>,
     Nullable<(Nullable<Text>, BigInt)>,
@@ -227,7 +230,7 @@ fn select(rest: &str) -> String {
     format!(
         "SELECT c.chat_id, c.kind, c.folder, c.pinned_ts_ms, c.last_ts_ms, c.jid, c.title,
                 coalesce(c.avatar_id, p.avatar_id), c.unread, c.marked_unread, c.muted_until_ms, c.ephemeral_expiry_s,
-                c.history_complete, {},
+                c.history_complete, {writing}, {},
                 m.msg_id, m.kind, substr({}, 1, 300), f.file_name, f.duration_ms, m.revoked,
                 {ack}, m.send_error, {}, {}, {}, {}, {},
                 v.local_path, v.asked_ms
@@ -246,6 +249,7 @@ fn select(rest: &str) -> String {
         mentions_sql("m"),
         album_sql("m"),
         ack = super::shown_ack("m"),
+        writing = crate::engine::sends::writing_sql("c"),
     )
 }
 

@@ -57,6 +57,10 @@ const LOOKS: &[(&str, &str)] = &[
         WHERE c.kind = 1 AND p.person_id <> 0 AND p.saved_name IS NULL AND p.verified_name IS NULL AND p.push_name IS NULL AND m.ts_ms >= ((SELECT min(day) FROM counter) + 1) * 86400000"),
     // C3a test: whether "Getting your chats from your phone" ended by itself (it shows while pieces wait).
     ("history pieces waiting", "SELECT printf('%d', count(*)) FROM history_chunk"),
+    // D1: the step to schema 14 on a copy of the store, before it goes on the real one.
+    ("schema version", "SELECT printf('%d', user_version) FROM pragma_user_version"),
+    ("D1 groups: members_known announce not_member count", "SELECT printf('%d %d %d %d', members_known, announce, not_member, count(*)) FROM chat WHERE kind = 1 GROUP BY members_known, announce, not_member"),
+    ("D1: drafts text_outbox_rows", "SELECT printf('%d %d', (SELECT count(*) FROM draft), (SELECT count(*) FROM outbox WHERE kind = 3))"),
     ("group members: named unnamed", "SELECT printf('%d %d', sum(p.saved_name IS NOT NULL OR p.push_name IS NOT NULL OR p.verified_name IS NOT NULL), sum(p.saved_name IS NULL AND p.push_name IS NULL AND p.verified_name IS NULL)) FROM (SELECT DISTINCT person_id FROM member) AS g JOIN person AS p ON p.person_id = g.person_id"),
 ];
 

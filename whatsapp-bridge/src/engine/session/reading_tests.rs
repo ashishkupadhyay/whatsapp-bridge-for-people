@@ -248,3 +248,27 @@ fn message_in_group() -> crate::engine::ingest::tests::Step {
     use crate::engine::ingest::tests::{ANA, message, text};
     message(GROUP, ANA, "G6", 30, text("later"))
 }
+
+/// An idle loop makes no commit and asks the server nothing (the D1 build's sending loop woke itself
+/// every 64 ms; this one must not either).
+#[tokio::test]
+async fn connected_with_nothing_due_it_makes_no_commit_and_sends_nothing() {
+    let (_folder, ingest) = start("reading-idle").await;
+    play(&ingest, &a_group_and_ben()).await;
+    let phone = Phone::default();
+    let (_status, connected) = watch::channel(Status { phase: Phase::Connected, catching_up: 0 });
+    let (stop, stopping) = watch::channel(false);
+    let committed = ingest.committed();
+    let steps = async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let settled = *committed.borrow();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(*committed.borrow(), settled, "no commit");
+        stop.send_replace(true);
+    };
+    timeout(Duration::from_secs(30), async { tokio::join!(keep_sending(&ingest, &phone, connected, stopping), steps) })
+        .await
+        .expect("ends");
+    assert_eq!(*phone.tries.lock().expect("tries"), 0, "no receipt to send");
+    assert!(phone.chat_reads.lock().expect("chat reads").is_empty());
+}

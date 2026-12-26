@@ -277,3 +277,57 @@ async fn killed_while_changes_come_every_one_is_known() {
     }
     assert!(missed >= 3, "only {missed} kills came between the library and the store");
 }
+
+/// Answers every request at once, and remembers when each request about groups came and its size.
+#[derive(Default)]
+struct Counting {
+    asks: Mutex<Vec<(tokio::time::Instant, usize)>>,
+}
+
+#[async_trait]
+impl Server for Counting {
+    async fn send_again(&self, collections: &[WAPatchName]) -> Result<Vec<WAPatchName>, NoAnswer> {
+        Ok(collections.to_vec())
+    }
+
+    async fn groups(&self, groups: &[Jid]) -> Result<Vec<GroupMetadata>, NoAnswer> {
+        self.asks.lock().expect("asks").push((tokio::time::Instant::now(), groups.len()));
+        Ok(groups.iter().map(|id| GroupMetadata { id: id.clone(), ..Default::default() }).collect())
+    }
+}
+
+#[tokio::test]
+async fn after_a_store_step_groups_are_asked_a_few_at_a_time_once_the_start_settled() {
+    let folder = Folder::new("session-many-groups");
+    let ingest = Ingest::new(Arc::new(folder.open()));
+    let made_up: Vec<String> = (0..45).map(|n| format!("('1', '1203630000000000{n:02}@g.us')")).collect();
+    let new_groups = format!("INSERT INTO chat (kind, jid) VALUES {}", made_up.join(", "));
+    ingest.store().write(move |c| Ok(c.batch_execute(&new_groups)?)).await.expect("groups");
+
+    let server = Counting::default();
+    let (status, connected) = watch::channel(Status::START);
+    let (stop, stopping) = watch::channel(false);
+    let mut settled = None;
+    let steps = async {
+        tokio::time::pause();
+        status.send_replace(Status { phase: Phase::Connected, catching_up: 3 });
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert!(server.asks.lock().expect("asks").is_empty(), "not while waiting messages still come in");
+        settled = Some(tokio::time::Instant::now());
+        status.send_replace(Status { phase: Phase::Connected, catching_up: 0 });
+        while one(&ingest, "SELECT count(*) FROM chat WHERE kind = 1 AND members_known <> 1").await > 0 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        stop.send_replace(true);
+    };
+    tokio::join!(keep_complete(&ingest, &server, connected, stopping), steps);
+
+    let asks = server.asks.into_inner().expect("asks");
+    let sizes: Vec<usize> = asks.iter().map(|(_, size)| *size).collect();
+    assert_eq!(sizes, [20, 20, 5]);
+    let settled = settled.expect("settled");
+    assert!(asks[0].0 - settled >= Duration::from_secs(10), "the start settles first");
+    for pair in asks.windows(2) {
+        assert!(pair[1].0 - pair[0].0 >= Duration::from_secs(5), "a pause between requests");
+    }
+}

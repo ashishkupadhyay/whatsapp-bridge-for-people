@@ -28,9 +28,14 @@ pub(crate) const READ_RECEIPTS_OFF: &str = "read_receipts_off";
 /// them read. Groups always show read (WhatsApp always sends read receipts there), and so does the
 /// chat with oneself. Only a message this PC is sending shows the clock: one of the user's that came
 /// without its state (C5 retest: in a disappearing chat, the clock where the phone has ticks) shows sent.
+/// In the chat with oneself a message is read once the server has it, whatever the read receipts
+/// setting (D1 test: one grey tick where the phone has two blue ones), the older ones too: no
+/// receipt ever comes there, so the stored ack stays at sent.
 pub(crate) fn shown_ack(m: &str) -> String {
     format!(
-        "CASE WHEN {m}.sender_key = 0 AND {m}.ack = 0 AND {m}.ts_source <> 1 THEN 1
+        "CASE WHEN {m}.sender_key = 0 AND ({m}.ack > 0 OR {m}.ts_source <> 1) AND {m}.ack < 3
+                   AND (SELECT person_id FROM chat WHERE chat_id = {m}.chat_id) = 0 THEN 3
+              WHEN {m}.sender_key = 0 AND {m}.ack = 0 AND {m}.ts_source <> 1 THEN 1
               WHEN {m}.sender_key = 0 AND {m}.ack > 2
                    AND (SELECT value FROM meta WHERE key = '{READ_RECEIPTS_OFF}') = 1
                    AND (SELECT person_id FROM chat WHERE chat_id = {m}.chat_id) > 0
