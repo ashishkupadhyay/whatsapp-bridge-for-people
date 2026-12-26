@@ -660,3 +660,34 @@ async fn version_16_never_removes_a_message_whose_keep_was_dropped() {
     assert_eq!(ended, 0, "unknown keep: stays");
     store.close().await;
 }
+/// Version 17 (D2b): the outbox can hold changes to a message, groups are asked about once more for
+/// who may pin, and what was there stays.
+#[tokio::test]
+async fn version_17_adds_changes_and_pins_and_asks_about_groups_again() {
+    let folder = Folder::new("schema-v17");
+    let mut c = connect(&folder.database(), &folder.key().expect("key")).expect("open");
+    migrate(&mut c, &MIGRATIONS[..16]).expect("version 16");
+    let filled = "INSERT INTO chat (chat_id, kind, person_id, members_known) VALUES (1, 0, 0, 2);
+        INSERT INTO chat (chat_id, kind, jid, members_known) VALUES (2, 1, 'g1@g.us', 2);
+        INSERT INTO message (msg_id, chat_id, sender_key, wa_id, ts_ms, local_ts_ms, kind) VALUES (1, 1, 0, 'A', 1, 1, 1);
+        INSERT INTO outbox (wa_id, chat_id, kind, payload, created_ms) VALUES ('A', 1, 3, x'', 1);";
+    c.batch_execute(filled).expect("filled");
+    drop(c);
+
+    let store = folder.open();
+    let checks = store.read(|c| {
+        Ok([
+            "PRAGMA user_version",
+            "SELECT count(*) FROM outbox WHERE kind = 3 AND msg_id IS NULL AND sent_id IS NULL",
+            "SELECT members_known FROM chat WHERE chat_id = 1",
+            "SELECT members_known FROM chat WHERE chat_id = 2",
+            "SELECT admins_settings FROM chat WHERE chat_id = 2",
+            "SELECT count(*) FROM pin",
+            "SELECT count(*) FROM early_ack",
+            "SELECT count(*) FROM refusal",
+        ]
+        .map(|sql| number(c, sql).expect(sql)))
+    });
+    assert_eq!(checks.await.expect("read"), [newest(), 1, 2, 0, 0, 0, 0, 0]);
+    store.close().await;
+}

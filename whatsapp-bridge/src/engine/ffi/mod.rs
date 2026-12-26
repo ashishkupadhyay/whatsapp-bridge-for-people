@@ -8,6 +8,7 @@
 //! `pe_forget` deletes the account's files after the phone removed this device.
 
 mod account;
+mod changes;
 mod message_rows;
 mod messages;
 mod rows;
@@ -36,8 +37,11 @@ use std::time::Duration;
 // `pe_save_draft`, a chat's `writing` and an opened chat's `draft`. 10: replies and listed drafts
 // (D2): `quoted` in `pe_send_text` and `pe_save_draft`, `leaving` in `pe_save_draft`, a chat's
 // `draft`, an opened chat's `draftQuoted`. 11: typing and link previews (D2 part 2): `pe_present`,
-// `pe_typing`, the `engineTyping` event, and a link's preview in `pe_send_text`.
-pub const PE_ABI_VERSION: u32 = 11;
+// `pe_typing`, the `engineTyping` event, and a link's preview in `pe_send_text`. 12: changes to a
+// message (D2b): `pe_react`, `pe_edit`, `pe_delete`, `pe_undo_delete`, `pe_star`, `pe_pin`, `pe_unpin`,
+// the `engineRefused` event, a message's `pending`, and an opened chat's `pins`, `admin`, `canPin`
+// and `editLimitS` (`pins` in changes too).
+pub const PE_ABI_VERSION: u32 = 12;
 
 /// Chats or messages one page may ask for.
 const MAX_PAGE: c_int = 500;

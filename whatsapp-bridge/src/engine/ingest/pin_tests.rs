@@ -41,3 +41,36 @@ async fn a_pin_is_the_chats_newest_line_and_unread() {
     assert_eq!(one(&ingest, notice).await, 2);
     assert_eq!(one(&ingest, "SELECT unread FROM chat WHERE jid IS NOT NULL").await, 2);
 }
+
+/// The timer `seconds` set by whoever sends it; 0 turns it off.
+fn timer(seconds: u32) -> wa::Message {
+    use wa::message::protocol_message::Type;
+    wa::Message {
+        protocol_message: MessageField::some(wa::message::ProtocolMessage {
+            r#type: Some(Type::EPHEMERAL_SETTING),
+            ephemeral_expiration: Some(seconds),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_timer_change_is_the_chats_line_over_the_message_before() {
+    // D2b, from Ashish's phone: Android's line was "You turned off disappearing messages." and not the
+    // photo before it. Not unread, and a message after it is the line again.
+    let (_folder, ingest) = start("timer line").await;
+    play(&ingest, &[
+        message(GROUP, BEN, "G1", 10, text("hello")),
+        message(GROUP, BEN, "T1", 20, timer(86_400)),
+    ])
+    .await;
+    let line = "SELECT m.wa_id = 'T1' FROM chat AS c JOIN message AS m ON m.msg_id = c.last_msg_id WHERE c.jid IS NOT NULL";
+    assert_eq!(one(&ingest, line).await, 1, "the timer's notice is the line");
+    assert_eq!(one(&ingest, "SELECT unread FROM chat WHERE jid IS NOT NULL").await, 1, "the notice isn't unread");
+    assert_eq!(one(&ingest, "SELECT last_ts_ms FROM chat WHERE jid IS NOT NULL").await, 20_000, "and dates the row");
+
+    play(&ingest, &[message(GROUP, BEN, "G2", 30, text("after"))]).await;
+    let after = "SELECT m.wa_id = 'G2' FROM chat AS c JOIN message AS m ON m.msg_id = c.last_msg_id WHERE c.jid IS NOT NULL";
+    assert_eq!(one(&ingest, after).await, 1);
+}

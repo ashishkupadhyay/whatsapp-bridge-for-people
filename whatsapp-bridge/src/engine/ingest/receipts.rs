@@ -162,7 +162,12 @@ pub(crate) fn server_ack(b: &mut Batch, ack: &ServerAck) -> Result<(), StoreErro
         chat,
         &ack.id,
     )?;
-    let Some(message) = message else { return Ok(()) };
+    let Some(message) = message else {
+        // No message of the user's: a change's ack, a reaction's or a delete's (D2b).
+        let error = ack.error.as_deref().map(|error| error.parse().unwrap_or(0));
+        let ts_ms = ack.timestamp.map(|at| at.timestamp_millis());
+        return crate::engine::changes::server_ack(b, &ack.id, error, ts_ms);
+    };
     if let Some(error) = &ack.error {
         sql!(
             b.c,

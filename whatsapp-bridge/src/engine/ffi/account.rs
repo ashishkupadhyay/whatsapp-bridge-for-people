@@ -115,6 +115,8 @@ pub(super) async fn start(
 async fn tell(mut status: watch::Receiver<Status>, mut committed: watch::Receiver<i64>, typing: Arc<Typing>, store: Arc<Store>) {
     events::push_encoded(rows::status(&status.borrow_and_update()));
     events::push_progress("engineRev".into(), rows::committed(*committed.borrow_and_update()));
+    // Refusals of the user's changes (D2b): only those after this start.
+    let mut refused = store.read(crate::engine::changes::newest_refusal).await.unwrap_or(0);
     let mut typed = typing.changes();
     loop {
         tokio::select! {
@@ -134,6 +136,13 @@ async fn tell(mut status: watch::Receiver<Status>, mut committed: watch::Receive
             changed = committed.changed() => {
                 if changed.is_err() { return; }
                 events::push_progress("engineRev".into(), rows::committed(*committed.borrow_and_update()));
+                let after = refused;
+                if let Ok(new) = store.read(move |c| crate::engine::changes::refusals(c, after)).await
+                    && let Some(newest) = new.last()
+                {
+                    refused = newest.id;
+                    events::push_progress("engineRefused".into(), rows::refusals(&new));
+                }
             }
         }
     }

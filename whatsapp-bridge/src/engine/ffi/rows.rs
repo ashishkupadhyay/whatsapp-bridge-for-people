@@ -123,6 +123,13 @@ fn ended(end: &End) -> Value {
     }
 }
 
+/// The user's changes WhatsApp didn't take (D2b), for the conversation bar: the chat, the message
+/// and what it was ("react", "edit", "deleteForEveryone", "deleteForMe", "star", "pin", "unpin").
+pub(super) fn refusals(refused: &[crate::engine::changes::Refusal]) -> String {
+    let refused: Vec<Value> = refused.iter().map(|one| json!({ "chat": one.chat, "id": one.msg, "kind": one.kind.name() })).collect();
+    json!({ "type": "engineRefused", "refused": refused }).to_string()
+}
+
 /// Also an event: who types now, by chat (D2). The whole list each time; only the newest matters.
 pub(super) fn typing(typists: &[Typist]) -> String {
     let mut chats: Vec<(i64, Vec<Value>)> = Vec::new();

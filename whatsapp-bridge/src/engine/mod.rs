@@ -15,6 +15,9 @@ mod links_tests;
 mod replies;
 #[cfg(test)]
 mod replies_tests;
+mod changes;
+#[cfg(test)]
+mod changes_tests;
 mod sends;
 #[cfg(test)]
 mod sends_tests;

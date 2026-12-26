@@ -62,6 +62,9 @@ pub(crate) struct Row {
     /// Someone kept it ("Keep in chat"): it stays when its time is up (disappearing messages). Not for
     /// one whose keep isn't known (`kept` 2, schema 16), which stays too.
     pub(crate) kept: bool,
+    /// The user's changes that wait for WhatsApp, as `changes::Kind::bit`s (D2b): an edit shows the
+    /// clock beside "Edited", a delete for everyone "Deleting…".
+    pub(crate) pending: i64,
 }
 type RowColumns = (
     BigInt,
@@ -82,6 +85,7 @@ type RowColumns = (
     Bool,
     BigInt,
     Bool,
+    BigInt,
 );
 
 /// The message this one answers, as it was sent along. `by_key` finds the message itself.
@@ -186,7 +190,7 @@ fn select(rest: &str) -> String {
     format!(
         "SELECT m.msg_id, m.wa_id, m.ts_ms, m.ts_source, m.kind, m.text, m.caption, m.details, m.forwarded, {ack},
                 m.send_error, m.edited_ts_ms, m.expires_ms, m.revoked, m.starred,
-                EXISTS (SELECT 1 FROM thumbnail AS t WHERE t.msg_id = m.msg_id), {shown}, m.kept = 1,
+                EXISTS (SELECT 1 FROM thumbnail AS t WHERE t.msg_id = m.msg_id), {shown}, m.kept = 1, {pending},
                 {}, m.quoted_wa_id, m.quoted_kind,
                 CASE qm.kind WHEN 12 THEN coalesce(json_extract(qm.details, '$[0].name'), m.quoted_preview)
                              WHEN 10 THEN coalesce(json_extract(qm.details, '$.name'), json_extract(qm.details, '$.address'), m.quoted_preview)
@@ -209,6 +213,7 @@ fn select(rest: &str) -> String {
         person("m.quoted_sender_key", "q"),
         ack = super::shown_ack("m"),
         shown = shown_time("m"),
+        pending = crate::engine::changes::pending_sql("m"),
     )
 }
 
@@ -304,6 +309,10 @@ pub(crate) struct Opening {
     pub(crate) members: Vec<Person>,
     /// The chat became part of this one.
     pub(crate) moved_to: Option<i64>,
+    /// The user is an admin of the group: they may delete others' messages for everyone (D2b).
+    pub(crate) admin: bool,
+    /// The user may pin here (`changes::can_pin`).
+    pub(crate) can_pin: bool,
 }
 
 /// Members a header shows, at most.
@@ -314,7 +323,15 @@ pub(crate) fn opening(c: &mut SqliteConnection, chat: i64) -> Result<Option<Open
         row!(c, (BigInt, BigInt, BigInt, BigInt), "SELECT read_ts_ms, read_msg_id, unread, marked_unread FROM chat WHERE chat_id = ?", chat)?
     else {
         let moved_to = row!(c, BigInt, "SELECT into_id FROM merged_chat WHERE chat_id = ?", chat)?;
-        return Ok(moved_to.map(|into| Opening { read: Place { ts_ms: 0, id: 0 }, unread: 0, marked: false, members: Vec::new(), moved_to: Some(into) }));
+        return Ok(moved_to.map(|into| Opening {
+            read: Place { ts_ms: 0, id: 0 },
+            unread: 0,
+            marked: false,
+            members: Vec::new(),
+            moved_to: Some(into),
+            admin: false,
+            can_pin: false,
+        }));
     };
     let members = rows::<PersonColumns, Person>(
         c,
@@ -326,7 +343,36 @@ pub(crate) fn opening(c: &mut SqliteConnection, chat: i64) -> Result<Option<Open
         ),
         &[chat.into(), HEADER_MEMBERS.into()],
     )?;
-    Ok(Some(Opening { read: Place { ts_ms, id }, unread, marked: marked != 0, members, moved_to: None }))
+    let admin = row!(c, BigInt, "SELECT count(*) FROM member WHERE chat_id = ? AND person_id = 0 AND role > 0", chat)?.unwrap_or(0) > 0;
+    let can_pin = crate::engine::changes::can_pin(c, chat)?;
+    Ok(Some(Opening { read: Place { ts_ms, id }, unread, marked: marked != 0, members, moved_to: None, admin, can_pin }))
+}
+
+/// A pinned message as the bar under the chat's header shows it (D2b).
+#[cfg_attr(test, derive(Debug))]
+pub(crate) struct Pinned {
+    pub(crate) message: Message,
+    pub(crate) pinned_ms: i64,
+    pub(crate) ends_ms: i64,
+}
+
+/// The chat's pins now, newest first, at most as many as the phone shows. The app hides one when
+/// its `ends_ms` has come.
+pub(crate) fn pins(c: &mut SqliteConnection, chat: i64, now_ms: i64) -> Result<Vec<Pinned>, StoreError> {
+    let found = rows::<(BigInt, BigInt, BigInt), (i64, i64, i64)>(
+        c,
+        "SELECT p.msg_id, p.ts_ms, p.ends_ms FROM pin AS p JOIN message AS m ON m.msg_id = p.msg_id
+         WHERE m.chat_id = ? AND p.pinned = 1 AND p.ends_ms > ? AND m.revoked = 0 AND m.deleted_for_me = 0 AND m.kind <> 0
+         ORDER BY p.ts_ms DESC LIMIT ?",
+        &[chat.into(), now_ms.into(), crate::engine::changes::MOST_PINS.into()],
+    )?;
+    let mut pins = Vec::with_capacity(found.len());
+    for (id, pinned_ms, ends_ms) in found {
+        if let Some(message) = by_id(c, chat, id)? {
+            pins.push(Pinned { message, pinned_ms, ends_ms });
+        }
+    }
+    Ok(pins)
 }
 
 /// `ingest::content::Kind::System`: a notice, such as "Ana added Ben".

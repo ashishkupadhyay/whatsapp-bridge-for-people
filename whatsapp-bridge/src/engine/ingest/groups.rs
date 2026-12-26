@@ -97,6 +97,8 @@ pub(crate) fn answered(b: &mut Batch, group: &str, answer: Option<&GroupMetadata
     };
     // Who may send (plan D1): everyone, or only admins.
     sql!(b.c, "UPDATE chat SET announce = ?, not_member = 0 WHERE chat_id = ?", answer.is_announcement, chat)?;
+    // Who may change the settings, pins among them (D2b): everyone, or only admins.
+    sql!(b.c, "UPDATE chat SET admins_settings = ? WHERE chat_id = ?", answer.is_locked, chat)?;
     set_title(b, chat, answer.subject.as_deref(), false)?;
     let expiry = answer.ephemeral.and_then(|ephemeral| ephemeral.expiration).unwrap_or_default();
     sql!(b.c, "UPDATE chat SET ephemeral_expiry_s = ? WHERE chat_id = ?", i64::from(expiry), chat)?;
@@ -222,6 +224,10 @@ pub(crate) fn update(b: &mut Batch, update: &GroupUpdate) -> Result<(), StoreErr
         Change::Announce | Change::NotAnnounce => {
             let only_admins = matches!(&*update.action, Change::Announce);
             sql!(b.c, "UPDATE chat SET announce = ? WHERE chat_id = ?", only_admins, chat)?;
+        }
+        Change::Locked { .. } | Change::Unlocked => {
+            let only_admins = matches!(&*update.action, Change::Locked { .. });
+            sql!(b.c, "UPDATE chat SET admins_settings = ? WHERE chat_id = ?", only_admins, chat)?;
         }
         Change::Ephemeral { expiration, .. } => {
             sql!(b.c, "UPDATE chat SET ephemeral_expiry_s = ? WHERE chat_id = ?", i64::from(*expiration), chat)?;

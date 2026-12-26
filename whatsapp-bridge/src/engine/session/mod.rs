@@ -4,6 +4,9 @@
 mod bots;
 mod tallies;
 mod device_store;
+mod changing;
+#[cfg(test)]
+mod changing_tests;
 mod reading;
 #[cfg(test)]
 mod inspect;
@@ -14,6 +17,8 @@ mod inspect_c7;
 mod inspect_d2;
 #[cfg(test)]
 mod inspect_dm;
+#[cfg(test)]
+mod inspect_d2b;
 #[cfg(test)]
 mod inspect_pii;
 mod network;
@@ -129,6 +134,8 @@ pub(crate) struct Session {
     typing: Arc<typing::Typing>,
     /// Whether the user is at the window, and their open chat (D2, `presence.rs`).
     wanted: Arc<watch::Sender<presence::Wanted>>,
+    /// WhatsApp's own times for edits (D2b).
+    limits: Arc<changing::Limits>,
     /// Puts what the library brings into the store.
     storing: Task,
     /// Reconnecting, and asking for what is missing.
@@ -174,7 +181,7 @@ impl Session {
             .with_transport_factory(network.sockets)
             .with_http_client(network.http)
             .with_device_props(device_props())
-            .with_watched_ab_props([DEFAULT_MEDIA_LIMIT_MB, DEFAULT_VIDEO_LIMIT_MB, DEFAULT_AUDIO_LIMIT_MB])
+            .with_watched_ab_props([DEFAULT_MEDIA_LIMIT_MB, DEFAULT_VIDEO_LIMIT_MB, DEFAULT_AUDIO_LIMIT_MB, changing::WATCHED[0], changing::WATCHED[1]])
             // A PC that is on doesn't mean that the user is there. The app will say when they are
             // (SEC-PRIV-02); on its own the library would show them as online all the time.
             .with_presence_policy(PresencePolicy::Manual)
@@ -203,6 +210,13 @@ impl Session {
         helping.running.spawn(async move { sending::keep_sending(&to, &*client, connected, stop).await });
         let (to, client) = (ingest.clone(), bot.client());
         let (connected, stop) = (status.clone(), helping.stop.subscribe());
+        helping.running.spawn(async move { changing::keep_changing(&to, &*client, connected, stop).await });
+        let limits = Arc::new(changing::Limits::default());
+        let (kept, client) = (limits.clone(), bot.client());
+        let (connected, stop) = (status.clone(), helping.stop.subscribe());
+        helping.running.spawn(async move { kept.keep_fresh(&client, connected, stop).await });
+        let (to, client) = (ingest.clone(), bot.client());
+        let (connected, stop) = (status.clone(), helping.stop.subscribe());
         helping.running.spawn(async move { privacy::keep_in_step(&to, &*client, connected, stop).await });
         let (to, connected, stop) = (ingest.clone(), status.clone(), helping.stop.subscribe());
         helping.running.spawn(async move { ringing::settle(&to, connected, stop).await });
@@ -226,7 +240,7 @@ impl Session {
         });
         let pictures = Arc::new(Pictures::new(ingest.clone(), Box::new(Arc::downgrade(&bot.client())), Some(status.clone())));
         let notices = notices::Notices::new(ingest.clone(), Arc::downgrade(&bot.client()), status.clone());
-        Ok(Self { store, ingest, bot: bot.spawn(), status, connection, signals, media, pictures, notices, typing, wanted, storing, helping })
+        Ok(Self { store, ingest, bot: bot.spawn(), status, connection, signals, media, pictures, notices, typing, wanted, limits, storing, helping })
     }
 
     pub(crate) fn status(&self) -> watch::Receiver<Status> {

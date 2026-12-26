@@ -29,7 +29,10 @@ pub unsafe extern "C" fn pe_open_chat(engine: *mut c_void, chat: i64, count: c_i
             return WA_ERR_INVALID_ARGUMENT;
         }
         // Old "Someone" notices of a group the user opens (UX-CHAT-68): asked about in the background.
-        let opened = engine.slot.lock_or_recover().running().map(|running| running.session.chat_opened(chat));
+        let (opened, edit_limit_s) = match engine.slot.lock_or_recover().running() {
+            Some(running) => (Some(running.session.chat_opened(chat)), running.session.limits().edit_menu_s()),
+            None => (None, 0),
+        };
         if let Some(opened) = opened {
             engine.runtime.spawn(opened);
         }
@@ -43,7 +46,9 @@ pub unsafe extern "C" fn pe_open_chat(engine: *mut c_void, chat: i64, count: c_i
                 Some(id) => messages::by_id(c, chat, id)?,
                 None => None,
             };
-            Ok(rows::opened(rev, &opening, &page, &named, draft.as_ref().map(|draft| draft.text.as_str()), quoted.as_ref()))
+            let pins = messages::pins(c, chat, crate::engine::ingest::now_ms())?;
+            let draft = (draft.as_ref().map(|draft| draft.text.as_str()), quoted.as_ref());
+            Ok(rows::opened(rev, &opening, &page, &named, draft, &pins, edit_limit_s))
         })
     })
 }
@@ -101,7 +106,8 @@ pub unsafe extern "C" fn pe_message_changes(
         engine.read(request_id, move |c| {
             let changes = messages::changes(c, chat, from, rev)?;
             let named = crate::engine::query::mentions::named(c, &changes.messages)?;
-            Ok(rows::changes(&changes, &named))
+            let pins = messages::pins(c, chat, crate::engine::ingest::now_ms())?;
+            Ok(rows::changes(&changes, &named, &pins))
         })
     })
 }

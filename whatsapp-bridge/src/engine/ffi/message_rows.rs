@@ -3,7 +3,7 @@
 
 use super::rows::person;
 use crate::engine::query::mentions::{self, Named};
-use crate::engine::query::messages::{Changes, Media, Message, Opening, Page, Place, Preview, Quote, Reaction};
+use crate::engine::query::messages::{Changes, Media, Message, Opening, Page, Pinned, Place, Preview, Quote, Reaction};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
@@ -82,6 +82,7 @@ fn message(message: &Message, named: &Named) -> Value {
         "tsMs": row.ts_ms,
         "shownMs": row.shown_ms,
         "kept": row.kept,
+        "pending": row.pending,
         "tsSource": row.ts_source,
         "kind": row.kind,
         "text": row.text,
@@ -106,6 +107,28 @@ fn message(message: &Message, named: &Named) -> Value {
     })
 }
 
+/// A pin, for the bar under the chat's header (D2b): what the message is, enough for one line.
+fn pinned(pin: &Pinned) -> Value {
+    let row = &pin.message.row;
+    json!({
+        "id": row.id,
+        "tsMs": row.ts_ms,
+        "kind": row.kind,
+        "text": row.text,
+        "caption": row.caption,
+        "details": row.details.as_deref().and_then(|details| serde_json::from_str::<Value>(details).ok()),
+        "hasThumbnail": row.has_thumbnail,
+        "sender": person(&pin.message.sender),
+        "media": pin.message.media.as_ref().map(media),
+        "pinnedMs": pin.pinned_ms,
+        "endsMs": pin.ends_ms,
+    })
+}
+
+fn pins(pins: &[Pinned]) -> Value {
+    Value::Array(pins.iter().map(pinned).collect())
+}
+
 fn messages(messages: &[Message], named: &Named) -> Value {
     Value::Array(messages.iter().map(|one| message(one, named)).collect())
 }
@@ -113,7 +136,16 @@ fn messages(messages: &[Message], named: &Named) -> Value {
 /// A chat as it opens: where it was read, its members, and its newest messages.
 /// `draft`: the text the user left in the chat's message box (plan D1); `quoted`: the message its
 /// reply bar answers (D2).
-pub(super) fn opened(rev: i64, opening: &Opening, page: &Page, named: &Named, draft: Option<&str>, quoted: Option<&Message>) -> String {
+/// `pinned`: the chat's pins (D2b); `limits`: WhatsApp's own time for the Edit item, in seconds.
+pub(super) fn opened(
+    rev: i64,
+    opening: &Opening,
+    page: &Page,
+    named: &Named,
+    (draft, quoted): (Option<&str>, Option<&Message>),
+    pinned: &[Pinned],
+    edit_limit_s: i64,
+) -> String {
     json!({
         "rev": rev,
         "read": place(opening.read),
@@ -125,6 +157,10 @@ pub(super) fn opened(rev: i64, opening: &Opening, page: &Page, named: &Named, dr
         "more": page.more,
         "draft": draft,
         "draftQuoted": quoted.map(|quoted| message(quoted, named)),
+        "admin": opening.admin,
+        "canPin": opening.can_pin,
+        "pins": pins(pinned),
+        "editLimitS": edit_limit_s,
     })
     .to_string()
 }
@@ -133,7 +169,7 @@ pub(super) fn page(rev: i64, page: &Page, named: &Named) -> String {
     json!({ "rev": rev, "messages": messages(&page.messages, named), "more": page.more }).to_string()
 }
 
-pub(super) fn changes(changes: &Changes, named: &Named) -> String {
+pub(super) fn changes(changes: &Changes, named: &Named, pinned: &[Pinned]) -> String {
     json!({
         "rev": changes.rev,
         "messages": messages(&changes.messages, named),
@@ -141,7 +177,30 @@ pub(super) fn changes(changes: &Changes, named: &Named) -> String {
         "count": changes.count,
         "people": changes.people,
         "movedTo": changes.moved_to,
+        "pins": pins(pinned),
     })
+    .to_string()
+}
+
+/// `{"done": …}`: whether a change to a message was made (D2b); `false`, it can't be.
+pub(super) fn done(done: bool) -> String {
+    json!({ "done": done }).to_string()
+}
+
+/// An edit's answer: `{"done": true}`, or `{"done": false, "why": "tooLate" | "notEditable" | "badText"}`.
+pub(super) fn edited(result: Result<(), crate::engine::changes::EditRefused>) -> String {
+    use crate::engine::changes::EditRefused;
+    match result {
+        Ok(()) => json!({ "done": true }),
+        Err(why) => {
+            let why = match why {
+                EditRefused::TooLate => "tooLate",
+                EditRefused::NotEditable => "notEditable",
+                EditRefused::BadText => "badText",
+            };
+            json!({ "done": false, "why": why })
+        }
+    }
     .to_string()
 }
 

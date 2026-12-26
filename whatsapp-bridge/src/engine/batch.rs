@@ -95,7 +95,9 @@ impl<'c> Batch<'c> {
 
     /// The preview is the newest message there is to show, whatever happened to the ones before
     /// it. Notices (kind 16) and rows that wait for their message (kind 0) don't count, but calls do,
-    /// as on the phone (C4 retest: a chat whose newest thing was a call showed an older message).
+    /// as on the phone (C4 retest: a chat whose newest thing was a call showed an older message), and so
+    /// does a change of the disappearing-messages timer (D2b, from Ashish's phone: Android's line was
+    /// "You turned off disappearing messages." over the photo before it; `TIMER_NOTICES`).
     /// Without such a message the newest notice that the phone shows as a line is the line, with its
     /// own date, while the row keeps its place by the phone's time for the chat (C5 retest, from the
     /// phone's list: a username notice gave the line and the date but didn't move its chat up; a group
@@ -105,10 +107,12 @@ impl<'c> Batch<'c> {
         let newest: Option<(i64, i64)> = row!(
             self.c,
             (BigInt, BigInt),
-            "SELECT msg_id, ts_ms FROM message WHERE chat_id = ? AND deleted_for_me = 0
-                 AND (kind NOT IN (0, 16) OR (kind = 16 AND (lower(json_extract(details, '$.type')) GLOB 'call_*'
-                     OR json_extract(details, '$.type') = 'pinned')))
-             ORDER BY ts_ms DESC, msg_id DESC LIMIT 1",
+            &format!(
+                "SELECT msg_id, ts_ms FROM message WHERE chat_id = ? AND deleted_for_me = 0
+                     AND (kind NOT IN (0, 16) OR (kind = 16 AND (lower(json_extract(details, '$.type')) GLOB 'call_*'
+                         OR json_extract(details, '$.type') IN ('pinned', {TIMER_NOTICES}))))
+                 ORDER BY ts_ms DESC, msg_id DESC LIMIT 1"
+            ),
             chat,
         )?;
         let line = match newest {
@@ -155,6 +159,11 @@ impl<'c> Batch<'c> {
         Ok(())
     }
 }
+
+/// The timer's notices, live and from the phone's history: the chat's line also over older messages,
+/// as on Android (D2b). `store/schema_v17.sql` has a copy for the chats stored before. Someone's default
+/// timer (`DISAPPEARING_MODE`) is a line only without messages: not seen on the phone over a message.
+pub(crate) const TIMER_NOTICES: &str = "'ephemeral', 'CHANGE_EPHEMERAL_SETTING'";
 
 /// The notices the phone shows as a chat's line when there is no message: group changes, a new
 /// number or username, the timer, a pin. Seen on the phone (C5 retest): a username notice is one, the

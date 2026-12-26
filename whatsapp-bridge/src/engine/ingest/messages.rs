@@ -93,6 +93,23 @@ pub(crate) fn apply(b: &mut Batch, arrival: &Arrival, content: Content) -> Resul
             }
             body.media.as_ref().map_or(Ok(()), |media| add_media(b, stored.id, media, true))
         }
+        Content::Pin { key, pinned, ts_ms, duration_s } => {
+            // "~Ben pinned a message." shows, as on the phone; unpinning shows nothing there.
+            if pinned {
+                add_notice(b, arrival, super::content::PINNED)?;
+            }
+            let author = author_of(b, arrival, key)?;
+            let (Some(author), Some(id)) = (author, key.id.as_deref()) else { return Ok(()) };
+            let Some(stored) = find_or_add(b, arrival.chat, author, id)? else { return Ok(()) };
+            let at = ts_ms.unwrap_or(arrival.ts_ms);
+            let lasts_s = duration_s.filter(|&s| s > 0).map_or(crate::engine::changes::DEFAULT_PIN_S, i64::from);
+            let ends = if pinned { at + lasts_s * 1000 } else { 0 };
+            if crate::engine::changes::set_pin(b, stored.id, pinned, arrival.sender, at, ends)? > 0 {
+                b.count(if pinned { "pins" } else { "unpins" });
+                b.touch(arrival.chat);
+            }
+            Ok(())
+        }
         Content::Keep { key, kept, ts_ms } => {
             let author = author_of(b, arrival, key)?;
             let (Some(author), Some(id)) = (author, key.id.as_deref()) else { return Ok(()) };
@@ -111,6 +128,11 @@ pub(crate) fn apply(b: &mut Batch, arrival: &Arrival, content: Content) -> Resul
             Ok(())
         }
     }
+}
+
+/// A notice `name` without values, such as "pinned", at the arrival's place.
+pub(crate) fn add_notice(b: &mut Batch, arrival: &Arrival, name: &str) -> Result<(), StoreError> {
+    add(b, arrival, &Body { details: notice(name, &[]), ..Body::of(Kind::System) })
 }
 
 /// What the app needs to put a notice into words.

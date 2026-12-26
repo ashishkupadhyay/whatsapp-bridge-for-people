@@ -145,6 +145,9 @@ pub(crate) enum Content<'a> {
     HdCopy { parent_id: String, body: Body<'a> },
     /// The chat's timer for disappearing messages.
     Timer { seconds: u32 },
+    /// A pin for everyone (`pinned`) of the message `key`, or its unpin, at `ts_ms`, for `duration_s`
+    /// (D2b).
+    Pin { key: &'a wa::MessageKey, pinned: bool, ts_ms: Option<i64>, duration_s: Option<u32> },
     /// "Keep in chat" on a disappearing message (`kept`), or its undo, at `ts_ms`.
     Keep { key: &'a wa::MessageKey, kept: bool, ts_ms: Option<i64> },
     /// Nothing to show. The name goes into the counters.
@@ -170,6 +173,9 @@ impl Content<'_> {
             Self::HdCopy { .. } => "got_hd_copy",
             Self::Timer { .. } => "got_timer",
             Self::Keep { .. } => "got_keep",
+            // As before D2b, when a pin was a notice only: the counts of received messages still add up.
+            Self::Pin { pinned: true, .. } => "got_message",
+            Self::Pin { pinned: false, .. } => "unpinned",
             Self::Nothing(name) => name,
         }
     }
@@ -214,9 +220,20 @@ pub(crate) fn read(message: &wa::Message) -> Content<'_> {
     // shows nothing there.
     if let Some(pin) = current.pin_in_chat_message.as_option() {
         use wa::message::pin_in_chat_message::Type as PinType;
-        return match pin.r#type {
-            Some(PinType::PIN_FOR_ALL) => Content::Message(Body { details: Some(json!({ "type": PINNED, "values": [] }).to_string()), ..Body::of(Kind::System) }),
-            _ => Content::Nothing("unpinned"),
+        // How long it lasts goes beside it, in the message's context (D2b).
+        let duration_s = [current, message]
+            .into_iter()
+            .find_map(|m| m.message_context_info.as_option().and_then(|info| info.message_add_on_duration_in_secs));
+        let pinned = match pin.r#type {
+            Some(PinType::PIN_FOR_ALL) => true,
+            Some(PinType::UNPIN_FOR_ALL) => false,
+            _ => return Content::Nothing("unpinned"),
+        };
+        return match pin.key.as_option() {
+            Some(key) => Content::Pin { key, pinned, ts_ms: pin.sender_timestamp_ms, duration_s },
+            // A pin that doesn't say of what: its notice still shows, as before.
+            None if pinned => Content::Message(Body { details: Some(json!({ "type": PINNED, "values": [] }).to_string()), ..Body::of(Kind::System) }),
+            None => Content::Nothing("unpinned"),
         };
     }
     if let Some(keep) = current.keep_in_chat_message.as_option() {
