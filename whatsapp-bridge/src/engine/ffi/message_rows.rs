@@ -81,6 +81,7 @@ fn message(message: &Message, named: &Named) -> Value {
         "waId": row.wa_id,
         "tsMs": row.ts_ms,
         "shownMs": row.shown_ms,
+        "kept": row.kept,
         "tsSource": row.ts_source,
         "kind": row.kind,
         "text": row.text,

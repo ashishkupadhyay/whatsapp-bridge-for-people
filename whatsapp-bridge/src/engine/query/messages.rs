@@ -59,6 +59,9 @@ pub(crate) struct Row {
     /// The time the bubble shows (D2 test): for the user's message written on this PC, when it was
     /// written, as the phone shows it, also when it went later; else `ts_ms`. The order stays `ts_ms`.
     pub(crate) shown_ms: i64,
+    /// Someone kept it ("Keep in chat"): it stays when its time is up (disappearing messages). Not for
+    /// one whose keep isn't known (`kept` 2, schema 16), which stays too.
+    pub(crate) kept: bool,
 }
 type RowColumns = (
     BigInt,
@@ -78,6 +81,7 @@ type RowColumns = (
     Bool,
     Bool,
     BigInt,
+    Bool,
 );
 
 /// The message this one answers, as it was sent along. `by_key` finds the message itself.
@@ -182,7 +186,7 @@ fn select(rest: &str) -> String {
     format!(
         "SELECT m.msg_id, m.wa_id, m.ts_ms, m.ts_source, m.kind, m.text, m.caption, m.details, m.forwarded, {ack},
                 m.send_error, m.edited_ts_ms, m.expires_ms, m.revoked, m.starred,
-                EXISTS (SELECT 1 FROM thumbnail AS t WHERE t.msg_id = m.msg_id), {shown},
+                EXISTS (SELECT 1 FROM thumbnail AS t WHERE t.msg_id = m.msg_id), {shown}, m.kept = 1,
                 {}, m.quoted_wa_id, m.quoted_kind,
                 CASE qm.kind WHEN 12 THEN coalesce(json_extract(qm.details, '$[0].name'), m.quoted_preview)
                              WHEN 10 THEN coalesce(json_extract(qm.details, '$.name'), json_extract(qm.details, '$.address'), m.quoted_preview)

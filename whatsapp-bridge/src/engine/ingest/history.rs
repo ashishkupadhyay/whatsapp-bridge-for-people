@@ -175,6 +175,8 @@ fn store_chunk(
         write(Box::new(move |b| {
             conversations.iter().try_for_each(|conversation| self::conversation(b, conversation))?;
             (0..damaged).for_each(|_| b.count("history_damaged"));
+            // A message whose time ended before it came is never shown (`ending.rs`).
+            super::ending::remove_ended(b)?;
             if last {
                 sql!(b.c, "DELETE FROM history_chunk WHERE chunk_id = ?", id)?;
             } else {
@@ -358,7 +360,7 @@ fn message(b: &mut Batch, chat: i64, peer: Option<i64>, message: &wa::WebMessage
         }
     }
     let expires = message.ephemeral_start_timestamp.zip(message.ephemeral_duration);
-    let arrival = Arrival {
+    let mut arrival = Arrival {
         chat,
         sender,
         wa_id,
@@ -391,9 +393,25 @@ fn message(b: &mut Batch, chat: i64, peer: Option<i64>, message: &wa::WebMessage
         }
         _ => message.message.as_option().map_or(Content::Nothing("skipped_empty"), content::read),
     };
+    // Without the timer's own start and length, the one inside the message, from its sent time.
+    if arrival.expires_ms == 0
+        && let Some(seconds) = content.expiration()
+    {
+        arrival.expires_ms = arrival.ts_ms + i64::from(seconds) * 1000;
+    }
     let shown = matches!(content, Content::Message(_));
     messages::apply(b, &arrival, content)?;
-    if shown { extras(b, &arrival, peer, message) } else { Ok(()) }
+    if !shown {
+        return Ok(());
+    }
+    if let Some(keep) = message.keep_in_chat.as_option()
+        && let Some(id) = messages::row_for(b, chat, sender, wa_id)?
+    {
+        let kept = keep.keep_type == Some(wa::KeepType::KEEP_FOR_ALL);
+        let at = keep.server_timestamp_ms.or(keep.client_timestamp_ms).unwrap_or(arrival.ts_ms);
+        super::ending::keep(b, chat, id, kept, at)?;
+    }
+    extras(b, &arrival, peer, message)
 }
 
 /// The reactions to a message, and who has received and read it.

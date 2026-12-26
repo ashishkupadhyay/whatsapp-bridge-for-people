@@ -624,3 +624,31 @@ fn wanted() -> Wanted {
         failed_ms: 0,
     }
 }
+
+/// A message that disappeared leaves its file and frame for the folder (plan-09 disappearing messages);
+/// a file open in another app stays named and goes the next time.
+#[tokio::test]
+async fn the_file_of_a_message_that_went_is_deleted_and_one_in_use_later() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let s = setup("media-left", 2, 100, FOLDER_LIMIT, Fake::open()).await;
+    let (one, two) = (s.get("P1").await.expect("P1"), s.get("P2").await.expect("P2"));
+    std::fs::write(frame(&one), [0u8; 30]).expect("frame");
+    let ended = s.ingest.write(|b| {
+        sql!(b.c, "UPDATE message SET expires_ms = 1 WHERE wa_id IN ('P1', 'P2')")?;
+        crate::engine::ingest::ending::remove_ended(b)
+    });
+    assert_eq!(ended.await.expect("pass"), 2);
+    let named = || s.ingest.store().read(|c| row!(c, BigInt, "SELECT count(*) FROM left_file"));
+    assert_eq!(named().await.expect("read"), Some(2));
+
+    let open = std::fs::OpenOptions::new().read(true).share_mode(0).open(&two).expect("open, not shared");
+    s.downloads.remove_left().await;
+    assert!(!one.exists() && !frame(&one).exists(), "the file and its frame are gone");
+    assert!(two.exists(), "in use");
+    assert_eq!(named().await.expect("read"), Some(1), "kept for the next time");
+
+    drop(open);
+    s.downloads.remove_left().await;
+    assert!(!two.exists());
+    assert_eq!(named().await.expect("read"), Some(0));
+}

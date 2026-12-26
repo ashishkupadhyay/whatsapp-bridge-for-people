@@ -35,7 +35,7 @@ pub(super) fn chunk(history: &wa::HistorySync) -> Arc<Event> {
     Arc::new(Event::HistorySync(Box::new(lazy)))
 }
 
-fn old(id: &str, from_me: bool, participant: Option<&str>, at: u64, message: wa::Message) -> wa::WebMessageInfo {
+pub(super) fn old(id: &str, from_me: bool, participant: Option<&str>, at: u64, message: wa::Message) -> wa::WebMessageInfo {
     wa::WebMessageInfo {
         key: MessageField::some(wa::MessageKey { id: Some(id.into()), from_me: Some(from_me), ..Default::default() }),
         message: MessageField::some(message),
@@ -46,7 +46,7 @@ fn old(id: &str, from_me: bool, participant: Option<&str>, at: u64, message: wa:
 }
 
 /// `messages` newest first, as the phone sends them.
-fn conversation(id: &str, unread: u32, messages: Vec<wa::WebMessageInfo>) -> wa::Conversation {
+pub(super) fn conversation(id: &str, unread: u32, messages: Vec<wa::WebMessageInfo>) -> wa::Conversation {
     wa::Conversation {
         id: id.into(),
         unread_count: Some(unread),

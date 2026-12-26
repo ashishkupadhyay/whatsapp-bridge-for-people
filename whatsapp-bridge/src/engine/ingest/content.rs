@@ -98,6 +98,9 @@ pub(crate) struct Body<'a> {
     pub(crate) quote: Option<Quote<'a>>,
     pub(crate) forwarded: u32,
     pub(crate) raw: Option<Vec<u8>>,
+    /// The timer the message carries (`contextInfo.expiration`), in seconds; read here too for the
+    /// envelopes the library doesn't open (`envelope`).
+    pub(crate) expiration: Option<u32>,
 }
 
 impl<'a> Body<'a> {
@@ -113,6 +116,7 @@ impl<'a> Body<'a> {
             quote: None,
             forwarded: 0,
             raw: None,
+            expiration: None,
         }
     }
 
@@ -141,11 +145,21 @@ pub(crate) enum Content<'a> {
     HdCopy { parent_id: String, body: Body<'a> },
     /// The chat's timer for disappearing messages.
     Timer { seconds: u32 },
+    /// "Keep in chat" on a disappearing message (`kept`), or its undo, at `ts_ms`.
+    Keep { key: &'a wa::MessageKey, kept: bool, ts_ms: Option<i64> },
     /// Nothing to show. The name goes into the counters.
     Nothing(&'static str),
 }
 
 impl Content<'_> {
+    /// The timer the message itself carries, where it has one.
+    pub(crate) fn expiration(&self) -> Option<u32> {
+        match self {
+            Self::Message(body) | Self::HdCopy { body, .. } => body.expiration,
+            _ => None,
+        }
+    }
+
     /// What a received message was, for the counters (`REASONS` in `mod.rs`).
     pub(crate) fn reason(&self) -> &'static str {
         match self {
@@ -155,6 +169,7 @@ impl Content<'_> {
             Self::Reaction { .. } => "got_reaction",
             Self::HdCopy { .. } => "got_hd_copy",
             Self::Timer { .. } => "got_timer",
+            Self::Keep { .. } => "got_keep",
             Self::Nothing(name) => name,
         }
     }
@@ -204,12 +219,18 @@ pub(crate) fn read(message: &wa::Message) -> Content<'_> {
             _ => Content::Nothing("unpinned"),
         };
     }
+    if let Some(keep) = current.keep_in_chat_message.as_option() {
+        return match (keep.key.as_option(), keep.keep_type) {
+            (Some(key), Some(wa::KeepType::KEEP_FOR_ALL)) => Content::Keep { key, kept: true, ts_ms: keep.timestamp_ms },
+            (Some(key), Some(wa::KeepType::UNDO_KEEP_FOR_ALL)) => Content::Keep { key, kept: false, ts_ms: keep.timestamp_ms },
+            _ => Content::Nothing("skipped_empty"),
+        };
+    }
     for (is_set, name) in [
         (current.enc_reaction_message.is_set(), "later_encrypted_reaction"),
         (current.poll_update_message.is_set(), "later_poll_vote"),
         (current.poll_add_option_message.is_set(), "later_poll_option"),
         (current.enc_event_response_message.is_set(), "later_event_answer"),
-        (current.keep_in_chat_message.is_set(), "later_keep_in_chat"),
         // Its photos and videos come as messages of their own.
         (current.album_message.is_set(), "album_headers"),
     ] {
@@ -317,6 +338,7 @@ fn body(message: &wa::Message) -> Option<Body<'_>> {
         }
         body.quote = quote(context);
         body.details = with_mentions(body.details.take(), context);
+        body.expiration = context.expiration.filter(|&seconds| seconds > 0);
     }
     Some(body)
 }

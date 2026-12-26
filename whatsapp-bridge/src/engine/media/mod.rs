@@ -23,6 +23,9 @@
 //!   fails, or a new copy of the file, deletes the frame of the file it replaces, and an HD copy's
 //!   download deletes the standard copy's file. Once a run, before the first download, the folder's
 //!   clean-up (`sweep`) deletes frames whose video isn't here and files the store no longer counts.
+//! * A message that went (it disappeared, or was deleted) leaves its file's name in `left_file`. The
+//!   files go as soon as the core knows the folder: from the app's first ask for a file in a run,
+//!   then after each pass that removed messages (`remove_left`, plan-09 disappearing messages).
 //! * Without a network, a download ends at once with `WA_ERR_NETWORK`: the app hears from Windows
 //!   within a second, while the connection itself notices only after a minute or more (C3a retest).
 
@@ -119,6 +122,8 @@ pub(crate) struct Downloads {
     offline: AtomicBool,
     /// The folder's clean-up ran this run.
     swept: tokio::sync::OnceCell<()>,
+    /// The media folder, from the app's first ask for a file.
+    folder: Mutex<Option<PathBuf>>,
 }
 
 #[derive(Default)]
@@ -140,12 +145,13 @@ struct Job {
 
 impl Downloads {
     pub(crate) fn new(ingest: Arc<Ingest>, fetcher: Box<dyn Fetcher>, limit: i64) -> Self {
-        Self { ingest, fetcher, limit, queue: Mutex::default(), offline: AtomicBool::new(false), swept: tokio::sync::OnceCell::new() }
+        Self { ingest, fetcher, limit, queue: Mutex::default(), offline: AtomicBool::new(false), swept: tokio::sync::OnceCell::new(), folder: Mutex::default() }
     }
 
     /// Message `id`'s file in `folder`: there already, or once it has come. `again`: the user asked to
     /// try a file that failed for good once more.
     pub(crate) async fn get(self: &Arc<Self>, id: i64, folder: PathBuf, again: bool) -> Outcome {
+        self.remember(&folder);
         self.swept.get_or_init(|| self.sweep(folder.clone())).await;
         let file = self.ingest.store().read(move |c| files::wanted(c, id)).await.map_err(|_| WA_ERR_IO)?;
         let Some(file) = file else { return Err(WA_ERR_NOT_FOUND) };
@@ -232,6 +238,7 @@ impl Downloads {
     /// longer counts but still names (a standard copy an HD copy replaced) with their frames, and
     /// every frame, whole or part, whose video isn't here. Nothing else: a file it doesn't know stays.
     async fn sweep(&self, folder: PathBuf) {
+        self.remove_left_in(&folder).await;
         let Ok((here, left)) = self.ingest.write(files::sweep).await else { return };
         for name in &left {
             remove(&folder, name).await;
@@ -245,6 +252,42 @@ impl Downloads {
             if !here.contains(video) || !folder.join(video).is_file() {
                 let _ = tokio::fs::remove_file(entry.path()).await;
             }
+        }
+    }
+
+    fn remember(&self, folder: &Path) {
+        let mut known = self.folder.lock_or_recover();
+        if known.is_none() {
+            *known = Some(folder.to_owned());
+        }
+    }
+
+    /// Deletes the files of messages that went, if the folder is known; else the first ask for a file
+    /// does it.
+    pub(crate) async fn remove_left(&self) {
+        let folder = self.folder.lock_or_recover().clone();
+        if let Some(folder) = folder {
+            self.remove_left_in(&folder).await;
+        }
+    }
+
+    /// A file that can't be deleted now (open in another app) stays named, for the next time.
+    async fn remove_left_in(&self, folder: &Path) {
+        use crate::engine::ingest::ending;
+        let Ok(names) = self.ingest.store().read(ending::left_files).await else { return };
+        let mut gone = Vec::new();
+        for name in names {
+            let deleted = match tokio::fs::remove_file(folder.join(&name)).await {
+                Ok(()) => true,
+                Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+            };
+            let _ = tokio::fs::remove_file(folder.join(files::frame_name(&name))).await;
+            if deleted {
+                gone.push(name);
+            }
+        }
+        if !gone.is_empty() {
+            let _ = self.ingest.write(move |b| ending::forget_left_files(b, &gone)).await;
         }
     }
 

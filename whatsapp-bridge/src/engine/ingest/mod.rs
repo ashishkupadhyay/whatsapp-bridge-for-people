@@ -17,6 +17,9 @@ mod counts_tests;
 #[cfg(test)]
 mod unread_tests;
 mod content;
+pub(crate) mod ending;
+#[cfg(test)]
+mod ending_tests;
 #[cfg(test)]
 mod durability_tests;
 #[cfg(test)]
@@ -223,7 +226,11 @@ impl Ingest {
     pub(crate) async fn messages(&self, me: Ids, messages: Vec<InboundMessage>) -> Result<(), StoreError> {
         self.learn_me(me).await?;
         let batch = messages.clone();
-        let stored = self.write(move |b| batch.iter().try_for_each(|message| received(b, message))).await;
+        let stored = self.write(move |b| {
+            batch.iter().try_for_each(|message| received(b, message))?;
+            // One that ended before it came (late, or after an undone keep) is never shown (`ending.rs`).
+            ending::remove_ended(b).map(|_| ())
+        }).await;
         if stored.is_ok() || messages.len() == 1 {
             return stored;
         }
@@ -231,7 +238,10 @@ impl Ingest {
         // batch again, and finds them here.
         let mut result = Ok(());
         for message in messages {
-            result = self.write(move |b| received(b, &message)).await.and(result);
+            result = self.write(move |b| {
+                received(b, &message)?;
+                ending::remove_ended(b).map(|_| ())
+            }).await.and(result);
         }
         result
     }
@@ -358,8 +368,15 @@ fn received(b: &mut Batch, message: &InboundMessage) -> Result<(), StoreError> {
         return Ok(());
     }
     b.count(content.reason());
-    if let Some(seconds) = message.ephemeral_expiration.filter(|&seconds| seconds > 0) {
+    // The library reads the timer inside the envelopes it knows; this core opens a few more (an album's
+    // photos, a group mention). Counted, to see how often only this one finds it.
+    let library = message.ephemeral_expiration.filter(|&seconds| seconds > 0);
+    if library.is_none() && content.expiration().is_some() {
+        b.count("timer_found_here");
+    }
+    if let Some(seconds) = library.or_else(|| content.expiration()) {
         arrival.expires_ms = arrival.ts_ms + i64::from(seconds) * 1000;
+        b.count(if info.source.is_from_me { "timer_mine" } else { "timer_theirs" });
     }
     messages::apply(b, &arrival, content)
 }
@@ -387,6 +404,7 @@ pub(crate) const REASONS: &[&str] = &[
     "later_poll_option",
     "later_event_answer",
     "later_keep_in_chat",
+    "got_keep",
     "album_headers",
     "protocol",
 ];

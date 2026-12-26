@@ -13,6 +13,8 @@ mod inspect_c7;
 #[cfg(test)]
 mod inspect_d2;
 #[cfg(test)]
+mod inspect_dm;
+#[cfg(test)]
 mod inspect_pii;
 mod network;
 mod notices;
@@ -158,6 +160,8 @@ impl Session {
         recover::compare(&ingest, &*library).await?;
         // No chat is open yet: drafts typed before People closed show in the list (D2).
         ingest.write(super::sends::list_left_drafts).await?;
+        // Messages that ended while People was closed go before the app reads anything.
+        ingest.write(super::ingest::ending::remove_ended).await?;
 
         let (inbox, events) = Ingest::inbox();
         let typing = Arc::new(typing::Typing::default());
@@ -212,6 +216,14 @@ impl Session {
         let (to, connected, stop) = (ingest.clone(), status.clone(), helping.stop.subscribe());
         helping.running.spawn(async move { tallies::keep_logging(&to, connected, stop).await });
         let media = Arc::new(Downloads::new(ingest.clone(), Box::new(Arc::downgrade(&bot.client())), FOLDER_LIMIT));
+        let (to, files, stop) = (ingest.clone(), media.clone(), helping.stop.subscribe());
+        helping.running.spawn(async move {
+            let removed = || {
+                let files = files.clone();
+                tokio::spawn(async move { files.remove_left().await });
+            };
+            super::ingest::ending::keep_removing(&to, removed, stop).await
+        });
         let pictures = Arc::new(Pictures::new(ingest.clone(), Box::new(Arc::downgrade(&bot.client())), Some(status.clone())));
         let notices = notices::Notices::new(ingest.clone(), Arc::downgrade(&bot.client()), status.clone());
         Ok(Self { store, ingest, bot: bot.spawn(), status, connection, signals, media, pictures, notices, typing, wanted, storing, helping })

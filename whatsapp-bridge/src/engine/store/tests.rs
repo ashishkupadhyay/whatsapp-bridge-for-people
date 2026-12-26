@@ -630,3 +630,33 @@ async fn store_speed() {
     println!("file: {} bytes", std::fs::metadata(folder.database()).expect("file").len());
     store.close().await;
 }
+
+/// Version 16 (disappearing messages): a message with a time that came before keeps were read may be
+/// kept on the phone, so it isn't removed until its keep is known; a deleted one loses its time.
+#[tokio::test]
+async fn version_16_never_removes_a_message_whose_keep_was_dropped() {
+    let folder = Folder::new("schema-v16");
+    let mut c = connect(&folder.database(), &folder.key().expect("key")).expect("open");
+    migrate(&mut c, &MIGRATIONS[..15]).expect("version 15");
+    let filled = "INSERT INTO chat (chat_id, kind, person_id) VALUES (1, 0, 0);
+        INSERT INTO message (msg_id, chat_id, sender_key, wa_id, ts_ms, local_ts_ms, kind, expires_ms, deleted_for_me) VALUES
+            (1, 1, 0, 'A', 1, 1, 1, 5, 0), (2, 1, 0, 'B', 1, 1, 1, 0, 0), (3, 1, 0, 'C', 1, 1, 1, 5, 1);";
+    c.batch_execute(filled).expect("filled");
+    drop(c);
+
+    let store = folder.open();
+    let checks = store.read(|c| {
+        Ok([
+            "PRAGMA user_version",
+            "SELECT kept FROM message WHERE msg_id = 1",
+            "SELECT kept FROM message WHERE msg_id = 2",
+            "SELECT expires_ms FROM message WHERE msg_id = 3",
+            "SELECT count(*) FROM left_file",
+        ]
+        .map(|sql| number(c, sql).expect(sql)))
+    });
+    assert_eq!(checks.await.expect("read"), [newest(), 2, 0, 0, 0]);
+    let (ended, _) = crate::engine::batch::write(&store, 10, crate::engine::ingest::ending::remove_ended).await.expect("pass");
+    assert_eq!(ended, 0, "unknown keep: stays");
+    store.close().await;
+}

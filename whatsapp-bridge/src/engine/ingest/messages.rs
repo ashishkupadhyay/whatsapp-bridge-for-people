@@ -93,6 +93,12 @@ pub(crate) fn apply(b: &mut Batch, arrival: &Arrival, content: Content) -> Resul
             }
             body.media.as_ref().map_or(Ok(()), |media| add_media(b, stored.id, media, true))
         }
+        Content::Keep { key, kept, ts_ms } => {
+            let author = author_of(b, arrival, key)?;
+            let (Some(author), Some(id)) = (author, key.id.as_deref()) else { return Ok(()) };
+            let Some(stored) = find_or_add(b, arrival.chat, author, id)? else { return Ok(()) };
+            super::ending::keep(b, arrival.chat, stored.id, kept, ts_ms.unwrap_or(arrival.ts_ms))
+        }
         Content::Timer { seconds } => {
             sql!(b.c, "UPDATE chat SET ephemeral_expiry_s = ? WHERE chat_id = ?", i64::from(seconds), arrival.chat)?;
             let body = Body { details: notice("ephemeral", &[seconds.to_string()]), ..Body::of(Kind::System) };
@@ -297,6 +303,15 @@ pub(crate) fn clear_if_deleted(b: &mut Batch, id: i64) -> Result<(), StoreError>
         id,
     )?;
     if cleared > 0 {
+        // Its files in the media folder go too, once the core knows where that is (`ending.rs`).
+        sql!(
+            b.c,
+            "INSERT OR IGNORE INTO left_file (name)
+             SELECT local_path FROM media WHERE msg_id = ? AND local_path IS NOT NULL
+             UNION SELECT local_path FROM preview WHERE msg_id = ? AND local_path IS NOT NULL",
+            id,
+            id,
+        )?;
         sql!(b.c, "DELETE FROM media WHERE msg_id = ?", id)?;
         sql!(b.c, "DELETE FROM thumbnail WHERE msg_id = ?", id)?;
         sql!(b.c, "DELETE FROM preview WHERE msg_id = ?", id)?;
