@@ -24,6 +24,8 @@ mod ending_tests;
 mod durability_tests;
 #[cfg(test)]
 mod pin_tests;
+#[cfg(test)]
+mod recipients_tests;
 pub(crate) mod groups;
 mod history;
 pub(crate) mod messages;
@@ -378,7 +380,13 @@ fn received(b: &mut Batch, message: &InboundMessage) -> Result<(), StoreError> {
         arrival.expires_ms = arrival.ts_ms + i64::from(seconds) * 1000;
         b.count(if info.source.is_from_me { "timer_mine" } else { "timer_theirs" });
     }
-    messages::apply(b, &arrival, content)
+    let (chat, wa_id) = (arrival.chat, arrival.wa_id);
+    messages::apply(b, &arrival, content)?;
+    // The user's own group message, sent on the phone: who it went to (D3).
+    if info.source.is_from_me && info.source.is_group {
+        receipts::keep_recipients(b, chat, wa_id)?;
+    }
+    Ok(())
 }
 
 /// Every message that comes is counted once as `received_live`, `received_offline` or `undecryptable`,

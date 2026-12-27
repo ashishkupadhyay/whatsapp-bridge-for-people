@@ -637,3 +637,18 @@ async fn where_archived_chats_go() {
         );
     }
 }
+
+/// Whether the store keeps an album's link on its history photos and videos (plan-09 D4a: a store
+/// copy had 287 album headers but one linked album, while the recordings' chunks link 2,150 items).
+/// Numbers only. Run with `--ignored --nocapture`.
+#[tokio::test]
+#[ignore = "a look at this PC's recordings"]
+async fn album_links_in_the_store() {
+    for recording in recordings() {
+        let (_folder, ingest) = play(&recording, Way { per_commit: 256, history_at_once: false, times: 1 }).await;
+        let linked = one(&ingest, "SELECT count(*) FROM message WHERE kind IN (2, 3) AND json_extract(details, '$.album') IS NOT NULL").await;
+        let media = one(&ingest, "SELECT count(*) FROM message WHERE kind IN (2, 3)").await;
+        let albums = one(&ingest, "SELECT count(DISTINCT chat_id || ' ' || json_extract(details, '$.album')) FROM message WHERE kind IN (2, 3) AND json_extract(details, '$.album') IS NOT NULL").await;
+        println!("{}: photos and videos {media}, with an album link {linked}, albums {albums}", recording.history.len());
+    }
+}

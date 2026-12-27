@@ -220,6 +220,19 @@ pub(super) fn downloaded(path: &Path) -> String {
     json!({ "path": path.to_string_lossy() }).to_string()
 }
 
+/// Message info (D3): `null` for a message that isn't the user's or isn't here.
+pub(super) fn message_info(info: Option<&crate::engine::query::info::Info>) -> String {
+    let Some(info) = info else { return Value::Null.to_string() };
+    let people: Vec<Value> = info
+        .people
+        .iter()
+        .map(|got| {
+            json!({ "person": super::rows::person(&got.person), "deliveredMs": got.delivered_ms, "readMs": got.read_ms, "playedMs": got.played_ms })
+        })
+        .collect();
+    json!({ "group": info.group, "sentMs": info.sent_ms, "people": people }).to_string()
+}
+
 /// A chat's downloaded files: how many, and their bytes.
 pub(super) fn chat_media((files, bytes): (i64, i64)) -> String {
     json!({ "files": files, "bytes": bytes }).to_string()

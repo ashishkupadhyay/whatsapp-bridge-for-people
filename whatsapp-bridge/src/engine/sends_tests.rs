@@ -379,3 +379,14 @@ async fn a_batch_that_changes_nothing_makes_no_new_revision() {
     ingest.write(move |b| sends::save_draft(b, ben, "made up", None, false)).await.expect("written");
     assert_eq!(*committed.borrow(), next, "a change is the next revision");
 }
+
+/// D3: a message sent from this PC to a group keeps who it went to, as one from the phone does.
+#[tokio::test]
+async fn a_group_message_from_this_pc_keeps_its_recipients() {
+    let (_folder, ingest) = start("send-recipients").await;
+    let (ben, group) = two_chats(&ingest).await;
+    play(&ingest, &[joins("N1", &[ME_PN, BEN], 20)]).await;
+    send(&ingest, group, "3EB0GROUP", NOW).await.expect("stored");
+    send(&ingest, ben, "3EB0TWO", NOW + 1).await.expect("stored");
+    assert_eq!(one(&ingest, "SELECT count(*) FROM recipient").await, 1, "Ben in the group; a chat of two has none");
+}

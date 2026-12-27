@@ -71,6 +71,15 @@ const KEPT_REFUSALS: i64 = 32;
 pub(crate) const MOST_PINS: i64 = 4;
 /// A pin that says nothing of its time lasts as long as the phone's default.
 pub(crate) const DEFAULT_PIN_S: i64 = 7 * 24 * 60 * 60;
+/// "Always" (D2b test): the phone sends it as a pin of 0 seconds (its one "Always" pin of 27 Dec came
+/// so, `pin_s_zero`), and such a pin never ends: its `ends_ms` is the largest time.
+pub(crate) const ALWAYS_PIN_S: i64 = 0;
+pub(crate) const NEVER_ENDS_MS: i64 = i64::MAX;
+
+/// When a pin of `duration_s` from `at_ms` ends: never for "Always".
+pub(crate) fn pin_ends(at_ms: i64, duration_s: i64) -> i64 {
+    if duration_s == ALWAYS_PIN_S { NEVER_ENDS_MS } else { at_ms.saturating_add(duration_s.saturating_mul(1000)) }
+}
 /// `ingest::content::Kind`: Missing, Text and System.
 const MISSING: i64 = 0;
 const KIND_TEXT: i64 = 1;
@@ -357,7 +366,7 @@ fn pin_row(c: &mut SqliteConnection, msg: i64) -> Result<Value, StoreError> {
     Ok(found.map_or(Value::Null, |(pinned, by, ts, ends)| json!({ "pinned": pinned, "by": by, "tsMs": ts, "endsMs": ends })))
 }
 
-/// Pins `msg` for everyone for `duration_s`. With four pins already, the oldest is unpinned first,
+/// Pins `msg` for everyone for `duration_s`, or for always (`ALWAYS_PIN_S`). With four pins already, the oldest is unpinned first,
 /// as on the phone (the app asks before). `false`: it can't be pinned here.
 pub(crate) fn pin(b: &mut Batch, msg: i64, duration_s: i64) -> Result<bool, StoreError> {
     let Some(t) = changeable(b.c, msg)? else { return Ok(false) };
@@ -372,10 +381,10 @@ pub(crate) fn pin(b: &mut Batch, msg: i64, duration_s: i64) -> Result<bool, Stor
     for (oldest, _) in current.iter().skip(usize::try_from(MOST_PINS - 1).unwrap_or(3)) {
         unpin(b, *oldest)?;
     }
-    let duration_s = duration_s.clamp(60, 30 * 24 * 60 * 60);
+    let duration_s = if duration_s == ALWAYS_PIN_S { ALWAYS_PIN_S } else { duration_s.clamp(60, 30 * 24 * 60 * 60) };
     let was = pin_row(b.c, msg)?;
     queue(b, &t, msg, Kind::Pin, &json!({ "durationS": duration_s, "was": was }), 0)?;
-    set_pin(b, msg, true, ME, now, now + duration_s * 1000)?;
+    set_pin(b, msg, true, ME, now, pin_ends(now, duration_s))?;
     b.count("changes_pins");
     Ok(true)
 }

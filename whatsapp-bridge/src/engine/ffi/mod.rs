@@ -40,7 +40,7 @@ use std::time::Duration;
 // `pe_typing`, the `engineTyping` event, and a link's preview in `pe_send_text`. 12: changes to a
 // message (D2b): `pe_react`, `pe_edit`, `pe_delete`, `pe_undo_delete`, `pe_star`, `pe_pin`, `pe_unpin`,
 // the `engineRefused` event, a message's `pending`, and an opened chat's `pins`, `admin`, `canPin`
-// and `editLimitS` (`pins` in changes too).
+// and `editLimitS` (`pins` in changes too). 13: `pe_message_info` (D3).
 pub const PE_ABI_VERSION: u32 = 13;
 
 /// Chats or messages one page may ask for.

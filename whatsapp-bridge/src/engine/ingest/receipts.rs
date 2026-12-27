@@ -63,8 +63,9 @@ pub(crate) fn received(
         return Ok(());
     }
     b.count(if kind == DELIVERED { "delivered" } else { "read" });
-    // In a group a message counts as delivered or read once every other member has it. Without a
-    // member list that can't be known, so it stays at sent.
+    // In a group a message counts as delivered or read once every member it went to who is still in
+    // the group has it (D3: one who joined later doesn't count). Without a member list that can't be
+    // known, so it stays at sent.
     let ack = if identity::peer(b, chat)?.is_some() {
         kind
     } else {
@@ -74,10 +75,15 @@ pub(crate) fn received(
                 b.c,
                 Bool,
                 "SELECT EXISTS (SELECT 1 FROM member WHERE chat_id = ? AND person_id <> 0) AND NOT EXISTS (
-                     SELECT 1 FROM member AS m WHERE m.chat_id = ? AND m.person_id <> 0 AND NOT EXISTS (
+                     SELECT 1 FROM member AS m WHERE m.chat_id = ? AND m.person_id <> 0
+                       AND (NOT EXISTS (SELECT 1 FROM recipient WHERE msg_id = ?)
+                            OR EXISTS (SELECT 1 FROM recipient AS t WHERE t.msg_id = ? AND t.person_id = m.person_id))
+                       AND NOT EXISTS (
                          SELECT 1 FROM receipt AS r WHERE r.msg_id = ? AND r.recipient_id = m.person_id AND r.type >= ?))",
                 chat,
                 chat,
+                message,
+                message,
                 message,
                 ack,
             )?;
@@ -90,6 +96,24 @@ pub(crate) fn received(
     };
     sql!(b.c, "UPDATE message SET ack = max(ack, ?), rev = ? WHERE msg_id = ?", ack, b.rev, message)?;
     b.touch(chat);
+    Ok(())
+}
+
+/// Keeps who the user's own group message `wa_id` went to: the members now (D3, F-MSG-08). Once only,
+/// so that a repeat of the message changes nothing; nothing when the members aren't known.
+pub(crate) fn keep_recipients(b: &mut Batch, chat: i64, wa_id: &str) -> Result<(), StoreError> {
+    let kept = sql!(
+        b.c,
+        "INSERT OR IGNORE INTO recipient (msg_id, person_id)
+         SELECT m.msg_id, g.person_id FROM message AS m JOIN member AS g ON g.chat_id = m.chat_id
+         WHERE m.chat_id = ? AND m.sender_key = 0 AND m.wa_id = ? AND m.kind NOT IN (0, 16) AND g.person_id <> 0
+           AND NOT EXISTS (SELECT 1 FROM recipient AS t WHERE t.msg_id = m.msg_id)",
+        chat,
+        wa_id,
+    )?;
+    if kept > 0 {
+        b.count("recipients_kept");
+    }
     Ok(())
 }
 

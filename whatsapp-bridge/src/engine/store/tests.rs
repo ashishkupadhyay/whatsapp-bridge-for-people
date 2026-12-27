@@ -691,3 +691,28 @@ async fn version_17_adds_changes_and_pins_and_asks_about_groups_again() {
     assert_eq!(checks.await.expect("read"), [newest(), 1, 2, 0, 0, 0, 0, 0]);
     store.close().await;
 }
+
+/// Version 18 (D3): who a group message went to has its own table, empty for what was there, which
+/// stays.
+#[tokio::test]
+async fn version_18_adds_recipients() {
+    let folder = Folder::new("schema-v18");
+    let mut c = connect(&folder.database(), &folder.key().expect("key")).expect("open");
+    migrate(&mut c, &MIGRATIONS[..17]).expect("version 17");
+    let filled = "INSERT INTO chat (chat_id, kind, jid) VALUES (2, 1, 'g1@g.us');
+        INSERT INTO message (msg_id, chat_id, sender_key, wa_id, ts_ms, local_ts_ms, kind) VALUES (1, 2, 0, 'A', 1, 1, 1);";
+    c.batch_execute(filled).expect("filled");
+    drop(c);
+
+    let store = folder.open();
+    let checks = store.read(|c| {
+        Ok(["PRAGMA user_version", "SELECT count(*) FROM message", "SELECT count(*) FROM recipient"].map(|sql| number(c, sql).expect(sql)))
+    });
+    assert_eq!(checks.await.expect("read"), [newest(), 1, 0]);
+    let kept = store.write(|c| Ok(diesel::sql_query("INSERT INTO recipient (msg_id, person_id) VALUES (1, 5)").execute(c)?));
+    assert_eq!(kept.await.expect("write"), 1);
+    let gone = store.write(|c| Ok(diesel::sql_query("DELETE FROM message").execute(c)?));
+    gone.await.expect("write");
+    assert_eq!(store.read(|c| number(c, "SELECT count(*) FROM recipient")).await.expect("read"), 0, "it goes with its message");
+    store.close().await;
+}

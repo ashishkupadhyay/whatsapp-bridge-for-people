@@ -20,7 +20,13 @@ mod inspect_dm;
 #[cfg(test)]
 mod inspect_d2b;
 #[cfg(test)]
+mod inspect_d4;
+#[cfg(test)]
+mod inspect_d3;
+#[cfg(test)]
 mod inspect_pii;
+#[cfg(test)]
+mod inspect_pins;
 mod network;
 mod notices;
 mod presence;

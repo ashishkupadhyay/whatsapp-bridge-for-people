@@ -251,7 +251,20 @@ async fn a_pin_from_the_phone_lasts_its_time_and_an_older_unpin_changes_nothing(
     play(&ingest, &[message(BEN, BEN, "X3", 30, pin("B1", true, false, 30_000, None))]).await;
     assert_eq!(one(&ingest, "SELECT pinned FROM pin").await, 0);
     assert_eq!(one(&ingest, "SELECT count(*) FROM pin").await, 1, "one message, pinned and unpinned");
-}
+    // "Always": the phone sends 0 seconds (D2b test), and the pin never ends; the user's own Always too.
+    play(&ingest, &[message(BEN, BEN, "X4", 40, pin("B1", true, true, 40_000, Some(0)))]).await;
+    assert_eq!(one(&ingest, "SELECT pinned FROM pin").await, 1);
+    assert_eq!(number(&ingest, "SELECT ends_ms FROM pin".to_owned()).await, changes::NEVER_ENDS_MS, "Always never ends");
+    let chat = one(&ingest, "SELECT chat_id FROM message WHERE wa_id = 'B1'").await;
+    let later = super::ingest::now_ms() + 400 * 86_400_000;
+    let pins = ingest.store().read(move |c| super::query::messages::pins(c, chat, later)).await.expect("read");
+    assert_eq!(pins.len(), 1, "still there a year on");
+    let b1 = one(&ingest, "SELECT msg_id FROM message WHERE wa_id = 'B1'").await;
+    play(&ingest, &[message(BEN, BEN, "X5", 50, pin("B1", true, false, 50_000, None))]).await;
+    assert!(ingest.write(move |b| changes::pin(b, b1, changes::ALWAYS_PIN_S)).await.expect("stored"));
+    assert_eq!(number(&ingest, "SELECT ends_ms FROM pin".to_owned()).await, changes::NEVER_ENDS_MS, "the user's Always");
+    let queued = "SELECT count(*) FROM outbox WHERE kind = 9 AND json_extract(CAST(payload AS TEXT), '$.durationS') = 0";
+    assert_eq!(one(&ingest, queued).await, 1, "it goes as 0 seconds");}
 
 #[tokio::test]
 async fn a_change_to_the_users_message_waits_for_it_and_one_to_a_failed_one_goes_back() {

@@ -146,6 +146,8 @@ pub(crate) fn send_text_with(
         Some(&[][..]),
         now,
     )?;
+    // In a group, who it goes to (D3); a person chat has no members.
+    crate::engine::ingest::receipts::keep_recipients(b, chat, wa_id)?;
     if let Some(link) = link.filter(|link| text.contains(&link.link)) {
         super::links::store(b, id, link)?;
     }

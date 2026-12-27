@@ -108,13 +108,13 @@ pub unsafe extern "C" fn pe_star(engine: *mut c_void, id: i64, starred: c_int, r
     unsafe { change("pe_star", engine, id, request_id, move |b, _| changes::star(b, id, starred), rows::done) }
 }
 
-/// Pins message `id` for everyone for `duration_s` (the phone's choices: a day, 7 or 30 days). With
-/// four pins already, the oldest is unpinned first.
+/// Pins message `id` for everyone for `duration_s` (the phone's choices: a day, 7 days, or 0 for
+/// "Always"). With four pins already, the oldest is unpinned first.
 ///
 /// SAFETY: see `engine` in `mod.rs`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pe_pin(engine: *mut c_void, id: i64, duration_s: i64, request_id: u64) -> c_int {
-    if duration_s <= 0 {
+    if duration_s < 0 {
         return WA_ERR_INVALID_ARGUMENT;
     }
     unsafe { change("pe_pin", engine, id, request_id, move |b, _| changes::pin(b, id, duration_s), rows::done) }

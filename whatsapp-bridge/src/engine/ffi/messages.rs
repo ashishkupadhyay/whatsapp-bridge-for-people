@@ -274,6 +274,22 @@ pub unsafe extern "C" fn pe_person_picture(engine: *mut c_void, jid: *const c_ch
 /// A JID is short: a number or a LID, and the server's name.
 const MAX_JID: usize = 128;
 
+/// The user's own message `id`'s info (D3, F-MSG-08): `{"group": …, "sentMs": …, "people": [{"person": …,
+/// "deliveredMs": …, "readMs": …, "playedMs": …}]}`, each time null while it hasn't come; `null` for
+/// another's message or one that isn't here.
+///
+/// SAFETY: see `engine` in `mod.rs`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_message_info(engine: *mut c_void, id: i64, request_id: u64) -> c_int {
+    ffi_guard("pe_message_info", WA_ERR_PANIC, || {
+        let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
+        if id <= 0 {
+            return WA_ERR_INVALID_ARGUMENT;
+        }
+        engine.read(request_id, move |c| Ok(rows::message_info(crate::engine::query::info::info(c, id)?.as_ref())))
+    })
+}
+
 /// Chat `chat`'s downloaded files, as `{"files": …, "bytes": …}`: what "Free up space" frees.
 ///
 /// SAFETY: see `engine` in `mod.rs`.

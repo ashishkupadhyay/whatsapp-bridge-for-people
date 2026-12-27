@@ -101,9 +101,26 @@ impl Changer for Client {
                     };
                     done.map(|()| None).map_err(drop)
                 }
+                // "Always": the library offers only 24 hours, 7 and 30 days, so the pin is built here as
+                // the library builds its own, with 0 seconds, as the phone sends it (D2b test).
+                Outgoing::Pin { duration_s: 0 } => {
+                    let pin = wa::Message {
+                        pin_in_chat_message: whatsapp_rust::buffa::MessageField::some(wa::message::PinInChatMessage {
+                            key: whatsapp_rust::buffa::MessageField::some(target.key()),
+                            r#type: Some(wa::message::pin_in_chat_message::Type::PinForAll),
+                            sender_timestamp_ms: Some(now_ms()),
+                        }),
+                        message_context_info: whatsapp_rust::buffa::MessageField::some(wa::MessageContextInfo {
+                            message_add_on_duration_in_secs: Some(0),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    };
+                    self.send_message(chat, pin).await.map(|sent| Some(sent.message_id)).map_err(drop)
+                }
                 Outgoing::Pin { duration_s } => {
                     let duration = match duration_s {
-                        0..=86_400 => PinDuration::Hours24,
+                        1..=86_400 => PinDuration::Hours24,
                         86_401..=604_800 => PinDuration::Days7,
                         _ => PinDuration::Days30,
                     };

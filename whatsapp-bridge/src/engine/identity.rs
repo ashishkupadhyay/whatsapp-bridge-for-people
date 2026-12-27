@@ -402,6 +402,7 @@ fn merge_people(b: &mut Batch, a: i64, p: i64) -> Result<i64, StoreError> {
              SELECT f.ts_ms FROM reaction AS f WHERE f.msg_id = reaction.msg_id AND f.sender_key = ?)",
         "UPDATE OR IGNORE reaction SET sender_key = ? WHERE sender_key = ?",
         "UPDATE OR IGNORE receipt SET recipient_id = ? WHERE recipient_id = ?",
+        "UPDATE OR IGNORE recipient SET person_id = ? WHERE person_id = ?",
         "UPDATE OR IGNORE member SET person_id = ? WHERE person_id = ?",
         "UPDATE person_jid SET person_id = ? WHERE person_id = ?",
         "UPDATE OR IGNORE picture SET owner_id = ? WHERE kind = 0 AND owner_id = ?",
@@ -419,6 +420,7 @@ fn merge_people(b: &mut Batch, a: i64, p: i64) -> Result<i64, StoreError> {
     for leftover in [
         "DELETE FROM reaction WHERE sender_key = ?",
         "DELETE FROM receipt WHERE recipient_id = ?",
+        "DELETE FROM recipient WHERE person_id = ?",
         "DELETE FROM member WHERE person_id = ?",
         "DELETE FROM picture WHERE kind = 0 AND owner_id = ?",
     ] {
