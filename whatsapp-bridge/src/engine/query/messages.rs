@@ -102,8 +102,12 @@ pub(crate) struct Quote {
     pub(crate) has_thumbnail: Option<bool>,
     /// A voice note's or a video's length.
     pub(crate) duration_ms: Option<i64>,
+    /// The message's own time, when the store has it: with msg_id its place, so a click on the quote
+    /// goes there (D2b test).
+    pub(crate) ts_ms: Option<i64>,
 }
-type QuoteColumns = (Text, Nullable<BigInt>, Nullable<Text>, Nullable<PersonColumns>, Nullable<BigInt>, Nullable<Bool>, Nullable<BigInt>);
+type QuoteColumns =
+    (Text, Nullable<BigInt>, Nullable<Text>, Nullable<PersonColumns>, Nullable<BigInt>, Nullable<Bool>, Nullable<BigInt>, Nullable<BigInt>);
 
 #[derive(Clone, PartialEq, Eq, Queryable)]
 #[cfg_attr(test, derive(Debug))]
@@ -197,7 +201,7 @@ fn select(rest: &str) -> String {
                              ELSE m.quoted_preview END,
                 {}, qm.msg_id,
                 CASE WHEN qm.msg_id IS NULL THEN NULL ELSE EXISTS (SELECT 1 FROM thumbnail AS qt WHERE qt.msg_id = qm.msg_id) END,
-                qf.duration_ms,
+                qf.duration_ms, qm.ts_ms,
                 f.state, f.hd, f.mime, f.file_name, f.size, f.width, f.height, f.duration_ms, f.waveform, f.local_path,
                 v.state, v.width, v.height, v.local_path
          FROM message AS m

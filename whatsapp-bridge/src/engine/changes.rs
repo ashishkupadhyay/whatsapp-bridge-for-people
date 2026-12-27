@@ -67,8 +67,8 @@ const LONGEST_WAIT_MS: i64 = 10 * 60_000;
 const EARLY_ACK_MS: i64 = 10 * 60_000;
 /// Refusals kept for the app's notice.
 const KEPT_REFUSALS: i64 = 32;
-/// Pins a chat shows, as on the phone; a fourth replaces the oldest.
-pub(crate) const MOST_PINS: i64 = 3;
+/// Pins a chat shows, as many as WhatsApp Web offers (Ashish's check, D2b test); a fifth replaces the oldest.
+pub(crate) const MOST_PINS: i64 = 4;
 /// A pin that says nothing of its time lasts as long as the phone's default.
 pub(crate) const DEFAULT_PIN_S: i64 = 7 * 24 * 60 * 60;
 /// `ingest::content::Kind`: Missing, Text and System.
@@ -357,7 +357,7 @@ fn pin_row(c: &mut SqliteConnection, msg: i64) -> Result<Value, StoreError> {
     Ok(found.map_or(Value::Null, |(pinned, by, ts, ends)| json!({ "pinned": pinned, "by": by, "tsMs": ts, "endsMs": ends })))
 }
 
-/// Pins `msg` for everyone for `duration_s`. With three pins already, the oldest is unpinned first,
+/// Pins `msg` for everyone for `duration_s`. With four pins already, the oldest is unpinned first,
 /// as on the phone (the app asks before). `false`: it can't be pinned here.
 pub(crate) fn pin(b: &mut Batch, msg: i64, duration_s: i64) -> Result<bool, StoreError> {
     let Some(t) = changeable(b.c, msg)? else { return Ok(false) };
@@ -369,7 +369,7 @@ pub(crate) fn pin(b: &mut Batch, msg: i64, duration_s: i64) -> Result<bool, Stor
     if current.iter().any(|(pinned, _)| *pinned == msg) {
         return Ok(true);
     }
-    for (oldest, _) in current.iter().skip(usize::try_from(MOST_PINS - 1).unwrap_or(2)) {
+    for (oldest, _) in current.iter().skip(usize::try_from(MOST_PINS - 1).unwrap_or(3)) {
         unpin(b, *oldest)?;
     }
     let duration_s = duration_s.clamp(60, 30 * 24 * 60 * 60);

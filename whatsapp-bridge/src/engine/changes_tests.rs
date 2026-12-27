@@ -193,31 +193,31 @@ async fn a_star_shows_at_once_and_a_give_up_puts_it_back() {
 }
 
 #[tokio::test]
-async fn a_fourth_pin_unpins_the_oldest_and_the_ack_adds_the_users_notice() {
+async fn a_fifth_pin_unpins_the_oldest_and_the_ack_adds_the_users_notice() {
     let (_folder, ingest) = start("changes-pin").await;
     let mut ids = Vec::new();
-    for (n, wa_id) in ["P1", "P2", "P3", "P4"].into_iter().enumerate() {
+    for (n, wa_id) in ["P1", "P2", "P3", "P4", "P5"].into_iter().enumerate() {
         play(&ingest, &[message(BEN, BEN, wa_id, 10 + i64::try_from(n).expect("n"), text("pin me"))]).await;
         ids.push(number(&ingest, format!("SELECT msg_id FROM message WHERE wa_id = '{wa_id}'")).await);
     }
-    for &id in ids.iter().take(3) {
+    for &id in ids.iter().take(4) {
         assert!(ingest.write(move |b| changes::pin(b, id, 604_800)).await.expect("stored"));
         // Pins of the same millisecond would have no order.
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     let pinned = "SELECT count(*) FROM pin WHERE pinned = 1";
-    assert_eq!(one(&ingest, pinned).await, 3);
-    let fourth = ids[3];
-    assert!(ingest.write(move |b| changes::pin(b, fourth, 86_400)).await.expect("stored"));
-    assert_eq!(one(&ingest, pinned).await, 3, "still three");
+    assert_eq!(one(&ingest, pinned).await, 4);
+    let fifth = ids[4];
+    assert!(ingest.write(move |b| changes::pin(b, fifth, 86_400)).await.expect("stored"));
+    assert_eq!(one(&ingest, pinned).await, 4, "still four");
     assert_eq!(number(&ingest, format!("SELECT pinned FROM pin WHERE msg_id = {}", ids[0])).await, 0, "the oldest went");
     assert_eq!(one(&ingest, "SELECT count(*) FROM outbox WHERE kind = 10").await, 1, "its unpin goes too");
 
     let chat = one(&ingest, "SELECT chat_id FROM message WHERE wa_id = 'P1'").await;
     let pins = ingest.store().read(move |c| super::query::messages::pins(c, chat, super::ingest::now_ms())).await.expect("read");
-    assert_eq!(pins.iter().map(|p| p.message.row.id).collect::<Vec<_>>(), [ids[3], ids[2], ids[1]], "newest first");
+    assert_eq!(pins.iter().map(|p| p.message.row.id).collect::<Vec<_>>(), [ids[4], ids[3], ids[2], ids[1]], "newest first");
 
-    let id = number(&ingest, format!("SELECT outbox_id FROM outbox WHERE kind = 9 AND msg_id = {fourth}")).await;
+    let id = number(&ingest, format!("SELECT outbox_id FROM outbox WHERE kind = 9 AND msg_id = {fifth}")).await;
     ingest.write(move |b| changes::written(b, id, Some("3EB0PIN4"), false)).await.expect("written");
     ack(&ingest, BEN, "3EB0PIN4", None).await;
     let notice = "SELECT count(*) FROM message WHERE wa_id = '3EB0PIN4' AND sender_key = 0 AND kind = 16 AND json_extract(details, '$.type') = 'pinned'";

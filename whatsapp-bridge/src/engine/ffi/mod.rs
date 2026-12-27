@@ -41,7 +41,7 @@ use std::time::Duration;
 // message (D2b): `pe_react`, `pe_edit`, `pe_delete`, `pe_undo_delete`, `pe_star`, `pe_pin`, `pe_unpin`,
 // the `engineRefused` event, a message's `pending`, and an opened chat's `pins`, `admin`, `canPin`
 // and `editLimitS` (`pins` in changes too).
-pub const PE_ABI_VERSION: u32 = 12;
+pub const PE_ABI_VERSION: u32 = 13;
 
 /// Chats or messages one page may ask for.
 const MAX_PAGE: c_int = 500;

@@ -102,6 +102,18 @@ pub(crate) fn apply(b: &mut Batch, arrival: &Arrival, content: Content) -> Resul
             let (Some(author), Some(id)) = (author, key.id.as_deref()) else { return Ok(()) };
             let Some(stored) = find_or_add(b, arrival.chat, author, id)? else { return Ok(()) };
             let at = ts_ms.unwrap_or(arrival.ts_ms);
+            // How long pins from elsewhere say they last, by kind: how WhatsApp sends "Always" isn't known
+            // yet (D2b test). An "other" pin's own number is its ends_ms less its ts_ms in the pin table.
+            if pinned {
+                b.count(match duration_s {
+                    None => "pin_s_none",
+                    Some(0) => "pin_s_zero",
+                    Some(86_400) => "pin_s_day",
+                    Some(604_800) => "pin_s_week",
+                    Some(2_592_000) => "pin_s_month",
+                    Some(_) => "pin_s_other",
+                });
+            }
             let lasts_s = duration_s.filter(|&s| s > 0).map_or(crate::engine::changes::DEFAULT_PIN_S, i64::from);
             let ends = if pinned { at + lasts_s * 1000 } else { 0 };
             if crate::engine::changes::set_pin(b, stored.id, pinned, arrival.sender, at, ends)? > 0 {

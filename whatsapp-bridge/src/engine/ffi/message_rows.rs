@@ -22,6 +22,7 @@ fn quote(quote: &Quote) -> Value {
         "msgId": quote.msg_id,
         "hasThumbnail": quote.has_thumbnail,
         "durationMs": quote.duration_ms,
+        "tsMs": quote.ts_ms,
     })
 }
 

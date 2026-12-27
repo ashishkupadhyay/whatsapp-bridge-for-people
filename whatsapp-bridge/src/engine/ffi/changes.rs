@@ -109,7 +109,7 @@ pub unsafe extern "C" fn pe_star(engine: *mut c_void, id: i64, starred: c_int, r
 }
 
 /// Pins message `id` for everyone for `duration_s` (the phone's choices: a day, 7 or 30 days). With
-/// three pins already, the oldest is unpinned first.
+/// four pins already, the oldest is unpinned first.
 ///
 /// SAFETY: see `engine` in `mod.rs`.
 #[unsafe(no_mangle)]

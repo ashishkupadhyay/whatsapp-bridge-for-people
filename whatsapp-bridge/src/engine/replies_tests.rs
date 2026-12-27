@@ -213,6 +213,8 @@ async fn a_reply_to_a_message_with_a_mention_carries_whom_it_mentions() {
     let reply = page.messages.iter().find(|m| m.row.id == id).expect("the reply");
     let shown = reply.quote.as_ref().expect("a quote");
     assert_eq!((shown.msg_id, shown.has_thumbnail), (Some(m1), Some(false)));
+    let quoted_at = page.messages.iter().find(|m| m.row.id == m1).map(|m| m.row.ts_ms);
+    assert_eq!(shown.ts_ms, quoted_at, "its place, for a click on the quote");
     let named = ingest.store().read(move |c| super::query::mentions::named(c, &page.messages)).await.expect("read");
     assert!(named.mentioned(&digits).is_some(), "the quote's mention is named");
 }
