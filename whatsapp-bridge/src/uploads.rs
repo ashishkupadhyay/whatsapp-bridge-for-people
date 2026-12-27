@@ -314,6 +314,24 @@ pub(crate) fn stop_all() {
     drop(staged);
 }
 
+/// Whether message `id` is uploading now.
+#[cfg(feature = "engine")]
+pub(crate) fn is_running(id: &str) -> bool {
+    lock(&UPLOADS).contains_key(id)
+}
+
+/// Stops the uploads of these messages, for a quit (the new core's, plan-09 D4b): their files stay.
+#[cfg(feature = "engine")]
+pub(crate) fn stop_running(ids: impl Iterator<Item = String>) {
+    let running: Vec<Arc<UploadControl>> = {
+        let map = lock(&UPLOADS);
+        ids.filter_map(|id| map.get(&id).cloned()).collect()
+    };
+    for control in running {
+        control.request_stop(Stop::Shutdown);
+    }
+}
+
 /// How an awaited step of an upload ended.
 pub(crate) enum Ended<T> {
     Done(T),

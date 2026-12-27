@@ -1,0 +1,566 @@
+//! Takes the files the user sends to WhatsApp's media server (plan-09 stage D4b), as `sending.rs`
+//! takes texts to WhatsApp: while the connection is up, when something was stored, and when a wait
+//! ends. Once the server has a file, its message is due and `sending.rs` writes it.
+//!
+//! Rules:
+//! * A file is never read whole into memory. `prepare` copies it into the media folder and encrypts
+//!   it into the outgoing folder in one pass of 64 KB pieces; the upload reads the encrypted file in
+//!   pieces too (the old core's `StagedUploadSource`).
+//! * The encrypted file stays until the message is acked, deleted or revoked: a restart, a lost
+//!   connection or a stall uploads it again, and the server resumes where it stopped. One that is gone
+//!   is made again from the file in the media folder with the stored key, which gives the same bytes.
+//! * At most `AT_ONCE` uploads run; large ones also wait for the old core's gate.
+//! * Progress goes as the old core's `uploadProgress` events, with the message's ID as text, at most
+//!   every 150 ms (UX-CHAT-32). Cancel (`crate::uploads::cancel`) stops a running one within a buffer.
+//! * Sizes, counts and times only in the log, never a path, a name or a URL (SEC-LOG-01).
+
+use super::status::{Phase, Status};
+use crate::engine::ingest::{Ingest, now_ms, stopped};
+use crate::engine::media::Downloads;
+use crate::engine::outgoing::{self, CANCELLED, REFUSED, Waiting};
+use crate::uploads::{self as control, Ended, Failure, Stop, UploadControl, UploadGuard};
+use std::collections::HashSet;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+use tokio::time::sleep;
+use whatsapp_rust::wacore::download::MediaType;
+use whatsapp_rust::wacore::upload::EncryptedMediaInfo;
+use whatsapp_rust::{Client, async_trait};
+
+/// Uploads at once.
+const AT_ONCE: usize = 3;
+/// Pieces read and written at a time.
+const PIECE: usize = 64 * 1024;
+/// As in `sending.rs`.
+const LONGEST: Duration = Duration::from_secs(15 * 60);
+const AFTER_WRITES: Duration = Duration::from_millis(50);
+/// How long a quit waits for the uploads to stop; they stop within a buffer.
+const STOPPING: Duration = Duration::from_secs(5);
+
+/// The account's folder for encrypted files on their way.
+pub(crate) const FOLDER: &str = "outgoing";
+
+/// Where the server keeps an uploaded file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Done {
+    pub(crate) url: String,
+    pub(crate) direct_path: String,
+    pub(crate) key_at_s: i64,
+}
+
+/// Who uploads. The tests have their own.
+#[async_trait]
+pub(crate) trait Uploader: Send + Sync + 'static {
+    /// Uploads the encrypted file `file`, `enc_len` bytes, made with `info`. A stop of `control`
+    /// ends it within a buffer.
+    async fn upload(&self, file: PathBuf, enc_len: u64, info: EncryptedMediaInfo, media_type: MediaType, control: Arc<UploadControl>) -> Result<Done, Failure>;
+}
+
+#[async_trait]
+impl Uploader for std::sync::Weak<Client> {
+    async fn upload(&self, file: PathBuf, enc_len: u64, info: EncryptedMediaInfo, media_type: MediaType, control: Arc<UploadControl>) -> Result<Done, Failure> {
+        let Some(client) = self.upgrade() else { return Err(Failure::Shutdown) };
+        // Large files wait for one of the old core's places; waiting isn't a stall.
+        let _place = if enc_len > crate::LARGE_UPLOAD_BYTES {
+            match control::watch(&control, crate::LARGE_UPLOAD_GATE.acquire(), false).await {
+                Ended::Done(Ok(place)) => Some(place),
+                Ended::Done(Err(_)) => return Err(Failure::Shutdown),
+                Ended::Stopped(stop) => return Err(Failure::from_stop(stop)),
+            }
+        } else {
+            None
+        };
+        let source = Arc::new(crate::StagedUploadSource::new(file, enc_len, Arc::clone(&control)));
+        let started = std::time::Instant::now();
+        let upload = client.upload_stream(crate::SharedUploadSource(Arc::clone(&source)), info, media_type);
+        match control::watch(&control, upload, true).await {
+            Ended::Done(Ok(up)) if control.mark_uploaded() => Ok(Done { url: up.url, direct_path: up.direct_path, key_at_s: up.media_key_timestamp }),
+            // Stopped just as the server took the file: the message isn't written.
+            Ended::Done(Ok(_)) => Err(Failure::from_stop(control.stopped().unwrap_or(Stop::Cancelled))),
+            Ended::Done(Err(error)) => {
+                let attempts = source.attempts.load(std::sync::atomic::Ordering::Relaxed);
+                crate::log_upload_failure(error.as_ref(), attempts.min(crate::MAX_UPLOAD_ATTEMPTS), started.elapsed());
+                Err(control::classify(error.as_ref(), source.cap_hit_after_whole_body()))
+            }
+            Ended::Stopped(stop) => Err(Failure::from_stop(stop)),
+        }
+    }
+}
+
+/// The library's kind of file, from `upload.media_type`.
+pub(crate) fn media_type(kind: i64) -> MediaType {
+    match kind {
+        0 => MediaType::Image,
+        1 => MediaType::Video,
+        2 => MediaType::Audio,
+        _ => MediaType::Document,
+    }
+}
+
+/// What `prepare` made.
+pub(crate) struct Prepared {
+    pub(crate) info: EncryptedMediaInfo,
+    pub(crate) enc_len: u64,
+}
+
+/// Reads `from` and writes what it read to `copy` too.
+struct Tee<R, W> {
+    from: R,
+    copy: W,
+}
+
+impl<R: Read, W: Write> Read for Tee<R, W> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.from.read(buf)?;
+        self.copy.write_all(&buf[..n])?;
+        Ok(n)
+    }
+}
+
+/// Copies `source` to `copy` and encrypts it to `encrypted` in one pass, in pieces, with `key` (a new
+/// one when `None`). Both are written under a ".part" name: the encrypted file gets its own when
+/// whole, the copy keeps it, and the store gives it its name with its message. Blocking: run it off
+/// the async workers. Nothing is left behind when it fails.
+pub(crate) fn prepare(source: &Path, copy: Option<&Path>, encrypted: &Path, media_type: MediaType, key: Option<&[u8; 32]>) -> std::io::Result<Prepared> {
+    let enc_part = part_of(encrypted);
+    let copy_part = copy.map(part_of);
+    let made = (|| {
+        if let Some(parent) = encrypted.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let from = std::io::BufReader::with_capacity(PIECE, std::fs::File::open(source)?);
+        let mut to = std::io::BufWriter::with_capacity(PIECE, std::fs::File::create(&enc_part)?);
+        let info = match &copy_part {
+            Some(copy_part) => {
+                if let Some(parent) = copy_part.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let copy = std::io::BufWriter::with_capacity(PIECE, std::fs::File::create(copy_part)?);
+                let mut tee = Tee { from, copy };
+                let info = whatsapp_rust::wacore::upload::encrypt_media_streaming_with_key(&mut tee, &mut to, media_type, key, None)
+                    .map_err(std::io::Error::other)?;
+                tee.copy.into_inner().map_err(|error| error.into_error())?.sync_all()?;
+                info
+            }
+            None => whatsapp_rust::wacore::upload::encrypt_media_streaming_with_key(from, &mut to, media_type, key, None)
+                .map_err(std::io::Error::other)?,
+        };
+        let file = to.into_inner().map_err(|error| error.into_error())?;
+        file.sync_all()?;
+        let enc_len = file.metadata()?.len();
+        drop(file);
+        std::fs::rename(&enc_part, encrypted)?;
+        Ok(Prepared { info, enc_len })
+    })();
+    if made.is_err() {
+        let _ = std::fs::remove_file(&enc_part);
+        let _ = std::fs::remove_file(encrypted);
+        if let Some(copy_part) = &copy_part {
+            let _ = std::fs::remove_file(copy_part);
+        }
+    }
+    made
+}
+
+/// A file the user sends, as the app asked (`pe_send_media`), checked.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Request {
+    /// The user's file, only read (SEC-IPC-08).
+    pub(crate) source: PathBuf,
+    /// People's media folder, where its copy goes.
+    pub(crate) folder: PathBuf,
+    /// `outgoing::kind_of`.
+    pub(crate) kind: i64,
+    pub(crate) media_type: i64,
+    pub(crate) caption: Option<String>,
+    pub(crate) quoted: Option<i64>,
+    /// A document's name as the user sees it.
+    pub(crate) file_name: Option<String>,
+    pub(crate) width: Option<i64>,
+    pub(crate) height: Option<i64>,
+    pub(crate) duration_ms: Option<i64>,
+    pub(crate) waveform: Option<Vec<u8>>,
+    pub(crate) thumbnail: Option<Vec<u8>>,
+    /// The album's header (`Session::new_album`).
+    pub(crate) album: Option<String>,
+    /// A photo's or video's HD copy (UX-CHAT-35): the one the app made of a photo, a video's original. Only read.
+    pub(crate) hd: Option<HdRequest>,
+}
+
+/// A photo's or video's HD copy as the app gave it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct HdRequest {
+    pub(crate) source: PathBuf,
+    pub(crate) width: i64,
+    pub(crate) height: i64,
+}
+
+/// Why a file wasn't stored.
+#[derive(Debug)]
+pub(crate) enum NotStored {
+    Refused(crate::engine::sends::Refused),
+    /// Over WhatsApp's limit for its kind (UX-CHAT-33).
+    TooLarge,
+    /// There is no such file, or it can't be read.
+    NoFile,
+    /// The copy or the encrypted file couldn't be written.
+    Io,
+    Store(crate::engine::store::StoreError),
+}
+
+/// The file's type, from its name (the old core's rules: a phone names a received document by it).
+pub(crate) fn mime_of(kind: i64, source: &Path, file_name: Option<&str>) -> String {
+    let path = source.to_string_lossy();
+    let named = file_name.unwrap_or(&path).to_ascii_lowercase();
+    match kind {
+        outgoing::IMAGE if named.ends_with(".png") => "image/png",
+        outgoing::IMAGE if named.ends_with(".webp") => "image/webp",
+        outgoing::IMAGE => "image/jpeg",
+        outgoing::VIDEO | outgoing::GIF => crate::video_mimetype(&named),
+        outgoing::VOICE => "audio/ogg; codecs=opus",
+        outgoing::AUDIO => crate::audio_mimetype(&named),
+        _ => crate::document_mimetype(&named),
+    }
+    .to_owned()
+}
+
+/// Checks, copies and encrypts the user's file, then stores its message under `wa_id` (`outgoing::
+/// send_media`). Returns the message's ID. `limits`: WhatsApp's, as the old core knows them; a file
+/// over a fallback limit (WhatsApp hasn't sent its own yet) goes, and the server has the last word.
+pub(crate) async fn store_file(
+    ingest: &Ingest,
+    chat: i64,
+    (wa_id, hd_wa_id): (String, String),
+    request: Request,
+    outgoing_folder: &Path,
+    limits: crate::MediaLimits,
+) -> Result<i64, NotStored> {
+    let len = match tokio::fs::metadata(&request.source).await {
+        Ok(meta) if meta.is_file() => meta.len(),
+        _ => return Err(NotStored::NoFile),
+    };
+    let library = media_type(request.media_type);
+    if len == 0 || limits.refuses(library, len) {
+        upload_log(&format!("a file of {len} bytes is over WhatsApp's limit for its kind"));
+        return Err(if len == 0 { NotStored::NoFile } else { NotStored::TooLarge });
+    }
+    let mime = mime_of(request.kind, &request.source, request.file_name.as_deref());
+    let file_name = request.file_name.clone().filter(|_| request.kind == outgoing::DOCUMENT);
+    let extension = crate::engine::media::files::extension(request.kind, Some(&mime), file_name.as_deref());
+    let copy = request.folder.join(&wa_id);
+    let enc_name = format!("{wa_id}.enc");
+    let encrypted = outgoing_folder.join(&enc_name);
+    let (source, copy_at, encrypted_at) = (request.source.clone(), copy.clone(), encrypted.clone());
+    let started = std::time::Instant::now();
+    let made = tokio::task::spawn_blocking(move || prepare(&source, Some(&copy_at), &encrypted_at, library, None)).await;
+    let Ok(Ok(made)) = made else {
+        upload_log("a file couldn't be copied or encrypted");
+        return Err(NotStored::Io);
+    };
+    upload_log(&format!("a file of {len} bytes was copied and encrypted in {} ms", started.elapsed().as_millis()));
+    let hd = match request.hd.filter(|_| [outgoing::IMAGE, outgoing::VIDEO].contains(&request.kind)) {
+        Some(hd) => match hd_copy(hd, hd_wa_id, outgoing_folder, library, limits).await {
+            Ok(made) => made,
+            Err(why) => {
+                let _ = tokio::fs::remove_file(part_of(&copy)).await;
+                let _ = tokio::fs::remove_file(&encrypted).await;
+                return Err(why);
+            }
+        },
+        None => None,
+    };
+    let file = outgoing::Prepared {
+        kind: request.kind,
+        media_type: request.media_type,
+        mime,
+        file_name,
+        caption: request.caption,
+        width: request.width,
+        height: request.height,
+        duration_ms: request.duration_ms,
+        waveform: request.waveform,
+        thumbnail: request.thumbnail,
+        file_len: i64::try_from(made.info.file_length).unwrap_or(i64::MAX),
+        enc_len: i64::try_from(made.enc_len).unwrap_or(i64::MAX),
+        media_key: made.info.media_key.to_vec(),
+        file_sha256: made.info.file_sha256.to_vec(),
+        file_enc_sha256: made.info.file_enc_sha256.to_vec(),
+        sidecar: made.info.streaming_sidecar,
+        extension,
+        enc_name,
+        hd,
+    };
+    let hd_enc = file.hd.as_ref().map(|hd| outgoing_folder.join(&hd.enc_name));
+    let (part, folder, quoted, album) = (part_of(&copy), request.folder.clone(), request.quoted, request.album);
+    let named = part.clone();
+    let stored = ingest
+        .write(move |b| outgoing::send_media(b, chat, &wa_id, &file, quoted, album.as_deref(), |name| std::fs::rename(&named, folder.join(name))))
+        .await;
+    let answer = match stored {
+        Ok(Ok(id)) => return Ok(id),
+        Ok(Err(refused)) => NotStored::Refused(refused),
+        Err(error) => NotStored::Store(error),
+    };
+    let _ = tokio::fs::remove_file(&part).await;
+    let _ = tokio::fs::remove_file(&encrypted).await;
+    if let Some(hd_enc) = hd_enc {
+        let _ = tokio::fs::remove_file(&hd_enc).await;
+    }
+    Err(answer)
+}
+
+/// Encrypts a photo's or video's HD copy into the outgoing folder, without a copy in the media
+/// folder. One over WhatsApp's limit for its kind goes without its HD copy; one that can't be read
+/// stops the send, as the file itself would.
+async fn hd_copy(
+    hd: HdRequest,
+    wa_id: String,
+    outgoing_folder: &Path,
+    library: MediaType,
+    limits: crate::MediaLimits,
+) -> Result<Option<outgoing::HdCopy>, NotStored> {
+    let len = match tokio::fs::metadata(&hd.source).await {
+        Ok(meta) if meta.is_file() && meta.len() > 0 => meta.len(),
+        _ => return Err(NotStored::NoFile),
+    };
+    if limits.refuses(library, len) {
+        upload_log(&format!("an HD copy of {len} bytes is over WhatsApp's limit; the file goes without it"));
+        return Ok(None);
+    }
+    let enc_name = format!("{wa_id}.enc");
+    let (source, encrypted) = (hd.source.clone(), outgoing_folder.join(&enc_name));
+    let made = tokio::task::spawn_blocking(move || prepare(&source, None, &encrypted, library, None)).await;
+    let Ok(Ok(made)) = made else {
+        upload_log("an HD copy couldn't be encrypted");
+        return Err(NotStored::Io);
+    };
+    Ok(Some(outgoing::HdCopy {
+        wa_id,
+        enc_name,
+        file_len: i64::try_from(made.info.file_length).unwrap_or(i64::MAX),
+        enc_len: i64::try_from(made.enc_len).unwrap_or(i64::MAX),
+        media_key: made.info.media_key.to_vec(),
+        file_sha256: made.info.file_sha256.to_vec(),
+        file_enc_sha256: made.info.file_enc_sha256.to_vec(),
+        sidecar: made.info.streaming_sidecar,
+        width: hd.width,
+        height: hd.height,
+    }))
+}
+
+/// The name a file has while it is written.
+pub(crate) fn part_of(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".part");
+    PathBuf::from(name)
+}
+
+/// The ID its progress events carry: the message's, and ".hd" for its HD copy.
+fn progress_id(msg_id: i64, copy: i64) -> String {
+    if copy == 0 { msg_id.to_string() } else { format!("{msg_id}.hd") }
+}
+
+fn connected(status: &watch::Receiver<Status>) -> bool {
+    status.borrow().phase == Phase::Connected
+}
+
+/// How one upload ended, with its registration, which lives until the store has the answer.
+struct Finished {
+    msg_id: i64,
+    copy: i64,
+    file_len: i64,
+    outcome: Result<Done, Failure>,
+    _guard: Option<UploadGuard>,
+}
+
+/// Runs until `stop`. `outgoing` is the account's folder for encrypted files; `media` knows the media
+/// folder, where a file's copy is, once the app has named it.
+pub(crate) async fn keep_uploading(
+    ingest: Arc<Ingest>,
+    uploader: Arc<dyn Uploader>,
+    mut status: watch::Receiver<Status>,
+    stop: watch::Receiver<bool>,
+    outgoing: PathBuf,
+    media: Arc<Downloads>,
+) {
+    let mut committed = ingest.committed();
+    clean_folder(&ingest, &outgoing).await;
+    let mut running: JoinSet<Finished> = JoinSet::new();
+    let mut busy: HashSet<(i64, i64)> = HashSet::new();
+    loop {
+        if running.is_empty() {
+            tokio::select! {
+                up = status.wait_for(|status| status.phase == Phase::Connected) => {
+                    if up.is_err() {
+                        return;
+                    }
+                }
+                () = stopped(stop.clone()) => return,
+            }
+        }
+        committed.borrow_and_update();
+        finish(&ingest, &outgoing).await;
+        let now = now_ms();
+        if connected(&status) && busy.len() < AT_ONCE {
+            let waiting = ingest.store().read(move |c| outgoing::waiting(c, now)).await.unwrap_or_default();
+            let room = AT_ONCE - busy.len();
+            let new: Vec<_> = waiting.into_iter().filter(|file| !busy.contains(&(file.msg_id, file.copy))).take(room).collect();
+            for file in new {
+                busy.insert((file.msg_id, file.copy));
+                let (uploader, outgoing, folder) = (uploader.clone(), outgoing.clone(), media.known_folder());
+                running.spawn(async move { upload_one(&*uploader, file, &outgoing, folder).await });
+            }
+        }
+        let next = ingest.store().read(move |c| outgoing::next_waiting(c, now)).await.ok().flatten();
+        let wait = next.map_or(LONGEST, |at| Duration::from_millis(u64::try_from(at - now_ms()).unwrap_or(0)).min(LONGEST));
+        tokio::select! {
+            Some(ended) = running.join_next(), if !running.is_empty() => {
+                if let Ok(ended) = ended {
+                    busy.remove(&(ended.msg_id, ended.copy));
+                    note(&ingest, &status, ended).await;
+                } else {
+                    // A task that panicked: its registration went with it, and its file waits for
+                    // the next look.
+                    busy.retain(|(msg_id, copy)| control::is_running(&progress_id(*msg_id, *copy)));
+                }
+            }
+            changed = committed.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                sleep(AFTER_WRITES).await;
+            }
+            () = sleep(wait), if next.is_some() => {}
+            () = stopped(stop.clone()) => {
+                // The uploads stop within a buffer; the files stay for the next start.
+                control::stop_running(busy.iter().map(|(msg_id, copy)| progress_id(*msg_id, *copy)));
+                let _ = tokio::time::timeout(STOPPING, async { while running.join_next().await.is_some() {} }).await;
+                return;
+            }
+        }
+    }
+}
+
+/// One upload of one file.
+async fn upload_one(uploader: &dyn Uploader, file: Waiting, outgoing: &Path, folder: Option<PathBuf>) -> Finished {
+    let (msg_id, copy, file_len) = (file.msg_id, file.copy, file.file_len);
+    let ended = |outcome, guard| Finished { msg_id, copy, file_len, outcome, _guard: guard };
+    let id = progress_id(msg_id, copy);
+    // Running already (a look just after a panic): this one does nothing, and writes nothing.
+    let Some(guard) = control::begin(&id) else { return ended(Err(Failure::Shutdown), None) };
+    let watched = Arc::clone(guard.control());
+    let total = u64::try_from(file_len).unwrap_or(0);
+    watched.report(control::Phase::Preparing, 0, total, true);
+    let encrypted = outgoing.join(&file.enc_name);
+    let whole = std::fs::metadata(&encrypted).is_ok_and(|meta| i64::try_from(meta.len()).ok() == Some(file.enc_len));
+    if !whole {
+        match remake(&file, &encrypted, folder.as_deref(), &watched).await {
+            Ok(()) => upload_log(&format!("an encrypted file that was gone was made again ({} bytes)", file.enc_len)),
+            Err(failure) => return ended(Err(failure), Some(guard)),
+        }
+    }
+    let (Ok(media_key), Ok(file_sha256), Ok(file_enc_sha256)) =
+        (<[u8; 32]>::try_from(&file.media_key[..]), <[u8; 32]>::try_from(&file.file_sha256[..]), <[u8; 32]>::try_from(&file.file_enc_sha256[..]))
+    else {
+        return ended(Err(Failure::Refused), Some(guard));
+    };
+    let info = EncryptedMediaInfo { media_key, file_sha256, file_enc_sha256, file_length: total, streaming_sidecar: file.sidecar.clone() };
+    let enc_len = u64::try_from(file.enc_len).unwrap_or(0);
+    let outcome = uploader.upload(encrypted, enc_len, info, media_type(file.media_type), Arc::clone(&watched)).await;
+    ended(outcome, Some(guard))
+}
+
+/// Makes the encrypted file again from the copy in the media folder, with the stored key. The same
+/// key gives the same bytes; a copy that changed or is gone can't go: "Not sent".
+async fn remake(file: &Waiting, encrypted: &Path, folder: Option<&Path>, watched: &Arc<UploadControl>) -> Result<(), Failure> {
+    let Some(source) = folder.map(|folder| folder.join(&file.local_name)) else {
+        // The app hasn't named the media folder yet in this run: it does with its first file.
+        return Err(Failure::Network);
+    };
+    let Ok(key) = <[u8; 32]>::try_from(&file.media_key[..]) else { return Err(Failure::Refused) };
+    let (encrypted, media) = (encrypted.to_owned(), media_type(file.media_type));
+    let making = tokio::task::spawn_blocking(move || prepare(&source, None, &encrypted, media, Some(&key)));
+    match control::watch(watched, making, false).await {
+        Ended::Done(Ok(Ok(made))) if made.info.file_enc_sha256[..] == file.file_enc_sha256[..] => Ok(()),
+        Ended::Done(Ok(Ok(_))) => {
+            upload_log("the file in the media folder changed since it was sent; it can't go");
+            Err(Failure::Refused)
+        }
+        Ended::Done(_) => {
+            upload_log("the file in the media folder is gone; it can't go");
+            Err(Failure::Refused)
+        }
+        Ended::Stopped(stop) => Err(Failure::from_stop(stop)),
+    }
+}
+
+/// Writes down how an upload ended and tells the app.
+async fn note(ingest: &Ingest, status: &watch::Receiver<Status>, ended: Finished) {
+    let (msg_id, copy) = (ended.msg_id, ended.copy);
+    let id = progress_id(msg_id, copy);
+    let size = ended.file_len;
+    let up = connected(status);
+    let written = match ended.outcome {
+        Ok(done) => {
+            crate::events::push_upload_progress(&id, control::Phase::Uploaded.as_str(), size, size);
+            upload_log(&format!("a file of {size} bytes is on the media server"));
+            ingest.write(move |b| outgoing::uploaded(b, msg_id, copy, &done.url, &done.direct_path, done.key_at_s)).await
+        }
+        Err(failure) => {
+            crate::events::push_upload_progress(&id, control::Phase::Stopped.as_str(), 0, size);
+            upload_log(&format!("an upload of {size} bytes ended: {}", failure.describe()));
+            match failure {
+                Failure::Network | Failure::Stalled => ingest.write(move |b| outgoing::upload_failed(b, msg_id, copy, up)).await,
+                Failure::Refused => ingest.write(move |b| outgoing::stopped(b, msg_id, copy, REFUSED)).await,
+                Failure::Cancelled => ingest.write(move |b| outgoing::stopped(b, msg_id, copy, CANCELLED)).await,
+                Failure::Shutdown => Ok(()),
+            }
+        }
+    };
+    if written.is_err() {
+        upload_log("an upload's end couldn't be stored; it is tried again");
+    }
+}
+
+/// Deletes the encrypted files whose work is over. Read first: a write is a revision, which wakes
+/// the loops (REL-SEND-07).
+async fn finish(ingest: &Ingest, outgoing: &Path) {
+    let done = ingest.store().read(outgoing::finished).await.unwrap_or_default();
+    if done.is_empty() {
+        return;
+    }
+    for (_, _, name) in &done {
+        let _ = tokio::fs::remove_file(outgoing.join(name)).await;
+    }
+    let keys: Vec<(i64, i64)> = done.into_iter().map(|(msg_id, copy, _)| (msg_id, copy)).collect();
+    let _ = ingest.write(move |b| outgoing::forget(b, &keys)).await;
+}
+
+/// Once a run: deletes what the store doesn't name in the outgoing folder (a crash while a file was
+/// prepared). The folder is the core's own; nothing else is in it.
+async fn clean_folder(ingest: &Ingest, outgoing: &Path) {
+    let Ok(kept) = ingest.store().read(outgoing::kept_names).await else { return };
+    let kept: HashSet<String> = kept.into_iter().collect();
+    let Ok(mut entries) = tokio::fs::read_dir(outgoing).await else { return };
+    let mut removed = 0;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name();
+        if name.to_str().is_some_and(|name| kept.contains(name)) {
+            continue;
+        }
+        if tokio::fs::remove_file(entry.path()).await.is_ok() {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        upload_log(&format!("{removed} files left by an earlier run were deleted"));
+    }
+}
+
+fn upload_log(line: &str) {
+    crate::bridge_log(crate::BRIDGE_LOG_INFO, &format!("uploading: {line}"));
+}

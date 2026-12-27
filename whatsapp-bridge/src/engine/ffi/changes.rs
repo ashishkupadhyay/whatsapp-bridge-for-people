@@ -120,6 +120,18 @@ pub unsafe extern "C" fn pe_pin(engine: *mut c_void, id: i64, duration_s: i64, r
     unsafe { change("pe_pin", engine, id, request_id, move |b, _| changes::pin(b, id, duration_s), rows::done) }
 }
 
+/// Pins the whole album photo or video `id` is in, by its header as the phone does (joined-build test),
+/// as `pe_pin` pins one message.
+///
+/// SAFETY: see `engine` in `mod.rs`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_pin_album(engine: *mut c_void, id: i64, duration_s: i64, request_id: u64) -> c_int {
+    if duration_s < 0 {
+        return WA_ERR_INVALID_ARGUMENT;
+    }
+    unsafe { change("pe_pin_album", engine, id, request_id, move |b, _| changes::pin_album(b, id, duration_s), rows::done) }
+}
+
 /// Unpins message `id` for everyone.
 ///
 /// SAFETY: see `engine` in `mod.rs`.

@@ -187,6 +187,10 @@ pub(crate) fn server_ack(b: &mut Batch, ack: &ServerAck) -> Result<(), StoreErro
         &ack.id,
     )?;
     let Some(message) = message else {
+        // An album's header or an HD copy, which have no row of their own (D4b).
+        if crate::engine::outgoing::acked_without_message(b, chat, &ack.id)? {
+            return Ok(());
+        }
         // No message of the user's: a change's ack, a reaction's or a delete's (D2b).
         let error = ack.error.as_deref().map(|error| error.parse().unwrap_or(0));
         let ts_ms = ack.timestamp.map(|at| at.timestamp_millis());

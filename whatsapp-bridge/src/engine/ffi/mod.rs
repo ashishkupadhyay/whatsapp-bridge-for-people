@@ -9,6 +9,7 @@
 
 mod account;
 mod changes;
+mod media_sending;
 mod message_rows;
 mod messages;
 mod rows;
@@ -41,7 +42,10 @@ use std::time::Duration;
 // message (D2b): `pe_react`, `pe_edit`, `pe_delete`, `pe_undo_delete`, `pe_star`, `pe_pin`, `pe_unpin`,
 // the `engineRefused` event, a message's `pending`, and an opened chat's `pins`, `admin`, `canPin`
 // and `editLimitS` (`pins` in changes too). 13: `pe_message_info` (D3).
-pub const PE_ABI_VERSION: u32 = 13;
+// 14: sending files (D4b): `pe_send_media`, `pe_new_album`, `pe_cancel_upload`, `pe_media_limits`,
+// and a file's `uploading` in a message's `media`. 15: whole albums pinned (joined-build test):
+// `pe_pin_album`, and a pin's `album`.
+pub const PE_ABI_VERSION: u32 = 15;
 
 /// Chats or messages one page may ask for.
 const MAX_PAGE: c_int = 500;

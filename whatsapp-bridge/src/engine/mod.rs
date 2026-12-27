@@ -19,6 +19,9 @@ mod changes;
 #[cfg(test)]
 mod changes_tests;
 mod sends;
+pub(crate) mod outgoing;
+#[cfg(test)]
+mod outgoing_tests;
 #[cfg(test)]
 mod sends_tests;
 #[cfg(test)]

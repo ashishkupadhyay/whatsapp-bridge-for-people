@@ -266,6 +266,82 @@ async fn a_pin_from_the_phone_lasts_its_time_and_an_older_unpin_changes_nothing(
     let queued = "SELECT count(*) FROM outbox WHERE kind = 9 AND json_extract(CAST(payload AS TEXT), '$.durationS') = 0";
     assert_eq!(one(&ingest, queued).await, 1, "it goes as 0 seconds");}
 
+async fn pins_now(ingest: &Ingest, chat: i64) -> Vec<super::query::messages::Pinned> {
+    ingest.store().read(move |c| super::query::messages::pins(c, chat, super::ingest::now_ms())).await.expect("read")
+}
+
+/// The phone pins a whole album by its header, which the store keeps only by its ID (joined-build test:
+/// such pins showed nowhere). They show with the album's photos and videos; the user's own pin of a whole
+/// album is its header's too, made from one of its photos, and goes without waiting for the header.
+#[tokio::test]
+async fn a_whole_album_is_pinned_by_its_header() {
+    use whatsapp_rust::buffa::MessageField;
+    use whatsapp_rust::waproto::whatsapp as wa;
+    fn item(album: &str, video: bool) -> wa::Message {
+        let media = if video {
+            wa::Message { video_message: MessageField::some(wa::message::VideoMessage { direct_path: Some("/v/made-up".into()), ..Default::default() }), ..Default::default() }
+        } else {
+            wa::Message { image_message: MessageField::some(wa::message::ImageMessage { direct_path: Some("/i/made-up".into()), ..Default::default() }), ..Default::default() }
+        };
+        let association = wa::MessageAssociation {
+            association_type: Some(wa::message_association::AssociationType::MEDIA_ALBUM),
+            parent_message_key: MessageField::some(wa::MessageKey { id: Some(album.into()), from_me: Some(false), ..Default::default() }),
+            ..Default::default()
+        };
+        wa::Message {
+            associated_child_message: MessageField::some(wa::message::FutureProofMessage { message: MessageField::some(media) }),
+            message_context_info: MessageField::some(wa::MessageContextInfo { message_association: MessageField::some(association), ..Default::default() }),
+            ..Default::default()
+        }
+    }
+    fn pin(id: &str, at_ms: i64) -> wa::Message {
+        wa::Message {
+            pin_in_chat_message: MessageField::some(wa::message::PinInChatMessage {
+                key: MessageField::some(wa::MessageKey { id: Some(id.into()), from_me: Some(false), ..Default::default() }),
+                r#type: Some(wa::message::pin_in_chat_message::Type::PIN_FOR_ALL),
+                sender_timestamp_ms: Some(at_ms),
+                ..Default::default()
+            }),
+            // Always (0 seconds): the made-up times are long past, and a pin for a day would have ended.
+            message_context_info: MessageField::some(wa::MessageContextInfo { message_add_on_duration_in_secs: Some(0), ..Default::default() }),
+            ..Default::default()
+        }
+    }
+    let (_folder, ingest) = start("changes-pin-album").await;
+    play(&ingest, &[
+        message(BEN, BEN, "A1", 10, item("ALB1", false)),
+        message(BEN, BEN, "A2", 11, item("ALB1", true)),
+        message(BEN, BEN, "S1", 12, text("alone")),
+    ])
+    .await;
+    let id = |wa_id: &str| format!("SELECT msg_id FROM message WHERE wa_id = '{wa_id}'");
+    let (a1, a2, s1) = (number(&ingest, id("A1")).await, number(&ingest, id("A2")).await, number(&ingest, id("S1")).await);
+    let chat = one(&ingest, "SELECT chat_id FROM message WHERE wa_id = 'A1'").await;
+
+    // From the phone: the whole album, and a message this PC hasn't, which stays hidden.
+    play(&ingest, &[message(BEN, ME_PN, "X1", 20, pin("ALB1", 20_000)), message(BEN, ME_PN, "X2", 21, pin("NOTHERE", 21_000))]).await;
+    let shown = pins_now(&ingest, chat).await;
+    let grid = shown.first().expect("the album's pin");
+    assert_eq!(shown.len(), 1, "only the album");
+    assert_eq!(grid.message.row.kind, 0, "its header, kept by its ID");
+    assert_eq!(grid.album.iter().map(|item| (item.id, item.kind)).collect::<Vec<_>>(), [(a1, 2), (a2, 3)], "a photo and a video, oldest first");
+    let header = grid.message.row.id;
+
+    // One photo of it too: two pins, as on the phone.
+    assert!(ingest.write(move |b| changes::pin(b, a1, 604_800)).await.expect("stored"));
+    assert_eq!(pins_now(&ingest, chat).await.iter().map(|pin| (pin.message.row.id, pin.album.len())).collect::<Vec<_>>(), [(a1, 0), (header, 2)]);
+
+    // The user unpins the album, and pins it again from one of its photos: the header again.
+    assert!(ingest.write(move |b| changes::unpin(b, header)).await.expect("stored"));
+    assert_eq!(pins_now(&ingest, chat).await.len(), 1, "the photo's pin stays");
+    assert!(ingest.write(move |b| changes::pin_album(b, a2, 604_800)).await.expect("stored"));
+    assert_eq!(number(&ingest, format!("SELECT pinned FROM pin WHERE msg_id = {header}")).await, 1);
+    let now = super::ingest::now_ms();
+    let due = ingest.store().read(move |c| changes::due(c, now)).await.expect("read");
+    assert!(due.iter().any(|change| change.msg_id == header), "the header's changes go at once: WhatsApp has the album");
+    assert!(!ingest.write(move |b| changes::pin_album(b, s1, 604_800)).await.expect("stored"), "a message of no album");
+}
+
 #[tokio::test]
 async fn a_change_to_the_users_message_waits_for_it_and_one_to_a_failed_one_goes_back() {
     let (_folder, ingest) = start("changes-wait").await;

@@ -258,3 +258,41 @@ async fn a_message_whose_keep_isnt_known_stays_until_its_keep_comes() {
     at(&ingest, ENDS_MS + 86_400_001, move |b| received(b, &undone)).await;
     assert_eq!(gone(&ingest, "A1").await, 1, "the phone says it isn't kept");
 }
+
+/// A reply keeps the words it quotes after the quoted message disappears, as on the phone (joined-build
+/// test C1): the quote is the reply's own copy. Only its link to the message, and its small picture, go.
+#[tokio::test]
+async fn a_reply_keeps_its_quote_after_the_quoted_message_ends() {
+    let (_folder, ingest) = start("ending-quote").await;
+    let ending = with_timer(inbound(ANA, ANA, "A1", SENT_S, text("made up words")), 60);
+    let context = wa::ContextInfo {
+        stanza_id: Some("A1".into()),
+        participant: Some(ANA.into()),
+        quoted_message: MessageField::some(text("made up words")),
+        ..Default::default()
+    };
+    let reply = wa::Message {
+        extended_text_message: MessageField::some(wa::message::ExtendedTextMessage {
+            text: Some("a reply".into()),
+            context_info: MessageField::some(context),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let reply = inbound(ANA, ME_PN, "R1", SENT_S + 5, reply);
+    at(&ingest, ENDS_MS - 1, move |b| {
+        received(b, &ending)?;
+        received(b, &reply).map(drop)
+    })
+    .await;
+    let chat = one(&ingest, "SELECT chat_id FROM message WHERE wa_id = 'R1'").await;
+    async fn quote(ingest: &Ingest, chat: i64) -> Option<(Option<String>, bool)> {
+        let found = ingest.store().read(move |c| crate::engine::query::messages::by_key(c, chat, 0, "R1")).await.expect("read");
+        found.and_then(|message| message.quote).map(|quote| (quote.preview, quote.msg_id.is_some()))
+    }
+    assert_eq!(quote(&ingest, chat).await, Some((Some("made up words".to_owned()), true)), "before: the words and the link");
+
+    at(&ingest, ENDS_MS, |_| Ok(())).await;
+    assert_eq!(gone(&ingest, "A1").await, 1);
+    assert_eq!(quote(&ingest, chat).await, Some((Some("made up words".to_owned()), false)), "after: the words stay");
+}

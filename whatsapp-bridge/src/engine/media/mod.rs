@@ -29,7 +29,7 @@
 //! * Without a network, a download ends at once with `WA_ERR_NETWORK`: the app hears from Windows
 //!   within a second, while the connection itself notices only after a minute or more (C3a retest).
 
-mod files;
+pub(crate) mod files;
 pub(crate) mod pictures;
 pub(crate) mod preview;
 #[cfg(test)]
@@ -255,7 +255,13 @@ impl Downloads {
         }
     }
 
-    fn remember(&self, folder: &Path) {
+    /// The media folder, once the app has named it in this run (plan-09 D4b: a file the user sends is
+    /// copied there, and an upload makes its encrypted file again from it).
+    pub(crate) fn known_folder(&self) -> Option<PathBuf> {
+        self.folder.lock_or_recover().clone()
+    }
+
+    pub(crate) fn remember(&self, folder: &Path) {
         let mut known = self.folder.lock_or_recover();
         if known.is_none() {
             *known = Some(folder.to_owned());

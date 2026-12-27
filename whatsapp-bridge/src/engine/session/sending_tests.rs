@@ -12,6 +12,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 use whatsapp_rust::types::events::{Event, ServerAck};
+use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::{Jid, async_trait};
 
 /// Remembers each write: to whom, under which ID, with which timer.
@@ -24,6 +25,11 @@ struct Library {
 impl Writer for Library {
     async fn write_text(&self, to: &Jid, wa_id: &str, sent: &Sent<'_>) -> Result<(), NotWritten> {
         self.written.lock().expect("written").push((to.to_string(), wa_id.to_owned(), sent.expiry_s));
+        Ok(())
+    }
+
+    async fn write_message(&self, to: &Jid, wa_id: &str, expiry_s: u32, _message: wa::Message) -> Result<(), NotWritten> {
+        self.written.lock().expect("written").push((to.to_string(), wa_id.to_owned(), expiry_s));
         Ok(())
     }
 }

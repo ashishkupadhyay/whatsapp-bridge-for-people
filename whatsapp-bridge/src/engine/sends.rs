@@ -12,7 +12,7 @@ use super::batch::Batch;
 use super::query::messages::Place;
 use super::store::StoreError;
 use super::store::sql::{row, rows, sql};
-use diesel::sql_types::{BigInt, Nullable, Text};
+use diesel::sql_types::{BigInt, Binary, Nullable, Text};
 use diesel::sqlite::SqliteConnection;
 
 /// `outbox.kind` of a text message (1 and 2 are read and played receipts, `outbox.rs`).
@@ -59,7 +59,7 @@ pub(crate) fn writing_sql(c: &str) -> String {
     )
 }
 
-fn writing(c: &mut SqliteConnection, chat: i64) -> Result<Option<i64>, StoreError> {
+pub(crate) fn writing(c: &mut SqliteConnection, chat: i64) -> Result<Option<i64>, StoreError> {
     row!(c, BigInt, &format!("SELECT {} FROM chat AS c WHERE c.chat_id = ? AND c.deleted_ms = 0", writing_sql("c")), chat)
 }
 
@@ -164,18 +164,23 @@ pub(crate) fn send_text_with(
     Ok(Ok(id))
 }
 
-/// A text that is due to go, as the library sends it.
+/// A message that is due to go, as the library sends it: a text, a file's message once its file is
+/// on the media server, an album's header or an HD copy (D4b, `outgoing.rs`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Due {
     pub(crate) outbox_id: i64,
     pub(crate) chat_id: i64,
-    /// The message's row, for what it answers (`replies::quoted`).
+    /// The message's row, for what it answers (`replies::quoted`); an album's header has none (0).
     pub(crate) msg_id: i64,
     pub(crate) wa_id: String,
     /// Where it goes: the group's ID, or the person's, the LID first, as the read receipts go.
     pub(crate) to: String,
     pub(crate) group: bool,
     pub(crate) text: String,
+    /// `outbox.kind`: `TEXT`, or `outgoing::MEDIA`, `ALBUM` or `HD_COPY`.
+    pub(crate) kind: i64,
+    /// An album header's counts (`outgoing::album_counts`).
+    pub(crate) payload: Option<Vec<u8>>,
     /// The chat's disappearing timer, which goes with the message; 0 none.
     pub(crate) expiry_s: i64,
     /// Tries on an up connection that got no ack or an error.
@@ -187,26 +192,47 @@ pub(crate) struct Due {
     pub(crate) late_from_ms: i64,
 }
 
-/// The texts due now, in the order they were written. Those of a chat after one that isn't due
-/// wait too, so that order holds within a chat (REL-SEND-03).
+/// The messages due now, in the order they were written. Those of a chat after one that isn't due
+/// wait too, so that order holds within a chat (REL-SEND-03). A file whose upload isn't done doesn't
+/// hold its chat up, as on the phone: a text written after a large video goes first. An HD copy goes
+/// after its message's ack.
 pub(crate) fn due(c: &mut SqliteConnection, now_ms: i64) -> Result<Vec<Due>, StoreError> {
-    type Columns = (BigInt, BigInt, Text, BigInt, BigInt, BigInt, Nullable<BigInt>, Nullable<Text>, Nullable<Text>, BigInt, BigInt);
-    let found = rows::<Columns, (i64, i64, String, i64, i64, i64, Option<i64>, Option<String>, Option<String>, i64, i64)>(
+    use super::outgoing::{ALBUM, HD_COPY, MEDIA};
+    type Columns = (
+        (BigInt, BigInt, Text, BigInt, BigInt, BigInt, Nullable<BigInt>, Nullable<Text>),
+        (Nullable<Text>, BigInt, BigInt, BigInt, Nullable<Binary>, Nullable<BigInt>, Nullable<BigInt>),
+    );
+    type Found = (
+        (i64, i64, String, i64, i64, i64, Option<i64>, Option<String>),
+        (Option<String>, i64, i64, i64, Option<Vec<u8>>, Option<i64>, Option<i64>),
+    );
+    let found = rows::<Columns, Found>(
         c,
         "SELECT o.outbox_id, o.chat_id, o.wa_id, o.state, o.attempts, o.next_attempt_ms, m.msg_id,
-                coalesce(ch.jid, p.lid, p.pn), m.text, ch.kind, ch.ephemeral_expiry_s
+                coalesce(ch.jid, p.lid, p.pn), m.text, ch.kind, ch.ephemeral_expiry_s, o.kind, o.payload,
+                (SELECT u.uploaded_ms FROM upload AS u WHERE u.msg_id = m.msg_id AND u.wa_id = o.wa_id), m.ack
          FROM outbox AS o
          JOIN chat AS ch ON ch.chat_id = o.chat_id
          LEFT JOIN person AS p ON p.person_id = ch.person_id
-         LEFT JOIN message AS m ON m.chat_id = o.chat_id AND m.sender_key = 0 AND m.wa_id = o.wa_id
-         WHERE o.kind = ?
+         LEFT JOIN message AS m ON (m.chat_id = o.chat_id AND m.sender_key = 0 AND m.wa_id = o.wa_id)
+                                OR (o.kind = ? AND m.msg_id = o.msg_id)
+         WHERE o.kind IN (?, ?, ?, ?)
          ORDER BY o.outbox_id",
-        &[TEXT.into()],
+        &[HD_COPY.into(), TEXT.into(), MEDIA.into(), ALBUM.into(), HD_COPY.into()],
     )?;
     let mut waiting_chats = Vec::new();
     let mut due = Vec::new();
-    for (outbox_id, chat_id, wa_id, state, attempts, next_ms, message, to, text, kind, expiry_s) in found {
+    for ((outbox_id, chat_id, wa_id, state, attempts, next_ms, message, to), (text, chat_kind, expiry_s, kind, payload, uploaded, ack)) in found {
         if waiting_chats.contains(&chat_id) {
+            continue;
+        }
+        // A file still uploading, or an HD copy before its message's ack: not due, and its chat goes on.
+        let files_wait = match kind {
+            MEDIA => uploaded.unwrap_or(0) <= 0,
+            HD_COPY => uploaded.unwrap_or(0) <= 0 || ack.unwrap_or(0) <= 0,
+            _ => false,
+        };
+        if files_wait && state != WRITTEN {
             continue;
         }
         // No wait is longer than `LONGEST_WAIT_MS`. One that ends later began before the clock was
@@ -218,15 +244,33 @@ pub(crate) fn due(c: &mut SqliteConnection, now_ms: i64) -> Result<Vec<Due>, Sto
         // The message went (deleted for the user): `drop_unsendable` takes it. A chat without an
         // address goes with an empty one, which counts as a failed try and ends "Not sent": skipped
         // here, it would stay due and keep the loop awake.
-        let (Some(msg_id), Some(text)) = (message, text) else { continue };
+        let (msg_id, text) = match (kind, message, text) {
+            (TEXT, Some(msg_id), Some(text)) => (msg_id, text),
+            (MEDIA | HD_COPY, Some(msg_id), _) => (msg_id, String::new()),
+            (ALBUM, _, _) => (0, String::new()),
+            _ => continue,
+        };
         let to = to.unwrap_or_default();
-        due.push(Due { outbox_id, chat_id, msg_id, wa_id, to, group: kind == 1, text, expiry_s, attempts, unanswered: state == WRITTEN, late_from_ms: next_ms });
+        due.push(Due {
+            outbox_id,
+            chat_id,
+            msg_id,
+            wa_id,
+            to,
+            group: chat_kind == 1,
+            text,
+            kind,
+            payload,
+            expiry_s,
+            attempts,
+            unanswered: state == WRITTEN,
+            late_from_ms: next_ms,
+        });
         // One at a time per chat: the next goes after this one was written.
         waiting_chats.push(chat_id);
     }
     Ok(due)
 }
-
 /// Outbox rows whose message is gone, deleted by the user before it went, or has no text: nothing
 /// to send.
 const UNSENDABLE: &str = "kind = ? AND NOT EXISTS (
@@ -292,7 +336,17 @@ pub(crate) fn not_written(b: &mut Batch, outbox_id: i64, connected: bool) -> Res
 /// The connection went: what waited for an ack is written again on the next one, under its ID,
 /// and the wait so far doesn't count (the coordinator's note of 26 Dec).
 pub(crate) fn connection_lost(b: &mut Batch) -> Result<(), StoreError> {
-    sql!(b.c, "UPDATE outbox SET state = ?, next_attempt_ms = 0 WHERE kind = ? AND state = ?", WAITING, TEXT, WRITTEN)?;
+    use super::outgoing::{ALBUM, HD_COPY, MEDIA};
+    sql!(
+        b.c,
+        "UPDATE outbox SET state = ?, next_attempt_ms = 0 WHERE kind IN (?, ?, ?, ?) AND state = ?",
+        WAITING,
+        TEXT,
+        MEDIA,
+        ALBUM,
+        HD_COPY,
+        WRITTEN,
+    )?;
     Ok(())
 }
 
@@ -323,7 +377,7 @@ fn failed(b: &mut Batch, chat: i64, wa_id: &str, code: i64) -> Result<(), StoreE
 /// WhatsApp's ack for one of the user's messages in `chat`: it leaves the outbox. `refused`:
 /// `receipts::server_ack` marked it "Not sent".
 pub(crate) fn acked(b: &mut Batch, chat: i64, wa_id: &str, refused: bool) -> Result<(), StoreError> {
-    let gone = sql!(b.c, "DELETE FROM outbox WHERE kind = ? AND chat_id = ? AND wa_id = ?", TEXT, chat, wa_id)?;
+    let gone = sql!(b.c, "DELETE FROM outbox WHERE kind IN (?, ?) AND chat_id = ? AND wa_id = ?", TEXT, super::outgoing::MEDIA, chat, wa_id)?;
     if gone > 0 {
         b.count(if refused { "sends_refused" } else { "sends_acked" });
     }
@@ -342,7 +396,8 @@ pub(crate) fn try_again(b: &mut Batch, msg_id: i64) -> Result<bool, StoreError> 
         b.rev,
         msg_id,
     )?;
-    let Some((chat, wa_id)) = found else { return Ok(false) };
+    // A file's message goes again with its file (D4b).
+    let Some((chat, wa_id)) = found else { return super::outgoing::try_again(b, msg_id) };
     sql!(
         b.c,
         "INSERT OR IGNORE INTO outbox (wa_id, chat_id, kind, payload, created_ms) VALUES (?, ?, ?, ?, ?)",
@@ -371,7 +426,10 @@ pub(crate) fn delete_unsent(b: &mut Batch, msg_id: i64) -> Result<bool, StoreErr
         msg_id,
     )?;
     let Some((chat, wa_id)) = found else { return Ok(false) };
-    sql!(b.c, "DELETE FROM outbox WHERE kind = ? AND chat_id = ? AND wa_id = ?", TEXT, chat, &wa_id)?;
+    sql!(b.c, "DELETE FROM outbox WHERE kind IN (?, ?) AND chat_id = ? AND wa_id = ?", TEXT, super::outgoing::MEDIA, chat, &wa_id)?;
+    // A file's message: its file leaves the media folder, its encrypted copy the outgoing folder
+    // (`session::uploading`).
+    super::ingest::messages::clear_if_deleted(b, msg_id)?;
     b.touch(chat);
     b.count("unsent_deleted");
     Ok(true)
@@ -381,8 +439,18 @@ pub(crate) fn delete_unsent(b: &mut Batch, msg_id: i64) -> Result<bool, StoreErr
 /// waits behind an earlier one of its chat isn't counted: that one's ack or wait wakes the loop, and
 /// counted, it would make the wait 0 again and again until then.
 pub(crate) fn next_due(c: &mut SqliteConnection, now_ms: i64) -> Result<Option<i64>, StoreError> {
-    row!(c, Nullable<BigInt>, "SELECT min(next_attempt_ms) FROM outbox WHERE kind = ? AND next_attempt_ms > ?", TEXT, now_ms)
-        .map(Option::flatten)
+    use super::outgoing::{ALBUM, HD_COPY, MEDIA};
+    row!(
+        c,
+        Nullable<BigInt>,
+        "SELECT min(next_attempt_ms) FROM outbox WHERE kind IN (?, ?, ?, ?) AND next_attempt_ms > ?",
+        TEXT,
+        MEDIA,
+        ALBUM,
+        HD_COPY,
+        now_ms,
+    )
+    .map(Option::flatten)
 }
 
 /// What the user left in a chat's message box: the text, and the message the reply bar answers.

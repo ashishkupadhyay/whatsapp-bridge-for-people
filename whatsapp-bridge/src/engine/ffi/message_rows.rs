@@ -38,6 +38,7 @@ fn media(media: &Media) -> Value {
         "durationMs": media.duration_ms,
         "waveform": media.waveform.as_deref().map(|bytes| STANDARD.encode(bytes)),
         "localPath": media.local_path,
+        "uploading": media.uploading,
     })
 }
 
@@ -108,12 +109,23 @@ fn message(message: &Message, named: &Named) -> Value {
     })
 }
 
-/// A pin, for the bar under the chat's header (D2b): what the message is, enough for one line.
+/// A pin, for the bar under the chat's header (D2b): what the message is, enough for one line. A whole
+/// album's pin is its header's row, with its photos and videos; its time is the first one's, where the
+/// list goes.
 fn pinned(pin: &Pinned) -> Value {
     let row = &pin.message.row;
+    let album = pin.album.first().map(|first| {
+        let videos = pin.album.iter().filter(|item| item.kind == 3).count();
+        (first.ts_ms, json!({
+            "photos": pin.album.len() - videos,
+            "videos": videos,
+            "items": pin.album.iter().map(|item| item.id).collect::<Vec<_>>(),
+        }))
+    });
     json!({
         "id": row.id,
-        "tsMs": row.ts_ms,
+        "tsMs": album.as_ref().map_or(row.ts_ms, |(ts_ms, _)| *ts_ms),
+        "album": album.map(|(_, album)| album),
         "kind": row.kind,
         "text": row.text,
         "caption": row.caption,

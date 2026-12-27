@@ -10,6 +10,7 @@
 use super::status::{Phase, Status};
 use crate::engine::ingest::{Ingest, now_ms, stopped};
 use crate::engine::links::{self, Link};
+use crate::engine::outgoing;
 use crate::engine::replies::{self, Quoted};
 use crate::engine::sends::{self, Due};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,6 +42,10 @@ pub(super) trait Writer: Send + Sync {
     /// Writes text `text` to `to` under the ID `wa_id`, with the chat's disappearing timer, answering
     /// `quoted` if it is a reply, with the preview of a link in it (D2).
     async fn write_text(&self, to: &Jid, wa_id: &str, sent: &Sent<'_>) -> Result<(), NotWritten>;
+
+    /// Writes `message`, built already (a file's, an album's header, an HD copy; D4b), to `to` under
+    /// the ID `wa_id`, with the chat's disappearing timer.
+    async fn write_message(&self, to: &Jid, wa_id: &str, expiry_s: u32, message: wa::Message) -> Result<(), NotWritten>;
 }
 
 pub(super) struct NotWritten;
@@ -65,6 +70,17 @@ impl Writer for Client {
             None => None,
         };
         let message = message_with(sent, uploaded.as_ref());
+        match timeout(WRITE_TIMEOUT, self.send_message_with_options(to.clone(), message, options)).await {
+            Ok(Ok(_)) => Ok(()),
+            _ => Err(NotWritten),
+        }
+    }
+
+    async fn write_message(&self, to: &Jid, wa_id: &str, expiry_s: u32, message: wa::Message) -> Result<(), NotWritten> {
+        let mut options = SendOptions::default().with_message_id(wa_id);
+        if expiry_s > 0 {
+            options = options.with_ephemeral_expiration(expiry_s);
+        }
         match timeout(WRITE_TIMEOUT, self.send_message_with_options(to.clone(), message, options)).await {
             Ok(Ok(_)) => Ok(()),
             _ => Err(NotWritten),
@@ -253,16 +269,26 @@ async fn send(ingest: &Ingest, writer: &impl Writer, status: &watch::Receiver<St
     };
     let expiry_s = u32::try_from(text.expiry_s).unwrap_or(0);
     let msg_id = text.msg_id;
-    let quoted = ingest.store().read(move |c| replies::quoted(c, msg_id)).await.ok().flatten();
-    let mut link = ingest.store().read(move |c| links::of(c, msg_id)).await.ok().flatten();
-    if let Some(link) = link.as_mut() {
-        link.picture = ingest.link_picture(msg_id);
-    }
-    let sent = Sent { text: &text.text, expiry_s, quoted: quoted.as_ref(), link: link.as_ref() };
-    let wrote = writer.write_text(&to, &text.wa_id, &sent).await.is_ok();
-    if wrote {
-        ingest.drop_link_picture(msg_id);
-    }
+    let wrote = match text.kind {
+        sends::TEXT => {
+            let quoted = ingest.store().read(move |c| replies::quoted(c, msg_id)).await.ok().flatten();
+            let mut link = ingest.store().read(move |c| links::of(c, msg_id)).await.ok().flatten();
+            if let Some(link) = link.as_mut() {
+                link.picture = ingest.link_picture(msg_id);
+            }
+            let sent = Sent { text: &text.text, expiry_s, quoted: quoted.as_ref(), link: link.as_ref() };
+            let wrote = writer.write_text(&to, &text.wa_id, &sent).await.is_ok();
+            if wrote {
+                ingest.drop_link_picture(msg_id);
+            }
+            wrote
+        }
+        kind => match built(ingest, text, kind).await {
+            Some(message) => writer.write_message(&to, &text.wa_id, expiry_s, message).await.is_ok(),
+            // Its file is gone from the store meanwhile (deleted): `outgoing::forget` drops the row.
+            None => return true,
+        },
+    };
     let up = connected(status);
     let kind = if text.group { "group" } else { "chat of two" };
     // A try that waited for its ack on an up connection counts; one the PC slept through doesn't.
@@ -277,6 +303,29 @@ async fn send(ingest: &Ingest, writer: &impl Writer, status: &watch::Receiver<St
     }
     let noted = ingest.write(move |b| if wrote { sends::written(b, id, counts) } else { sends::not_written(b, id, up) }).await;
     noted.is_ok()
+}
+
+/// A file's message, an album's header or an HD copy, as it goes (D4b, `sending_media.rs`).
+async fn built(ingest: &Ingest, due: &Due, kind: i64) -> Option<wa::Message> {
+    use super::sending_media::{album_header, hd_copy_of, message_of};
+    let (msg_id, to) = (due.msg_id, due.to.clone());
+    match kind {
+        outgoing::ALBUM => {
+            let (images, videos) = outgoing::album_counts(due.payload.as_deref());
+            Some(album_header(images, videos))
+        }
+        outgoing::MEDIA => {
+            let ready = ingest.store().read(move |c| outgoing::ready(c, msg_id, 0)).await.ok().flatten()?;
+            let quoted = ingest.store().read(move |c| replies::quoted(c, msg_id)).await.ok().flatten();
+            Some(message_of(&ready, quoted.as_ref(), &to))
+        }
+        outgoing::HD_COPY => {
+            let ready = ingest.store().read(move |c| outgoing::ready(c, msg_id, 1)).await.ok().flatten()?;
+            let parent = ingest.store().read(move |c| outgoing::wa_id_of(c, msg_id)).await.ok().flatten()?;
+            Some(hd_copy_of(&ready, &to, &parent))
+        }
+        _ => None,
+    }
 }
 
 /// One line per try in the app's log, with counts and kinds only (SEC-LOG-01).

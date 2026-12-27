@@ -736,6 +736,14 @@ impl MediaLimits {
         }
     }
 
+    /// Whether a file of `len` bytes is over WhatsApp's limit for good: over the server's own, or over
+    /// the document limit while only a fallback stands in (the new core's sends, plan-09 D4b; the server
+    /// has the last word on the rest).
+    #[cfg(feature = "engine")]
+    pub(crate) fn refuses(&self, media_type: MediaType, len: u64) -> bool {
+        len > self.for_type(media_type) && (self.is_from_server(media_type) || len > MAX_UPLOAD_BYTES)
+    }
+
     /// Whether the limit for `media_type` is WhatsApp's own. The document limit is fixed.
     fn is_from_server(&self, media_type: MediaType) -> bool {
         match media_type {

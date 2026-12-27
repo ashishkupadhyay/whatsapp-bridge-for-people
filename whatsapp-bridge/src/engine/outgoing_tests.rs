@@ -1,0 +1,241 @@
+//! A file's message waits for its upload and then goes as a text does; Cancel, "Try again", "Delete",
+//! albums and HD copies keep the order WhatsApp expects. Made-up data only (SEC-REL-03). Sending marks
+//! the chat read, so the outbox has read receipts too: these count files' rows only.
+
+use super::ingest::Ingest;
+use super::ingest::tests::{BEN, event, jid, message, one, play, start, text, time};
+use super::outbox_tests::chat_and_places;
+use super::outgoing::{self, Prepared};
+use super::sends;
+use whatsapp_rust::types::events::{Event, ServerAck};
+
+/// A made-up photo, as `session::uploading::prepare` would make it.
+pub(super) fn photo(enc_name: &str) -> Prepared {
+    Prepared {
+        kind: outgoing::IMAGE,
+        media_type: 0,
+        mime: "image/jpeg".into(),
+        caption: Some("made up".into()),
+        width: Some(1600),
+        height: Some(900),
+        thumbnail: Some(vec![0xFF, 0xD8, 0xFF, 0xE0]),
+        file_len: 1000,
+        enc_len: 1018,
+        media_key: vec![1; 32],
+        file_sha256: vec![2; 32],
+        file_enc_sha256: vec![3; 32],
+        extension: "jpg".into(),
+        enc_name: enc_name.into(),
+        ..Default::default()
+    }
+}
+
+async fn ben(ingest: &Ingest) -> i64 {
+    play(ingest, &[message(BEN, BEN, "B1", 10, text("hi"))]).await;
+    chat_and_places(ingest, BEN).await.0
+}
+
+async fn send_photo(ingest: &Ingest, chat: i64, wa_id: &'static str, album: Option<&'static str>) -> i64 {
+    let file = photo(&format!("{wa_id}.enc"));
+    ingest.write(move |b| outgoing::send_media(b, chat, wa_id, &file, None, album, |_| Ok(()))).await.expect("stored").expect("sent")
+}
+
+async fn due(ingest: &Ingest) -> Vec<String> {
+    let now = super::ingest::now_ms();
+    let due = ingest.store().read(move |c| sends::due(c, now)).await.expect("due");
+    due.into_iter().map(|due| due.wa_id).collect()
+}
+
+async fn uploaded(ingest: &Ingest, id: i64) {
+    ingest.write(move |b| outgoing::uploaded(b, id, 0, "https://example.com/made-up", "/made/up", 1_800_000_000)).await.expect("uploaded");
+}
+
+async fn ack(ingest: &Ingest, id: &str) {
+    let ack = ServerAck::builder().id(id.to_owned()).class("message".into()).from(jid(BEN)).timestamp(time(1_800_000_100));
+    play(ingest, &[event(Event::ServerAck(ack.build()))]).await;
+}
+
+#[tokio::test]
+async fn a_files_message_is_stored_with_its_file_and_goes_once_the_server_has_it() {
+    let (_folder, ingest) = start("outgoing-stored").await;
+    let chat = ben(&ingest).await;
+    let id = send_photo(&ingest, chat, "3EB0F1", None).await;
+    assert_eq!(one(&ingest, "SELECT count(*) FROM message WHERE wa_id = '3EB0F1' AND kind = 2 AND caption = 'made up' AND ack = 0").await, 1);
+    assert_eq!(one(&ingest, "SELECT count(*) FROM media WHERE state = 2 AND width = 1600 AND local_path LIKE '%.jpg' AND size = 1000").await, 1);
+    assert_eq!(one(&ingest, "SELECT count(*) FROM thumbnail").await, 1);
+    assert_eq!(one(&ingest, "SELECT count(*) FROM outbox WHERE kind = 11").await, 1);
+    assert!(due(&ingest).await.is_empty(), "not due before the upload");
+    let now = super::ingest::now_ms();
+    let waiting = ingest.store().read(move |c| outgoing::waiting(c, now)).await.expect("waiting");
+    assert_eq!(waiting.iter().map(|file| (file.msg_id, file.enc_len)).collect::<Vec<_>>(), [(id, 1018)]);
+
+    uploaded(&ingest, id).await;
+    assert_eq!(due(&ingest).await, ["3EB0F1"], "due once on the server");
+    let ready = ingest.store().read(move |c| outgoing::ready(c, id, 0)).await.expect("read").expect("ready");
+    assert_eq!((ready.upload.direct_path.as_str(), ready.width, ready.caption.as_deref()), ("/made/up", Some(1600), Some("made up")));
+    let now = super::ingest::now_ms();
+    assert!(ingest.store().read(move |c| outgoing::waiting(c, now)).await.expect("waiting").is_empty(), "uploaded once");
+
+    ack(&ingest, "3EB0F1").await;
+    assert_eq!(one(&ingest, "SELECT count(*) FROM outbox WHERE kind >= 11").await, 0, "acked: it left the outbox");
+    let finished = ingest.store().read(outgoing::finished).await.expect("finished");
+    assert_eq!(finished, [(id, 0, "3EB0F1.enc".to_owned())], "its encrypted file can go");
+    ingest.write(move |b| outgoing::forget(b, &[(id, 0)])).await.expect("forget");
+    assert_eq!(one(&ingest, "SELECT count(*) FROM upload").await, 0);
+    assert_eq!(one(&ingest, "SELECT count(*) FROM media WHERE direct_path = '/made/up'").await, 1, "the file stays with its message");
+}
+
+#[tokio::test]
+async fn a_text_written_after_a_file_still_uploading_goes_first() {
+    let (_folder, ingest) = start("outgoing-order").await;
+    let chat = ben(&ingest).await;
+    let id = send_photo(&ingest, chat, "3EB0F2", None).await;
+    ingest.write(move |b| sends::send_text(b, chat, "3EB0T2", "made up", None)).await.expect("stored").expect("sent");
+    assert_eq!(due(&ingest).await, ["3EB0T2"], "the text doesn't wait for the upload");
+    uploaded(&ingest, id).await;
+    assert_eq!(due(&ingest).await, ["3EB0F2"], "then the file's message, one at a time per chat");
+}
+
+#[tokio::test]
+async fn cancel_leaves_not_sent_and_try_again_puts_it_back() {
+    let (_folder, ingest) = start("outgoing-cancel").await;
+    let chat = ben(&ingest).await;
+    let id = send_photo(&ingest, chat, "3EB0F3", None).await;
+    assert!(ingest.write(move |b| outgoing::cancel(b, id)).await.expect("cancel"), "a waiting upload stops");
+    assert_eq!(one(&ingest, "SELECT count(*) FROM message WHERE wa_id = '3EB0F3' AND send_error = -1").await, 1, "Not sent");
+    assert_eq!(one(&ingest, "SELECT count(*) FROM outbox WHERE kind >= 11").await, 0);
+    assert!(!ingest.write(move |b| outgoing::cancel(b, id)).await.expect("cancel"), "nothing more to stop");
+
+    assert!(ingest.write(move |b| sends::try_again(b, id)).await.expect("again"), "Try again");
+    assert_eq!(one(&ingest, "SELECT count(*) FROM message WHERE wa_id = '3EB0F3' AND send_error IS NULL").await, 1);
+    assert_eq!(one(&ingest, "SELECT count(*) FROM upload WHERE stopped = 0 AND uploaded_ms = 0").await, 1, "it uploads again");
+    assert_eq!(one(&ingest, "SELECT count(*) FROM outbox WHERE kind = 11").await, 1);
+
+    // The server had it lately: "Try again" writes the message without a new upload.
+    uploaded(&ingest, id).await;
+    ingest.write(move |b| outgoing::stopped(b, id, 0, outgoing::REFUSED)).await.expect("refused");
+    assert!(ingest.write(move |b| sends::try_again(b, id)).await.expect("again"));
+    assert_eq!(due(&ingest).await, ["3EB0F3"], "due at once");
+}
+
+#[tokio::test]
+async fn deleting_a_file_that_wasnt_sent_takes_its_files_away() {
+    let (_folder, ingest) = start("outgoing-delete").await;
+    let chat = ben(&ingest).await;
+    let id = send_photo(&ingest, chat, "3EB0F4", None).await;
+    ingest.write(move |b| outgoing::stopped(b, id, 0, outgoing::REFUSED)).await.expect("refused");
+    assert!(ingest.write(move |b| sends::delete_unsent(b, id)).await.expect("delete"));
+    assert_eq!(one(&ingest, "SELECT count(*) FROM media").await, 0);
+    assert_eq!(one(&ingest, "SELECT count(*) FROM left_file WHERE name LIKE '%.jpg'").await, 1, "its copy leaves the media folder");
+    let finished = ingest.store().read(outgoing::finished).await.expect("finished");
+    assert_eq!(finished.len(), 1, "and its encrypted file the outgoing folder");
+}
+
+#[tokio::test]
+async fn failed_uploads_on_an_up_connection_wait_longer_and_end_not_sent() {
+    let (_folder, ingest) = start("outgoing-failed").await;
+    let chat = ben(&ingest).await;
+    let id = send_photo(&ingest, chat, "3EB0F5", None).await;
+    ingest.write(move |b| outgoing::upload_failed(b, id, 0, false)).await.expect("offline");
+    assert_eq!(one(&ingest, "SELECT tries FROM upload").await, 0, "offline: uncounted");
+    ingest.write(move |b| outgoing::upload_failed(b, id, 0, true)).await.expect("failed");
+    assert_eq!(one(&ingest, "SELECT tries FROM upload").await, 1);
+    let now = super::ingest::now_ms();
+    assert!(ingest.store().read(move |c| outgoing::waiting(c, now)).await.expect("waiting").is_empty(), "it waits");
+    assert!(ingest.store().read(move |c| outgoing::next_waiting(c, now)).await.expect("next").is_some());
+    for _ in 1..sends::MOST_TRIES {
+        ingest.write(move |b| outgoing::upload_failed(b, id, 0, true)).await.expect("failed");
+    }
+    assert_eq!(one(&ingest, "SELECT count(*) FROM message WHERE send_error = -1").await, 1, "Not sent in the end");
+}
+
+#[tokio::test]
+async fn an_albums_header_goes_first_and_its_items_after_its_ack() {
+    let (_folder, ingest) = start("outgoing-album").await;
+    let chat = ben(&ingest).await;
+    ingest.write(move |b| outgoing::new_album(b, chat, "3EB0AL", 2, 0)).await.expect("stored").expect("album");
+    let one_id = send_photo(&ingest, chat, "3EB0AL1", Some("3EB0AL")).await;
+    let two_id = send_photo(&ingest, chat, "3EB0AL2", Some("3EB0AL")).await;
+    uploaded(&ingest, one_id).await;
+    uploaded(&ingest, two_id).await;
+    let now = super::ingest::now_ms();
+    let first = ingest.store().read(move |c| sends::due(c, now)).await.expect("due");
+    assert_eq!(first.iter().map(|due| (due.wa_id.as_str(), due.kind)).collect::<Vec<_>>(), [("3EB0AL", outgoing::ALBUM)]);
+    assert_eq!(outgoing::album_counts(first[0].payload.as_deref()), (2, 0));
+    let header = first[0].outbox_id;
+    ingest.write(move |b| sends::written(b, header, false)).await.expect("written");
+    assert!(due(&ingest).await.is_empty(), "the items wait for the header's ack");
+    ack(&ingest, "3EB0AL").await;
+    assert_eq!(due(&ingest).await, ["3EB0AL1"]);
+    let ready = ingest.store().read(move |c| outgoing::ready(c, one_id, 0)).await.expect("read").expect("ready");
+    assert_eq!(ready.album.as_deref(), Some("3EB0AL"), "each item names its header");
+}
+
+#[test]
+fn an_albums_counts_are_bounded() {
+    assert_eq!(outgoing::album_counts(Some(br#"{"images":3,"videos":1}"#)), (3, 1));
+    assert_eq!(outgoing::album_counts(Some(br#"{"images":999}"#)), (outgoing::MOST_IN_ALBUM, 0));
+    assert_eq!(outgoing::album_counts(None), (0, 0));
+}
+
+#[tokio::test]
+async fn an_hd_copy_goes_after_its_photos_ack_and_its_file_stays_until_it_went() {
+    let (_folder, ingest) = start("outgoing-hd").await;
+    let chat = ben(&ingest).await;
+    let mut file = photo("3EB0F9.enc");
+    file.hd = Some(outgoing::HdCopy {
+        wa_id: "3EB0F9H".into(),
+        enc_name: "3EB0F9H.enc".into(),
+        file_len: 9000,
+        enc_len: 9018,
+        media_key: vec![4; 32],
+        file_sha256: vec![5; 32],
+        file_enc_sha256: vec![6; 32],
+        sidecar: None,
+        width: 4000,
+        height: 2250,
+    });
+    let id = ingest.write(move |b| outgoing::send_media(b, chat, "3EB0F9", &file, None, None, |_| Ok(()))).await.expect("stored").expect("sent");
+    assert_eq!(one(&ingest, "SELECT count(*) FROM outbox WHERE kind = 13 AND wa_id = '3EB0F9H'").await, 1);
+    let now = super::ingest::now_ms();
+    let waiting = ingest.store().read(move |c| outgoing::waiting(c, now)).await.expect("waiting");
+    assert_eq!(waiting.iter().map(|file| (file.copy, file.local_name.is_empty())).collect::<Vec<_>>(), [(0, false), (1, true)], "both upload; the HD copy keeps no copy here");
+
+    uploaded(&ingest, id).await;
+    ingest.write(move |b| outgoing::uploaded(b, id, 1, "https://example.com/made-up-hd", "/made/up/hd", 1_800_000_000)).await.expect("uploaded");
+    assert_eq!(due(&ingest).await, ["3EB0F9"], "the photo first; its HD copy waits for its ack");
+    ack(&ingest, "3EB0F9").await;
+    assert_eq!(due(&ingest).await, ["3EB0F9H"], "then the HD copy");
+    let ready = ingest.store().read(move |c| outgoing::ready(c, id, 1)).await.expect("read").expect("ready");
+    assert_eq!((ready.width, ready.height, ready.upload.file_len), (Some(4000), Some(2250), 9000), "with its own sides");
+    let finished = ingest.store().read(outgoing::finished).await.expect("finished");
+    assert_eq!(finished, [(id, 0, "3EB0F9.enc".to_owned())], "the HD copy's file stays until it went");
+
+    ack(&ingest, "3EB0F9H").await;
+    assert_eq!(one(&ingest, "SELECT count(*) FROM media WHERE hd = 1").await, 1, "the photo shows HD");
+    let finished = ingest.store().read(outgoing::finished).await.expect("finished");
+    assert_eq!(finished.len(), 2, "both files can go");
+}
+
+#[tokio::test]
+async fn cancel_on_a_photo_holds_its_hd_copy_back() {
+    let (_folder, ingest) = start("outgoing-hd-cancel").await;
+    let chat = ben(&ingest).await;
+    let mut file = photo("3EB0FA.enc");
+    file.hd = Some(outgoing::HdCopy { wa_id: "3EB0FAH".into(), enc_name: "3EB0FAH.enc".into(), file_len: 9, enc_len: 27, width: 4, height: 3, ..Default::default() });
+    let id = ingest.write(move |b| outgoing::send_media(b, chat, "3EB0FA", &file, None, None, |_| Ok(()))).await.expect("stored").expect("sent");
+    assert!(ingest.write(move |b| outgoing::cancel(b, id)).await.expect("cancel"));
+    let now = super::ingest::now_ms();
+    assert!(ingest.store().read(move |c| outgoing::waiting(c, now)).await.expect("waiting").is_empty(), "its HD copy doesn't upload alone");
+}
+#[tokio::test]
+async fn a_videos_hd_copy_keeps_its_own_sidecar_and_sides() {
+    let (_folder, ingest) = start("outgoing-hd-video").await;
+    let chat = ben(&ingest).await;
+    let mut file = Prepared { kind: outgoing::VIDEO, media_type: 1, mime: "video/mp4".into(), width: Some(1280), height: Some(720), duration_ms: Some(4200), sidecar: Some(vec![7; 10]), ..photo("3EB0FB.enc") };
+    file.hd = Some(outgoing::HdCopy { wa_id: "3EB0FBH".into(), enc_name: "3EB0FBH.enc".into(), file_len: 9, enc_len: 27, sidecar: Some(vec![8; 20]), width: 1920, height: 1080, ..Default::default() });
+    let id = ingest.write(move |b| outgoing::send_media(b, chat, "3EB0FB", &file, None, None, |_| Ok(()))).await.expect("stored").expect("sent");
+    ingest.write(move |b| outgoing::uploaded(b, id, 1, "https://example.com/made-up-hd", "/made/up/hd", 1_800_000_000)).await.expect("uploaded");
+    let ready = ingest.store().read(move |c| outgoing::ready(c, id, 1)).await.expect("read").expect("ready");
+    assert_eq!((ready.upload.sidecar.map(|s| s.len()), ready.width, ready.height, ready.duration_ms), (Some(20), Some(1920), Some(1080), Some(4200)));
+}

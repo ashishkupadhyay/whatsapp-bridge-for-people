@@ -169,7 +169,7 @@ pub(crate) fn name(id: i64, file: &Wanted) -> String {
     format!("{id}.{}", extension(file.kind, file.mime.as_deref(), file.file_name.as_deref()))
 }
 
-fn extension(kind: i64, mime: Option<&str>, file_name: Option<&str>) -> String {
+pub(crate) fn extension(kind: i64, mime: Option<&str>, file_name: Option<&str>) -> String {
     let mime = mime.unwrap_or_default().split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
     let known = match (kind, mime.as_str()) {
         (9, _) => "webp",

@@ -123,6 +123,9 @@ pub(crate) struct Media {
     pub(crate) duration_ms: Option<i64>,
     pub(crate) waveform: Option<Vec<u8>>,
     pub(crate) local_path: Option<String>,
+    /// A file the user sends that isn't on the media server yet, nor stopped (D4b): the bubble shows
+    /// the ring with Cancel (UX-CHAT-32).
+    pub(crate) uploading: bool,
 }
 type MediaColumns = (
     BigInt,
@@ -135,6 +138,7 @@ type MediaColumns = (
     Nullable<BigInt>,
     Nullable<Binary>,
     Nullable<Text>,
+    Bool,
 );
 
 #[derive(Clone, PartialEq, Eq, Queryable)]
@@ -191,6 +195,11 @@ pub(crate) fn shown_time(m: &str) -> String {
 }
 
 fn select(rest: &str) -> String {
+    select_any(&format!("m.kind <> {MISSING} AND {rest}"))
+}
+
+/// As `select`, with rows of the missing kind too: the header of a whole album's pin is one (joined-build test).
+fn select_any(rest: &str) -> String {
     format!(
         "SELECT m.msg_id, m.wa_id, m.ts_ms, m.ts_source, m.kind, m.text, m.caption, m.details, m.forwarded, {ack},
                 m.send_error, m.edited_ts_ms, m.expires_ms, m.revoked, m.starred,
@@ -203,6 +212,8 @@ fn select(rest: &str) -> String {
                 CASE WHEN qm.msg_id IS NULL THEN NULL ELSE EXISTS (SELECT 1 FROM thumbnail AS qt WHERE qt.msg_id = qm.msg_id) END,
                 qf.duration_ms, qm.ts_ms,
                 f.state, f.hd, f.mime, f.file_name, f.size, f.width, f.height, f.duration_ms, f.waveform, f.local_path,
+                CASE WHEN f.msg_id IS NULL THEN NULL ELSE EXISTS (
+                    SELECT 1 FROM upload AS u WHERE u.msg_id = m.msg_id AND u.copy = 0 AND u.uploaded_ms = 0 AND u.stopped = 0) END,
                 v.state, v.width, v.height, v.local_path
          FROM message AS m
          LEFT JOIN person AS s ON s.person_id = m.sender_key
@@ -212,7 +223,7 @@ fn select(rest: &str) -> String {
          LEFT JOIN media AS qf ON qf.msg_id = qm.msg_id
          LEFT JOIN media AS f ON f.msg_id = m.msg_id
          LEFT JOIN preview AS v ON v.msg_id = m.msg_id
-         WHERE m.kind <> 0 AND m.deleted_for_me = 0 AND {rest}",
+         WHERE m.deleted_for_me = 0 AND {rest}",
         person("m.sender_key", "s"),
         person("m.quoted_sender_key", "q"),
         ack = super::shown_ack("m"),
@@ -358,23 +369,65 @@ pub(crate) struct Pinned {
     pub(crate) message: Message,
     pub(crate) pinned_ms: i64,
     pub(crate) ends_ms: i64,
+    /// A whole album, pinned by its header as the phone does: its photos and videos there now, oldest first.
+    pub(crate) album: Vec<AlbumItem>,
+}
+
+/// A photo or video of an album: its row, time and kind.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+pub(crate) struct AlbumItem {
+    pub(crate) id: i64,
+    pub(crate) ts_ms: i64,
+    pub(crate) kind: i64,
+}
+
+/// `ingest::content::Kind`: a message the store knows only by its ID, here an album's header.
+const MISSING: i64 = 0;
+
+/// The photos and videos there now of the album whose header is message `wa_id` of chat `chat`, both SQL
+/// (joined-build test: the phone pins a whole grid by its header, which the store keeps as a row of the
+/// missing kind).
+pub(crate) fn album_items_sql(chat: &str, wa_id: &str) -> String {
+    format!(
+        "SELECT a.msg_id, a.ts_ms, a.kind FROM message AS a WHERE a.chat_id = {chat} AND a.kind IN (2, 3)
+         AND a.revoked = 0 AND a.deleted_for_me = 0 AND json_valid(a.details) AND json_extract(a.details, '$.album') = {wa_id}"
+    )
 }
 
 /// The chat's pins now, newest first, at most as many as the phone shows. The app hides one when
-/// its `ends_ms` has come.
+/// its `ends_ms` has come. A pin of a message the store doesn't have shows only when it is an album's
+/// header with photos or videos here.
 pub(crate) fn pins(c: &mut SqliteConnection, chat: i64, now_ms: i64) -> Result<Vec<Pinned>, StoreError> {
     let found = rows::<(BigInt, BigInt, BigInt), (i64, i64, i64)>(
         c,
-        "SELECT p.msg_id, p.ts_ms, p.ends_ms FROM pin AS p JOIN message AS m ON m.msg_id = p.msg_id
-         WHERE m.chat_id = ? AND p.pinned = 1 AND p.ends_ms > ? AND m.revoked = 0 AND m.deleted_for_me = 0 AND m.kind <> 0
-         ORDER BY p.ts_ms DESC LIMIT ?",
+        &format!(
+            "SELECT p.msg_id, p.ts_ms, p.ends_ms FROM pin AS p JOIN message AS m ON m.msg_id = p.msg_id
+             WHERE m.chat_id = ? AND p.pinned = 1 AND p.ends_ms > ? AND m.revoked = 0 AND m.deleted_for_me = 0
+               AND (m.kind <> {MISSING} OR EXISTS ({}))
+             ORDER BY p.ts_ms DESC LIMIT ?",
+            album_items_sql("m.chat_id", "m.wa_id"),
+        ),
         &[chat.into(), now_ms.into(), crate::engine::changes::MOST_PINS.into()],
     )?;
     let mut pins = Vec::with_capacity(found.len());
     for (id, pinned_ms, ends_ms) in found {
-        if let Some(message) = by_id(c, chat, id)? {
-            pins.push(Pinned { message, pinned_ms, ends_ms });
-        }
+        let mut found = load(c, &select_any("m.chat_id = ? AND m.msg_id = ?"), &[chat.into(), id.into()])?;
+        add_reactions(c, &mut found)?;
+        let Some(message) = found.pop() else { continue };
+        let album = if message.row.kind == MISSING {
+            rows::<(BigInt, BigInt, BigInt), (i64, i64, i64)>(
+                c,
+                &format!("{} ORDER BY a.ts_ms, a.msg_id", album_items_sql("?", "?")),
+                &[chat.into(), message.row.wa_id.as_str().into()],
+            )?
+            .into_iter()
+            .map(|(id, ts_ms, kind)| AlbumItem { id, ts_ms, kind })
+            .collect()
+        } else {
+            Vec::new()
+        };
+        pins.push(Pinned { message, pinned_ms, ends_ms, album });
     }
     Ok(pins)
 }

@@ -370,6 +370,24 @@ fn pin_row(c: &mut SqliteConnection, msg: i64) -> Result<Value, StoreError> {
 /// as on the phone (the app asks before). `false`: it can't be pinned here.
 pub(crate) fn pin(b: &mut Batch, msg: i64, duration_s: i64) -> Result<bool, StoreError> {
     let Some(t) = changeable(b.c, msg)? else { return Ok(false) };
+    pin_target(b, msg, &t, duration_s)
+}
+
+/// Pins the whole album photo or video `item` is in, as the phone does: its header, which the store keeps
+/// as a row of the missing kind, made here if nothing pointed to it before (joined-build test). `false`:
+/// `item` is in no album, or can't be pinned here.
+pub(crate) fn pin_album(b: &mut Batch, item: i64, duration_s: i64) -> Result<bool, StoreError> {
+    let Some(t) = changeable(b.c, item)? else { return Ok(false) };
+    let album: Option<String> =
+        row!(b.c, Nullable<Text>, "SELECT json_extract(details, '$.album') FROM message WHERE msg_id = ? AND kind IN (2, 3) AND json_valid(details)", item)?
+            .flatten();
+    let Some(album) = album else { return Ok(false) };
+    let Some(header) = messages::row_for(b, t.chat, t.sender, &album)? else { return Ok(false) };
+    let Some(h) = target(b.c, header)?.filter(|h| !h.deleted) else { return Ok(false) };
+    pin_target(b, header, &h, duration_s)
+}
+
+fn pin_target(b: &mut Batch, msg: i64, t: &Target, duration_s: i64) -> Result<bool, StoreError> {
     if !can_pin(b.c, t.chat)? {
         return Ok(false);
     }
@@ -383,7 +401,7 @@ pub(crate) fn pin(b: &mut Batch, msg: i64, duration_s: i64) -> Result<bool, Stor
     }
     let duration_s = if duration_s == ALWAYS_PIN_S { ALWAYS_PIN_S } else { duration_s.clamp(60, 30 * 24 * 60 * 60) };
     let was = pin_row(b.c, msg)?;
-    queue(b, &t, msg, Kind::Pin, &json!({ "durationS": duration_s, "was": was }), 0)?;
+    queue(b, t, msg, Kind::Pin, &json!({ "durationS": duration_s, "was": was }), 0)?;
     set_pin(b, msg, true, ME, now, pin_ends(now, duration_s))?;
     b.count("changes_pins");
     Ok(true)
@@ -451,8 +469,8 @@ pub(crate) fn due(c: &mut SqliteConnection, now_ms: i64) -> Result<Vec<Due>, Sto
     let found = rows::<Columns, Found>(
         c,
         "SELECT o.outbox_id, o.chat_id, o.msg_id, o.kind, o.payload, o.state, o.attempts, o.next_attempt_ms,
-                coalesce(ch.jid, p.lid, p.pn), ch.kind, m.wa_id, m.sender_key, coalesce(s.lid, s.pn), m.ts_ms, m.ack,
-                m.send_error IS NOT NULL
+                coalesce(ch.jid, p.lid, p.pn), ch.kind, m.wa_id, m.sender_key, coalesce(s.lid, s.pn), m.ts_ms,
+                CASE WHEN m.kind = 0 THEN 1 ELSE m.ack END, m.send_error IS NOT NULL
          FROM outbox AS o
          JOIN chat AS ch ON ch.chat_id = o.chat_id
          LEFT JOIN person AS p ON p.person_id = ch.person_id
@@ -476,7 +494,8 @@ pub(crate) fn due(c: &mut SqliteConnection, now_ms: i64) -> Result<Vec<Due>, Sto
             continue;
         }
         // The user's own message that WhatsApp hasn't taken yet: the change waits for it. One that
-        // failed is left to `drop_dead`.
+        // failed is left to `drop_dead`. A message the store has only by its ID, as an album's header,
+        // WhatsApp has (its ack is taken as 1 above).
         if sender == ME && (ack == 0 || failed) {
             continue;
         }

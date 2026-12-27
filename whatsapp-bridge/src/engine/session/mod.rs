@@ -24,6 +24,8 @@ mod inspect_d4;
 #[cfg(test)]
 mod inspect_d3;
 #[cfg(test)]
+mod inspect_d4b;
+#[cfg(test)]
 mod inspect_pii;
 #[cfg(test)]
 mod inspect_pins;
@@ -41,8 +43,12 @@ mod reconnect;
 mod ringing;
 mod recover;
 mod sending;
+mod sending_media;
 #[cfg(test)]
 mod sending_tests;
+pub(crate) mod uploading;
+#[cfg(test)]
+mod uploading_tests;
 mod status;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -142,6 +148,8 @@ pub(crate) struct Session {
     wanted: Arc<watch::Sender<presence::Wanted>>,
     /// WhatsApp's own times for edits (D2b).
     limits: Arc<changing::Limits>,
+    /// The account's folder for encrypted files on their way (D4b, `uploading.rs`).
+    outgoing: PathBuf,
     /// Puts what the library brings into the store.
     storing: Task,
     /// Reconnecting, and asking for what is missing.
@@ -244,9 +252,13 @@ impl Session {
             };
             super::ingest::ending::keep_removing(&to, removed, stop).await
         });
+        let outgoing = folder.join(uploading::FOLDER);
+        let uploader: Arc<dyn uploading::Uploader> = Arc::new(Arc::downgrade(&bot.client()));
+        let (to, connected, stop, files, out) = (ingest.clone(), status.clone(), helping.stop.subscribe(), media.clone(), outgoing.clone());
+        helping.running.spawn(uploading::keep_uploading(to, uploader, connected, stop, out, files));
         let pictures = Arc::new(Pictures::new(ingest.clone(), Box::new(Arc::downgrade(&bot.client())), Some(status.clone())));
         let notices = notices::Notices::new(ingest.clone(), Arc::downgrade(&bot.client()), status.clone());
-        Ok(Self { store, ingest, bot: bot.spawn(), status, connection, signals, media, pictures, notices, typing, wanted, limits, storing, helping })
+        Ok(Self { store, ingest, bot: bot.spawn(), status, connection, signals, media, pictures, notices, typing, wanted, limits, outgoing, storing, helping })
     }
 
     pub(crate) fn status(&self) -> watch::Receiver<Status> {
@@ -297,6 +309,61 @@ impl Session {
             }
             stored
         }
+    }
+
+    /// The user sent a file in `chat` (D4b): copied, encrypted and stored at once with a new WhatsApp
+    /// ID, then uploaded and sent while the connection is up. Returns the message's ID.
+    pub(crate) fn send_media(&self, chat: i64, request: uploading::Request) -> impl Future<Output = Result<i64, uploading::NotStored>> + Send + 'static {
+        let (ingest, client, media, outgoing) = (self.ingest.clone(), self.bot.client(), self.media.clone(), self.outgoing.clone());
+        let ids = (client.generate_message_id(), client.generate_message_id());
+        async move {
+            media.remember(&request.folder);
+            let limits = crate::media_limits(Some(&client)).await;
+            uploading::store_file(&ingest, chat, ids, request, &outgoing, limits).await
+        }
+    }
+
+    /// A new album of `images` photos and `videos` videos in `chat` (D4b): its header's WhatsApp ID,
+    /// which each of its files names.
+    pub(crate) fn new_album(
+        &self,
+        chat: i64,
+        images: u32,
+        videos: u32,
+    ) -> impl Future<Output = Result<Result<String, super::sends::Refused>, StoreError>> + Send + 'static {
+        let (ingest, wa_id) = (self.ingest.clone(), self.bot.client().generate_message_id());
+        async move {
+            let id = wa_id.clone();
+            let stored = ingest.write(move |b| super::outgoing::new_album(b, chat, &id, images, videos)).await?;
+            Ok(stored.map(|()| wa_id))
+        }
+    }
+
+    /// The user's Cancel on file `id`'s upload (UX-CHAT-32): `Some(true)` it stopped, or never started
+    /// and won't; `Some(false)` too late, the server has it and the message goes; `None` it wasn't a
+    /// file on its way.
+    pub(crate) fn cancel_upload(&self, id: i64) -> impl Future<Output = Result<Option<bool>, StoreError>> + Send + 'static {
+        let ingest = self.ingest.clone();
+        // Its HD copy stops with it; the photo's answer is the one that counts.
+        let _ = crate::uploads::cancel(&format!("{id}.hd"));
+        let running = crate::uploads::cancel(&id.to_string());
+        async move {
+            match running {
+                crate::uploads::CancelResult::Stopped => Ok(Some(true)),
+                crate::uploads::CancelResult::TooLate => Ok(Some(false)),
+                crate::uploads::CancelResult::NotRunning => {
+                    let stopped = ingest.write(move |b| super::outgoing::cancel(b, id)).await?;
+                    Ok(stopped.then_some(true))
+                }
+            }
+        }
+    }
+
+    /// WhatsApp's size limits per kind of file, as `{"image", "video", "audio", "document"}` bytes
+    /// (UX-CHAT-33): the server's once it has sent them, fallbacks before.
+    pub(crate) fn media_limits(&self) -> impl Future<Output = String> + Send + 'static {
+        let client = self.bot.client();
+        async move { serde_json::to_string(&crate::media_limits(Some(&client)).await).unwrap_or_default() }
     }
 
     /// The user's "Try again" on message `id` that wasn't sent. `false`: it isn't such a message.
