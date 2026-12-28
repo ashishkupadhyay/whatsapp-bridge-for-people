@@ -151,7 +151,7 @@ async fn connected_with_nothing_to_send_or_waiting_for_an_ack_it_makes_no_commit
 fn a_link_preview_goes_in_an_extended_text() {
     use crate::engine::links::Link;
     let link = Link { link: "https://example.com/a".into(), title: Some("Made up".into()), description: Some("words".into()), thumbnail: Some(vec![0xFF, 0xD8, 0xFF]), picture: None };
-    let sent = Sent { text: "see https://example.com/a", expiry_s: 0, quoted: None, link: Some(&link) };
+    let sent = Sent { text: "see https://example.com/a", expiry_s: 0, quoted: None, link: Some(&link), forwarded: 0 };
     let message = super::sending::message(&sent);
     let text = message.extended_text_message.as_option().expect("an extended text");
     assert_eq!(text.matched_text.as_deref(), Some("https://example.com/a"));
@@ -163,11 +163,30 @@ fn a_link_preview_goes_in_an_extended_text() {
 }
 
 #[test]
+fn a_forwarded_text_and_file_say_so_as_the_phone_sends_them() {
+    use super::sending_media::file_message;
+    use crate::engine::outgoing::{self, Ready, Uploaded};
+    let sent = Sent { text: "made up", expiry_s: 0, quoted: None, link: None, forwarded: 2 };
+    let message = super::sending::message(&sent);
+    let context = message.extended_text_message.as_option().and_then(|text| text.context_info.as_option()).expect("a context");
+    assert_eq!((context.is_forwarded, context.forwarding_score), (Some(true), Some(2)));
+
+    let ready = Ready { kind: outgoing::IMAGE, forwarded: 1, upload: Uploaded { url: "https://mmg.whatsapp.net/v/made-up".into(), ..Default::default() }, ..Default::default() };
+    let photo = file_message(&ready, None);
+    let image = photo.image_message.as_option().expect("a photo");
+    let context = image.context_info.as_option().expect("a context");
+    assert_eq!((context.is_forwarded, context.forwarding_score), (Some(true), Some(1)));
+    assert_eq!(image.media_key_timestamp, None, "a forwarded file's key time isn't known here");
+    let plain = file_message(&Ready { forwarded: 0, ..ready }, None);
+    assert!(plain.image_message.as_option().expect("a photo").context_info.as_option().is_none(), "not forwarded, no reply: no context");
+}
+
+#[test]
 fn a_link_with_its_larger_picture_on_the_media_server_says_where_it_is() {
     use super::sending::{Uploaded, message_with};
     use crate::engine::links::Link;
     let link = Link { link: "https://example.com/a".into(), title: Some("Made up".into()), thumbnail: Some(vec![0xFF, 0xD8, 0xFF]), ..Default::default() };
-    let sent = Sent { text: "see https://example.com/a", expiry_s: 0, quoted: None, link: Some(&link) };
+    let sent = Sent { text: "see https://example.com/a", expiry_s: 0, quoted: None, link: Some(&link), forwarded: 0 };
     let up = Uploaded {
         direct_path: "/made/up/path".into(),
         media_key: vec![1; 32],

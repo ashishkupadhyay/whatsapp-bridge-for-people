@@ -533,7 +533,8 @@ async fn finish(ingest: &Ingest, outgoing: &Path) {
     if done.is_empty() {
         return;
     }
-    for (_, _, name) in &done {
+    // A forwarded file has no encrypted copy of its own (D5c): its name is empty.
+    for (_, _, name) in done.iter().filter(|(_, _, name)| !name.is_empty()) {
         let _ = tokio::fs::remove_file(outgoing.join(name)).await;
     }
     let keys: Vec<(i64, i64)> = done.into_iter().map(|(msg_id, copy, _)| (msg_id, copy)).collect();

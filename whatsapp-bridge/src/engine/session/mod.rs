@@ -29,6 +29,9 @@ mod inspect_d4b;
 mod inspect_pii;
 #[cfg(test)]
 mod inspect_pins;
+mod members;
+#[cfg(test)]
+mod members_tests;
 mod network;
 mod notices;
 mod presence;
@@ -280,6 +283,11 @@ impl Session {
         self.ingest.committed()
     }
 
+    /// The messages from others that came live, by batch (D5a). Only the first caller gets them.
+    pub(crate) fn arrivals(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<Vec<crate::engine::batch::Arrived>>> {
+        self.ingest.arrivals()
+    }
+
     /// The user read `chat` up to `to` on this PC. The receipts go when the connection is up.
     /// `false`: it was read that far already.
     pub(crate) fn mark_read(
@@ -309,6 +317,32 @@ impl Session {
             }
             stored
         }
+    }
+
+    /// The user forwarded message `msg` to `chats` (D5c): a new message in each, stored at once and
+    /// sent while the connection is up (`forward.rs`).
+    pub(crate) fn forward(
+        &self,
+        msg: i64,
+        chats: Vec<i64>,
+    ) -> impl Future<Output = Result<Result<Vec<(i64, Result<i64, super::sends::Refused>)>, super::forward::NotForwarded>, StoreError>> + Send + 'static {
+        let client = self.bot.client();
+        let wa_ids: Vec<String> = chats.iter().map(|_| client.generate_message_id()).collect();
+        let ingest = self.ingest.clone();
+        async move { ingest.write(move |b| super::forward::forward(b, msg, &chats, &wa_ids)).await }
+    }
+
+    /// "Add to group" (D6): the person known by `jid` (a phone number's) into group `chat`, which the
+    /// user is an admin of, while connected (`members.rs`).
+    pub(crate) fn add_member(&self, chat: i64, jid: String) -> impl Future<Output = Result<super::members::Added, StoreError>> + Send + 'static {
+        let (ingest, client, status) = (self.ingest.clone(), self.bot.client(), self.status.clone());
+        async move { members::add(&ingest, &*client, &status, chat, jid).await }
+    }
+
+    /// Whether the person known by `jid` is in group `chat` now: "Add to group" shows only when not (D6).
+    pub(crate) fn is_member(&self, chat: i64, jid: String) -> impl Future<Output = Result<bool, StoreError>> + Send + 'static {
+        let ingest = self.ingest.clone();
+        async move { ingest.store().read(move |c| super::members::is_member(c, chat, &jid)).await }
     }
 
     /// The user sent a file in `chat` (D4b): copied, encrypted and stored at once with a new WhatsApp

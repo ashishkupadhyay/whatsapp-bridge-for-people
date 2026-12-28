@@ -190,6 +190,8 @@ pub(crate) struct Due {
     pub(crate) unanswered: bool,
     /// When its wait ended.
     pub(crate) late_from_ms: i64,
+    /// How many forwards a forwarded text counts (D5c); 0: it wasn't forwarded.
+    pub(crate) forwarded: i64,
 }
 
 /// The messages due now, in the order they were written. Those of a chat after one that isn't due
@@ -200,17 +202,17 @@ pub(crate) fn due(c: &mut SqliteConnection, now_ms: i64) -> Result<Vec<Due>, Sto
     use super::outgoing::{ALBUM, HD_COPY, MEDIA};
     type Columns = (
         (BigInt, BigInt, Text, BigInt, BigInt, BigInt, Nullable<BigInt>, Nullable<Text>),
-        (Nullable<Text>, BigInt, BigInt, BigInt, Nullable<Binary>, Nullable<BigInt>, Nullable<BigInt>),
+        (Nullable<Text>, BigInt, BigInt, BigInt, Nullable<Binary>, Nullable<BigInt>, Nullable<BigInt>, Nullable<BigInt>),
     );
     type Found = (
         (i64, i64, String, i64, i64, i64, Option<i64>, Option<String>),
-        (Option<String>, i64, i64, i64, Option<Vec<u8>>, Option<i64>, Option<i64>),
+        (Option<String>, i64, i64, i64, Option<Vec<u8>>, Option<i64>, Option<i64>, Option<i64>),
     );
     let found = rows::<Columns, Found>(
         c,
         "SELECT o.outbox_id, o.chat_id, o.wa_id, o.state, o.attempts, o.next_attempt_ms, m.msg_id,
                 coalesce(ch.jid, p.lid, p.pn), m.text, ch.kind, ch.ephemeral_expiry_s, o.kind, o.payload,
-                (SELECT u.uploaded_ms FROM upload AS u WHERE u.msg_id = m.msg_id AND u.wa_id = o.wa_id), m.ack
+                (SELECT u.uploaded_ms FROM upload AS u WHERE u.msg_id = m.msg_id AND u.wa_id = o.wa_id), m.ack, m.forwarded
          FROM outbox AS o
          JOIN chat AS ch ON ch.chat_id = o.chat_id
          LEFT JOIN person AS p ON p.person_id = ch.person_id
@@ -222,7 +224,7 @@ pub(crate) fn due(c: &mut SqliteConnection, now_ms: i64) -> Result<Vec<Due>, Sto
     )?;
     let mut waiting_chats = Vec::new();
     let mut due = Vec::new();
-    for ((outbox_id, chat_id, wa_id, state, attempts, next_ms, message, to), (text, chat_kind, expiry_s, kind, payload, uploaded, ack)) in found {
+    for ((outbox_id, chat_id, wa_id, state, attempts, next_ms, message, to), (text, chat_kind, expiry_s, kind, payload, uploaded, ack, forwarded)) in found {
         if waiting_chats.contains(&chat_id) {
             continue;
         }
@@ -265,6 +267,7 @@ pub(crate) fn due(c: &mut SqliteConnection, now_ms: i64) -> Result<Vec<Due>, Sto
             attempts,
             unanswered: state == WRITTEN,
             late_from_ms: next_ms,
+            forwarded: forwarded.unwrap_or(0),
         });
         // One at a time per chat: the next goes after this one was written.
         waiting_chats.push(chat_id);

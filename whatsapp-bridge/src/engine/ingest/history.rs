@@ -375,6 +375,7 @@ fn message(b: &mut Batch, chat: i64, peer: Option<i64>, message: &wa::WebMessage
         starred: message.starred.unwrap_or_default(),
         expires_ms: expires.map_or(0, |(start, seconds)| millis(Some(start.saturating_add(u64::from(seconds))))),
         by_admin: false,
+        live: false,
     };
     b.count("history_messages");
     let content = match message.message_stub_type {
@@ -428,7 +429,7 @@ fn extras(
         if let Some(person) = person_of(b, peer, from_me, key.participant.as_deref())? {
             let emoji = reaction.text.as_deref().unwrap_or_default();
             let at = reaction.sender_timestamp_ms.unwrap_or(arrival.ts_ms);
-            messages::react(b, arrival.chat, (arrival.sender, arrival.wa_id), person, emoji, at)?;
+            messages::react(b, arrival.chat, (arrival.sender, arrival.wa_id), person, emoji, at, false)?;
         }
     }
     if arrival.sender != ME {

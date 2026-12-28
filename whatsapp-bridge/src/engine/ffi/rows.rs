@@ -144,6 +144,23 @@ pub(super) fn typing(typists: &[Typist]) -> String {
     json!({ "type": "engineTyping", "chats": chats }).to_string()
 }
 
+/// Also an event: messages from others that came live and are worth a notification (D5a), and
+/// reactions to the user's own messages with their emoji (`UX-NOTIF-19`). No names or words: the app
+/// reads those as the chat list shows them. The event isn't logged (SEC-LOG-01).
+pub(super) fn incoming(incoming: &[crate::engine::query::incoming::Incoming]) -> String {
+    let messages: Vec<Value> = incoming
+        .iter()
+        .map(|one| match &one.emoji {
+            Some(emoji) if one.reactor != 0 => json!({
+                "chat": one.chat, "id": one.msg, "tsMs": one.ts_ms, "locked": one.locked,
+                "reactor": one.reactor, "emoji": emoji, "atMs": one.at_ms,
+            }),
+            _ => json!({ "chat": one.chat, "id": one.msg, "tsMs": one.ts_ms, "locked": one.locked }),
+        })
+        .collect();
+    json!({ "type": "engineIncoming", "messages": messages }).to_string()
+}
+
 /// Also an event: the store has something newer than `rev`. Only the newest one matters.
 pub(super) fn committed(rev: i64) -> String {
     json!({ "type": "engineRev", "rev": rev }).to_string()

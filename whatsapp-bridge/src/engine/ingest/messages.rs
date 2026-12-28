@@ -4,7 +4,7 @@
 //! to a message that isn't here makes its row, and the message fills it when it comes.
 
 use super::content::{Body, Content, Kind, Media, is_id};
-use crate::engine::batch::Batch;
+use crate::engine::batch::{Arrived, Batch};
 use crate::engine::identity::{self, Ids, ME};
 use crate::engine::store::StoreError;
 use crate::engine::store::sql::{row, sql};
@@ -30,6 +30,8 @@ pub(crate) struct Arrival<'a> {
     pub(crate) expires_ms: i64,
     /// WhatsApp checked that the sender is an admin who may delete the messages of others.
     pub(crate) by_admin: bool,
+    /// It came live (not with the history) from someone else: new, it may be notified (D5a).
+    pub(crate) live: bool,
 }
 
 /// What the row says now.
@@ -79,7 +81,8 @@ pub(crate) fn apply(b: &mut Batch, arrival: &Arrival, content: Content) -> Resul
         Content::Reaction { key, emoji, ts_ms } => {
             let author = author_of(b, arrival, key)?;
             let (Some(author), Some(id)) = (author, key.id.as_deref()) else { return Ok(()) };
-            react(b, arrival.chat, (author, id), arrival.sender, emoji, ts_ms.unwrap_or(arrival.ts_ms))
+            let at = ts_ms.unwrap_or(arrival.ts_ms);
+            react(b, arrival.chat, (author, id), arrival.sender, emoji, at, arrival.live)
         }
         Content::HdCopy { parent_id, body } => {
             let Some(stored) = find_or_add(b, arrival.chat, arrival.sender, &parent_id)? else { return Ok(()) };
@@ -193,6 +196,9 @@ fn add(b: &mut Batch, arrival: &Arrival, body: &Body) -> Result<(), StoreError> 
     if added > 0 {
         b.count("stored");
         b.touch(chat);
+        if arrival.live {
+            b.arrived(Arrived::Message(id));
+        }
         return add_files(b, id, body);
     }
     let Some(stored) = find(b, chat, sender, wa_id)? else {
@@ -355,7 +361,8 @@ pub(crate) fn clear_if_deleted(b: &mut Batch, id: i64) -> Result<(), StoreError>
     Ok(())
 }
 
-/// One reaction per person and message; the newest counts, also if it took the last one back.
+/// One reaction per person and message; the newest counts, also if it took the last one back. A new
+/// one from someone else to the user's own message that came `live` may be notified (`UX-NOTIF-19`).
 pub(crate) fn react(
     b: &mut Batch,
     chat: i64,
@@ -363,6 +370,7 @@ pub(crate) fn react(
     sender: i64,
     emoji: &str,
     ts_ms: i64,
+    live: bool,
 ) -> Result<(), StoreError> {
     let Some(stored) = find_or_add(b, chat, author, wa_id)? else { return Ok(()) };
     if stored.deleted {
@@ -382,6 +390,9 @@ pub(crate) fn react(
         sql!(b.c, "UPDATE message SET rev = ? WHERE msg_id = ?", b.rev, stored.id)?;
         b.count("reactions");
         b.touch(chat);
+        if live && author == ME && sender != ME && !emoji.is_empty() {
+            b.arrived(Arrived::Reaction { msg: stored.id, sender });
+        }
     }
     Ok(())
 }

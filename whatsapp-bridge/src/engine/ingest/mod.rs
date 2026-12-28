@@ -15,6 +15,8 @@ mod complete_tests;
 #[cfg(test)]
 mod counts_tests;
 #[cfg(test)]
+mod incoming_tests;
+#[cfg(test)]
 mod unread_tests;
 mod content;
 pub(crate) mod ending;
@@ -38,7 +40,7 @@ mod replay_tests;
 #[cfg(test)]
 pub(super) mod tests;
 
-use super::batch::{self, Batch};
+use super::batch::{self, Arrived, Batch};
 use super::identity::{self, Ids, ME, Name};
 use super::store::sql::sql;
 use super::store::{Store, StoreError};
@@ -71,6 +73,10 @@ pub(crate) struct Ingest {
     committed: watch::Sender<i64>,
     /// The larger pictures of links the user sent, until they go (`links::Picture`, D2 test).
     link_pictures: Mutex<std::collections::HashMap<i64, super::links::Picture>>,
+    /// Messages from others that came live, by batch once committed, for notifications (D5a).
+    arrived: mpsc::UnboundedSender<Vec<Arrived>>,
+    /// Their other end, until the session takes it.
+    arrivals: Mutex<Option<mpsc::UnboundedReceiver<Vec<Arrived>>>>,
 }
 
 /// What the library calls before it confirms a message to WhatsApp.
@@ -156,7 +162,29 @@ const KEPT_LINK_PICTURES: usize = 16;
 
 impl Ingest {
     pub(crate) fn new(store: Arc<Store>) -> Self {
-        Self { store, me: Mutex::default(), names: Mutex::default(), committed: watch::Sender::new(0), link_pictures: Mutex::default() }
+        let (arrived, arrivals) = mpsc::unbounded_channel();
+        Self {
+            store,
+            me: Mutex::default(),
+            names: Mutex::default(),
+            committed: watch::Sender::new(0),
+            link_pictures: Mutex::default(),
+            arrived,
+            arrivals: Mutex::new(Some(arrivals)),
+        }
+    }
+
+    /// The messages from others that came live and are stored, one batch at a time (D5a). Only the
+    /// first caller gets them.
+    pub(crate) fn arrivals(&self) -> Option<mpsc::UnboundedReceiver<Vec<Arrived>>> {
+        self.arrivals.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    /// Hands on what a committed batch stored live. Nobody may listen: then it goes nowhere.
+    fn tell_arrived(&self, ids: Vec<Arrived>) {
+        if !ids.is_empty() {
+            let _ = self.arrived.send(ids);
+        }
     }
 
     pub(crate) fn committed(&self) -> watch::Receiver<i64> {
@@ -231,33 +259,47 @@ impl Ingest {
         let stored = self.write(move |b| {
             batch.iter().try_for_each(|message| received(b, message))?;
             // One that ended before it came (late, or after an undone keep) is never shown (`ending.rs`).
-            ending::remove_ended(b).map(|_| ())
+            ending::remove_ended(b)?;
+            Ok(b.take_arrived())
         }).await;
         if stored.is_ok() || messages.len() == 1 {
-            return stored;
+            return stored.map(|ids| self.tell_arrived(ids));
         }
         // Perhaps only one of them can't be stored. This saves the others; WhatsApp sends the whole
         // batch again, and finds them here.
         let mut result = Ok(());
         for message in messages {
-            result = self.write(move |b| {
+            let one = self.write(move |b| {
                 received(b, &message)?;
-                ending::remove_ended(b).map(|_| ())
-            }).await.and(result);
+                ending::remove_ended(b)?;
+                Ok(b.take_arrived())
+            }).await;
+            result = one.map(|ids| self.tell_arrived(ids)).and(result);
         }
         result
     }
 
     async fn events(&self, events: Vec<Arc<Event>>) {
         let batch = events.clone();
-        if self.write(move |b| batch.iter().try_for_each(|event| happened(b, event))).await.is_ok() {
-            return;
+        let all = self.write(move |b| {
+            batch.iter().try_for_each(|event| happened(b, event))?;
+            Ok(b.take_arrived())
+        });
+        if let Ok(ids) = all.await {
+            return self.tell_arrived(ids);
         }
         for event in events {
             loop {
                 let event = event.clone();
-                match self.write(move |b| happened(b, &event)).await {
-                    Ok(()) => break,
+                let one = self.write(move |b| {
+                    happened(b, &event)?;
+                    Ok(b.take_arrived())
+                });
+                match one.await {
+                    Ok(ids) => {
+                        self.tell_arrived(ids);
+                        break;
+                    }
                     // Nobody sends an event again, history least of all. It waits here, and the
                     // ones behind it in the inbox.
                     Err(error) if error.can_pass() => tokio::time::sleep(RETRY).await,
@@ -471,6 +513,7 @@ fn arrival<'a>(b: &mut Batch, info: &'a MessageInfo) -> Result<Option<Arrival<'a
         starred: false,
         expires_ms: 0,
         by_admin: source.is_group && info.edit == EditAttribute::AdminRevoke,
+        live: !source.is_from_me,
     }))
 }
 
@@ -481,7 +524,8 @@ fn undecryptable(b: &mut Batch, message: &UndecryptableMessage) -> Result<(), St
         b.count("undecryptable_hidden");
         return Ok(());
     }
-    let Some(arrival) = arrival(b, &message.info)? else { return Ok(()) };
+    // A placeholder isn't notified: the message itself comes later, or never (UX-NOTIF-07).
+    let Some(arrival) = arrival(b, &message.info)?.map(|arrival| Arrival { live: false, ..arrival }) else { return Ok(()) };
     if !content::is_id(arrival.wa_id) {
         b.count("skipped_without_id");
         return Ok(());

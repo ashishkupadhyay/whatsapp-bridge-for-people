@@ -236,6 +236,7 @@ fn store(b: &mut Batch, chat: i64, sender: i64, call_id: &str, kind: &str, ts_ms
         starred: false,
         expires_ms: 0,
         by_admin: false,
+        live: false,
     };
     messages::apply(b, &arrival, Content::Message(Body { details: notice(kind, &[]), ..Body::of(Kind::System) }))
 }

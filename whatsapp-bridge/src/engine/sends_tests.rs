@@ -390,3 +390,18 @@ async fn a_group_message_from_this_pc_keeps_its_recipients() {
     send(&ingest, ben, "3EB0TWO", NOW + 1).await.expect("stored");
     assert_eq!(one(&ingest, "SELECT count(*) FROM recipient").await, 1, "Ben in the group; a chat of two has none");
 }
+#[tokio::test]
+async fn what_is_still_sending_is_counted_for_quitting() {
+    let (_folder, ingest) = start("send-counted").await;
+    let (ben, group) = two_chats(&ingest).await;
+    let sending = || async { ingest.store().read(crate::engine::query::sending::sending).await.expect("read") };
+    assert_eq!(sending().await, (0, 0));
+
+    send(&ingest, ben, "3EB0SEND7", NOW).await.expect("stored");
+    let second = send(&ingest, group, "3EB0SEND8", NOW).await.expect("stored");
+    at(&ingest, NOW, move |b| crate::engine::changes::react(b, second, "\u{1F44D}")).await;
+    assert_eq!(sending().await, (2, 1), "two messages and a reaction");
+
+    play(&ingest, &[ack("3EB0SEND7", BEN, None)]).await;
+    assert_eq!(sending().await.0, 1, "WhatsApp has one");
+}

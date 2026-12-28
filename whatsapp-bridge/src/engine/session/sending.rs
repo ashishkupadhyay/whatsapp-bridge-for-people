@@ -56,6 +56,8 @@ pub(super) struct Sent<'a> {
     pub(super) expiry_s: u32,
     pub(super) quoted: Option<&'a Quoted>,
     pub(super) link: Option<&'a Link>,
+    /// How many forwards it counts (D5c); 0: it wasn't forwarded.
+    pub(super) forwarded: i64,
 }
 
 #[async_trait]
@@ -132,12 +134,14 @@ pub(super) fn message(sent: &Sent<'_>) -> wa::Message {
 
 /// As `message`, with the link's larger picture once it is on the media server.
 pub(super) fn message_with(sent: &Sent<'_>, uploaded: Option<&Uploaded>) -> wa::Message {
-    if sent.expiry_s == 0 && sent.quoted.is_none() && sent.link.is_none() {
+    if sent.expiry_s == 0 && sent.quoted.is_none() && sent.link.is_none() && sent.forwarded == 0 {
         return wa::Message { conversation: Some(sent.text.to_owned()), ..Default::default() };
     }
+    let mut context = sent.quoted.map(replies::context_info).unwrap_or_default();
+    crate::engine::forward::mark(&mut context, sent.forwarded);
     let mut text = wa::message::ExtendedTextMessage {
         text: Some(sent.text.to_owned()),
-        context_info: MessageField::some(sent.quoted.map(replies::context_info).unwrap_or_default()),
+        context_info: MessageField::some(context),
         ..Default::default()
     };
     if let Some(link) = sent.link {
@@ -276,7 +280,7 @@ async fn send(ingest: &Ingest, writer: &impl Writer, status: &watch::Receiver<St
             if let Some(link) = link.as_mut() {
                 link.picture = ingest.link_picture(msg_id);
             }
-            let sent = Sent { text: &text.text, expiry_s, quoted: quoted.as_ref(), link: link.as_ref() };
+            let sent = Sent { text: &text.text, expiry_s, quoted: quoted.as_ref(), link: link.as_ref(), forwarded: text.forwarded };
             let wrote = writer.write_text(&to, &text.wa_id, &sent).await.is_ok();
             if wrote {
                 ingest.drop_link_picture(msg_id);

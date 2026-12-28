@@ -246,6 +246,7 @@ pub(crate) fn update(b: &mut Batch, update: &GroupUpdate) -> Result<(), StoreErr
         starred: false,
         expires_ms: 0,
         by_admin: false,
+        live: false,
     };
     let body = Body { details: notice(update.action.tag_name(), &values), ..Body::of(Kind::System) };
     messages::apply(b, &arrival, Content::Message(body))

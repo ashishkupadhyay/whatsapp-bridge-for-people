@@ -105,14 +105,20 @@ pub(super) async fn start(
         }
     };
     let store = session.store();
-    let telling = tokio::spawn(tell(session.status(), session.committed(), session.typing(), store.clone()));
+    let telling = tokio::spawn(tell(session.status(), session.committed(), session.typing(), session.arrivals(), store.clone()));
     *slot = Slot::Running(Running { session, store, telling });
     Ok(String::new())
 }
 
 /// Hands every change of the connection, of the store's revision and of who types (D2) to the
-/// event stream.
-async fn tell(mut status: watch::Receiver<Status>, mut committed: watch::Receiver<i64>, typing: Arc<Typing>, store: Arc<Store>) {
+/// event stream, and the messages that came live worth a notification (D5a).
+async fn tell(
+    mut status: watch::Receiver<Status>,
+    mut committed: watch::Receiver<i64>,
+    typing: Arc<Typing>,
+    mut arrivals: Option<tokio::sync::mpsc::UnboundedReceiver<Vec<crate::engine::batch::Arrived>>>,
+    store: Arc<Store>,
+) {
     events::push_encoded(rows::status(&status.borrow_and_update()));
     events::push_progress("engineRev".into(), rows::committed(*committed.borrow_and_update()));
     // Refusals of the user's changes (D2b): only those after this start.
@@ -133,6 +139,23 @@ async fn tell(mut status: watch::Receiver<Status>, mut committed: watch::Receive
                 if changed.is_err() { return; }
                 events::push_encoded(rows::status(&status.borrow_and_update()));
             }
+            arrived = next_arrivals(&mut arrivals) => {
+                let Some(mut ids) = arrived else {
+                    arrivals = None;
+                    continue;
+                };
+                // All that wait, in one look at the store.
+                while let Some(more) = arrivals.as_mut().and_then(|arrivals| arrivals.try_recv().ok()) {
+                    ids.extend(more);
+                }
+                let now = crate::engine::ingest::now_ms();
+                if let Ok(incoming) = store.read(move |c| crate::engine::query::incoming::notifiable(c, &ids, now)).await
+                    && !incoming.is_empty()
+                {
+                    // Each one counts: never replaced by a newer one, as progress is.
+                    events::push_encoded(rows::incoming(&incoming));
+                }
+            }
             changed = committed.changed() => {
                 if changed.is_err() { return; }
                 events::push_progress("engineRev".into(), rows::committed(*committed.borrow_and_update()));
@@ -145,6 +168,14 @@ async fn tell(mut status: watch::Receiver<Status>, mut committed: watch::Receive
                 }
             }
         }
+    }
+}
+
+/// The next batch of messages that came live; never, once there are none to wait for.
+async fn next_arrivals(arrivals: &mut Option<tokio::sync::mpsc::UnboundedReceiver<Vec<crate::engine::batch::Arrived>>>) -> Option<Vec<crate::engine::batch::Arrived>> {
+    match arrivals {
+        Some(arrivals) => arrivals.recv().await,
+        None => std::future::pending().await,
     }
 }
 

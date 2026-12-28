@@ -19,6 +19,16 @@ pub(crate) struct Batch<'c> {
     changes_before: i64,
     changed: BTreeSet<i64>,
     counts: BTreeMap<&'static str, i64>,
+    /// What came live from others and may be notified (D5a).
+    arrived: Vec<Arrived>,
+}
+
+/// Something that came live from someone else and was new in the store, which a notification may be
+/// for (D5a): a message, or a reaction to one of the user's own messages (`UX-NOTIF-19`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Arrived {
+    Message(i64),
+    Reaction { msg: i64, sender: i64 },
 }
 
 /// Runs `work` as one batch. `Ok` has its result and the store's newest revision, both committed.
@@ -43,7 +53,7 @@ impl<'c> Batch<'c> {
         };
         let (next_msg_id, rev) = (number("next_msg_id")?, number("next_rev")?);
         let changes_before = row!(c, BigInt, "SELECT total_changes()")?.unwrap_or(0);
-        Ok(Self { c, now_ms, rev, next_msg_id, changes_before, changed: BTreeSet::new(), counts: BTreeMap::new() })
+        Ok(Self { c, now_ms, rev, next_msg_id, changes_before, changed: BTreeSet::new(), counts: BTreeMap::new(), arrived: Vec::new() })
     }
 
     /// The next message row's ID. IDs only go up, so they also order messages of the same second.
@@ -51,6 +61,16 @@ impl<'c> Batch<'c> {
         let id = self.next_msg_id;
         self.next_msg_id += 1;
         id
+    }
+
+    /// A message or reaction came live from someone else and is new in the store (D5a).
+    pub(crate) fn arrived(&mut self, what: Arrived) {
+        self.arrived.push(what);
+    }
+
+    /// What `arrived` named, for the caller to hand on once the batch is committed.
+    pub(crate) fn take_arrived(&mut self) -> Vec<Arrived> {
+        std::mem::take(&mut self.arrived)
     }
 
     pub(crate) fn touch(&mut self, chat: i64) {

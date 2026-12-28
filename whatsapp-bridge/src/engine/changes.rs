@@ -56,8 +56,8 @@ impl Kind {
 }
 
 /// The lowest and highest change kinds, for SQL.
-const FIRST: i64 = Kind::React as i64;
-const LAST: i64 = Kind::Unpin as i64;
+pub(crate) const FIRST: i64 = Kind::React as i64;
+pub(crate) const LAST: i64 = Kind::Unpin as i64;
 /// `outbox.state`, as for texts.
 const WAITING: i64 = 0;
 const WRITTEN: i64 = 1;
@@ -657,7 +657,7 @@ fn done(b: &mut Batch, outbox_id: i64, ts_ms: Option<i64>) -> Result<(), StoreEr
         Kind::Pin => {
             // The phone shows "You pinned a message"; so does this PC, under the pin's own ID.
             if let Some(sent_id) = sent_id.as_deref() {
-                let arrival = messages::Arrival { chat, sender: ME, wa_id: sent_id, ts_ms: at, ack: 1, starred: false, expires_ms: 0, by_admin: false };
+                let arrival = messages::Arrival { chat, sender: ME, wa_id: sent_id, ts_ms: at, ack: 1, starred: false, expires_ms: 0, by_admin: false, live: false };
                 messages::add_notice(b, &arrival, "pinned")?;
             }
         }

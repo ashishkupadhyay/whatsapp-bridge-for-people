@@ -440,7 +440,8 @@ pub(crate) fn cancel(b: &mut Batch, msg_id: i64) -> Result<bool, StoreError> {
 
 /// The user's "Try again" on a file's message that wasn't sent (`sends::try_again`): back in the
 /// outbox under the same ID. The same encrypted file goes again, or, if the server had it lately,
-/// only the message. `false`: it isn't such a message.
+/// only the message; a forwarded file (D5c), which has no encrypted copy here, always only the
+/// message. `false`: it isn't such a message.
 pub(crate) fn try_again(b: &mut Batch, msg_id: i64) -> Result<bool, StoreError> {
     let found: Option<(i64, String)> = row!(
         b.c,
@@ -456,7 +457,7 @@ pub(crate) fn try_again(b: &mut Batch, msg_id: i64) -> Result<bool, StoreError> 
     sql!(
         b.c,
         "UPDATE upload SET stopped = 0, tries = 0, next_ms = 0,
-             uploaded_ms = iif(uploaded_ms > ?, uploaded_ms, 0)
+             uploaded_ms = iif(uploaded_ms > ? OR enc_name = '', uploaded_ms, 0)
          WHERE msg_id = ? AND copy = 0",
         b.now_ms - REUSE_UPLOAD_MS,
         msg_id,
@@ -490,6 +491,8 @@ pub(crate) struct Ready {
     pub(crate) thumbnail: Option<Vec<u8>>,
     /// The album's header, if it is in one.
     pub(crate) album: Option<String>,
+    /// How many forwards a forwarded file counts (D5c); 0: it wasn't forwarded.
+    pub(crate) forwarded: i64,
     pub(crate) upload: Uploaded,
 }
 
@@ -534,16 +537,17 @@ fn uploaded_copy(c: &mut SqliteConnection, msg_id: i64, copy: i64) -> Result<Opt
 /// Message `msg_id`'s file as it goes (copy 0, or its HD copy 1), once the server has it.
 pub(crate) fn ready(c: &mut SqliteConnection, msg_id: i64, copy: i64) -> Result<Option<Ready>, StoreError> {
     let Some(upload) = uploaded_copy(c, msg_id, copy)? else { return Ok(None) };
-    type Columns = (BigInt, Nullable<Text>, Nullable<Text>, Nullable<Text>, Nullable<BigInt>, Nullable<BigInt>, Nullable<BigInt>, Nullable<Binary>, Nullable<Binary>, Nullable<Text>);
-    let found = rows::<Columns, (i64, Option<String>, Option<String>, Option<String>, Option<i64>, Option<i64>, Option<i64>, Option<Vec<u8>>, Option<Vec<u8>>, Option<String>)>(
+    type Columns = (BigInt, Nullable<Text>, Nullable<Text>, Nullable<Text>, Nullable<BigInt>, Nullable<BigInt>, Nullable<BigInt>, Nullable<Binary>, Nullable<Binary>, Nullable<Text>, BigInt);
+    type Found = (i64, Option<String>, Option<String>, Option<String>, Option<i64>, Option<i64>, Option<i64>, Option<Vec<u8>>, Option<Vec<u8>>, Option<String>, i64);
+    let found = rows::<Columns, Found>(
         c,
         "SELECT m.kind, f.mime, f.file_name, m.caption, f.width, f.height, f.duration_ms, f.waveform, t.jpeg,
-                json_extract(m.details, '$.album')
+                json_extract(m.details, '$.album'), m.forwarded
          FROM message AS m JOIN media AS f ON f.msg_id = m.msg_id LEFT JOIN thumbnail AS t ON t.msg_id = m.msg_id
          WHERE m.msg_id = ?",
         &[msg_id.into()],
     )?;
-    Ok(found.into_iter().next().map(|(kind, mime, file_name, caption, width, height, duration_ms, waveform, thumbnail, album)| Ready {
+    Ok(found.into_iter().next().map(|(kind, mime, file_name, caption, width, height, duration_ms, waveform, thumbnail, album, forwarded)| Ready {
         kind,
         mime,
         file_name,
@@ -552,6 +556,7 @@ pub(crate) fn ready(c: &mut SqliteConnection, msg_id: i64, copy: i64) -> Result<
         waveform,
         thumbnail,
         album,
+        forwarded,
         // An HD copy has its own sides.
         width: upload.width.or(width),
         height: upload.height.or(height),

@@ -30,6 +30,9 @@ use std::ffi::{c_char, c_int, c_void};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod forwarding;
+mod members;
+
 /// The version of the `pe_` exports and their JSON. The app refuses another one (ARCH-FFI-13).
 // 2: `archivedUnread` in `pe_unread` (C1 retest). 3: the open chat's exports and `firstName` (C2).
 // 4: `pe_download` and `pe_cancel_download` (C3a). 5: `pe_network` (C3a retest) and C3b's exports.
@@ -44,8 +47,11 @@ use std::time::Duration;
 // and `editLimitS` (`pins` in changes too). 13: `pe_message_info` (D3).
 // 14: sending files (D4b): `pe_send_media`, `pe_new_album`, `pe_cancel_upload`, `pe_media_limits`,
 // and a file's `uploading` in a message's `media`. 15: whole albums pinned (joined-build test):
-// `pe_pin_album`, and a pin's `album`.
-pub const PE_ABI_VERSION: u32 = 15;
+// `pe_pin_album`, and a pin's `album`. 16: notifications (D5a, D5b): the `engineIncoming` event with
+// reactions, and `pe_sending`; forwarding (D5c): `pe_forward`; Add to group (D6): `pe_is_member` and
+// `pe_add_member` (built as 15 in people11-d7, renumbered when joined); the forward picker's
+// `pe_frequent_chats` (fix 5).
+pub const PE_ABI_VERSION: u32 = 16;
 
 /// Chats or messages one page may ask for.
 const MAX_PAGE: c_int = 500;
@@ -189,6 +195,21 @@ pub unsafe extern "C" fn pe_unread(engine: *mut c_void, request_id: u64) -> c_in
         engine.read(request_id, move |c| {
             let archived = (chats::count(c, Folder::Archived)?, chats::count_unread(c, Folder::Archived)?);
             Ok(rows::unread(chats::unread(c, now_ms)?, archived.0, archived.1))
+        })
+    })
+}
+
+/// The user's messages and changes still on their way to WhatsApp, which go at the next start: for
+/// the question before quitting (`UX-NOTIF-15`, D5b).
+///
+/// SAFETY: see `engine`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_sending(engine: *mut c_void, request_id: u64) -> c_int {
+    ffi_guard("pe_sending", WA_ERR_PANIC, || {
+        let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
+        engine.read(request_id, move |c| {
+            let (messages, changes) = crate::engine::query::sending::sending(c)?;
+            Ok(serde_json::json!({ "messages": messages, "changes": changes }).to_string())
         })
     })
 }

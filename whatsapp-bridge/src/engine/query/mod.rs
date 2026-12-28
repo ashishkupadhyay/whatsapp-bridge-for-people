@@ -7,9 +7,12 @@
 //! chat again if that is one of them (REL-INGEST-06).
 
 pub(crate) mod chats;
+pub(crate) mod frequent;
+pub(crate) mod incoming;
 pub(crate) mod info;
 pub(crate) mod mentions;
 pub(crate) mod messages;
+pub(crate) mod sending;
 #[cfg(test)]
 mod tests;
 
