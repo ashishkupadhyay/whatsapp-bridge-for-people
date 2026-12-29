@@ -37,7 +37,7 @@ async fn ben(ingest: &Ingest) -> i64 {
 
 async fn send_photo(ingest: &Ingest, chat: i64, wa_id: &'static str, album: Option<&'static str>) -> i64 {
     let file = photo(&format!("{wa_id}.enc"));
-    ingest.write(move |b| outgoing::send_media(b, chat, wa_id, &file, None, album, |_| Ok(()))).await.expect("stored").expect("sent")
+    ingest.write(move |b| outgoing::send_media(b, chat, wa_id, &file, None, album, |_, _| Ok(()))).await.expect("stored").expect("sent")
 }
 
 async fn due(ingest: &Ingest) -> Vec<String> {
@@ -195,11 +195,11 @@ async fn an_hd_copy_goes_after_its_photos_ack_and_its_file_stays_until_it_went()
         width: 4000,
         height: 2250,
     });
-    let id = ingest.write(move |b| outgoing::send_media(b, chat, "3EB0F9", &file, None, None, |_| Ok(()))).await.expect("stored").expect("sent");
+    let id = ingest.write(move |b| outgoing::send_media(b, chat, "3EB0F9", &file, None, None, |_, _| Ok(()))).await.expect("stored").expect("sent");
     assert_eq!(one(&ingest, "SELECT count(*) FROM outbox WHERE kind = 13 AND wa_id = '3EB0F9H'").await, 1);
     let now = super::ingest::now_ms();
     let waiting = ingest.store().read(move |c| outgoing::waiting(c, now)).await.expect("waiting");
-    assert_eq!(waiting.iter().map(|file| (file.copy, file.local_name.is_empty())).collect::<Vec<_>>(), [(0, false), (1, true)], "both upload; the HD copy keeps no copy here");
+    assert_eq!(waiting.iter().map(|file| (file.copy, file.local_name.is_empty())).collect::<Vec<_>>(), [(0, false), (1, false)], "both upload; each has its copy here");
 
     uploaded(&ingest, id).await;
     ingest.write(move |b| outgoing::uploaded(b, id, 1, "https://example.com/made-up-hd", "/made/up/hd", 1_800_000_000)).await.expect("uploaded");
@@ -212,9 +212,30 @@ async fn an_hd_copy_goes_after_its_photos_ack_and_its_file_stays_until_it_went()
     assert_eq!(finished, [(id, 0, "3EB0F9.enc".to_owned())], "the HD copy's file stays until it went");
 
     ack(&ingest, "3EB0F9H").await;
-    assert_eq!(one(&ingest, "SELECT count(*) FROM media WHERE hd = 1").await, 1, "the photo shows HD");
+    let hd = format!("SELECT count(*) FROM media WHERE hd = 1 AND local_path = '{id}.hd.jpg' AND size = 9000 AND width = 4000 AND direct_path = '/made/up/hd'");
+    assert_eq!(one(&ingest, hd.leak()).await, 1, "the photo shows HD and is the HD copy now");
+    assert_eq!(one(&ingest, format!("SELECT count(*) FROM left_file WHERE name = '{id}.jpg'").leak()).await, 1, "the standard copy leaves the media folder");
     let finished = ingest.store().read(outgoing::finished).await.expect("finished");
     assert_eq!(finished.len(), 2, "both files can go");
+    let keys: Vec<(i64, i64)> = finished.into_iter().map(|(msg_id, copy, _)| (msg_id, copy)).collect();
+    ingest.write(move |b| outgoing::forget(b, &keys)).await.expect("forget");
+    assert_eq!(one(&ingest, "SELECT count(*) FROM left_file").await, 1, "the HD copy stays");
+}
+
+#[tokio::test]
+async fn deleting_a_photo_before_its_hd_copy_went_takes_the_hd_copy_away() {
+    let (_folder, ingest) = start("outgoing-hd-delete").await;
+    let chat = ben(&ingest).await;
+    let mut file = photo("3EB0FC.enc");
+    file.hd = Some(outgoing::HdCopy { wa_id: "3EB0FCH".into(), enc_name: "3EB0FCH.enc".into(), file_len: 9, enc_len: 27, width: 4, height: 3, ..Default::default() });
+    let id = ingest.write(move |b| outgoing::send_media(b, chat, "3EB0FC", &file, None, None, |_, _| Ok(()))).await.expect("stored").expect("sent");
+    ingest.write(move |b| outgoing::stopped(b, id, 0, outgoing::REFUSED)).await.expect("refused");
+    assert!(ingest.write(move |b| sends::delete_unsent(b, id)).await.expect("delete"));
+    let keys: Vec<(i64, i64)> = ingest.store().read(outgoing::finished).await.expect("finished").into_iter().map(|(msg_id, copy, _)| (msg_id, copy)).collect();
+    assert_eq!(keys.len(), 2);
+    ingest.write(move |b| outgoing::forget(b, &keys)).await.expect("forget");
+    let names = format!("SELECT count(*) FROM left_file WHERE name IN ('{id}.jpg', '{id}.hd.jpg')");
+    assert_eq!(one(&ingest, names.leak()).await, 2, "both copies leave the media folder");
 }
 
 #[tokio::test]
@@ -223,7 +244,7 @@ async fn cancel_on_a_photo_holds_its_hd_copy_back() {
     let chat = ben(&ingest).await;
     let mut file = photo("3EB0FA.enc");
     file.hd = Some(outgoing::HdCopy { wa_id: "3EB0FAH".into(), enc_name: "3EB0FAH.enc".into(), file_len: 9, enc_len: 27, width: 4, height: 3, ..Default::default() });
-    let id = ingest.write(move |b| outgoing::send_media(b, chat, "3EB0FA", &file, None, None, |_| Ok(()))).await.expect("stored").expect("sent");
+    let id = ingest.write(move |b| outgoing::send_media(b, chat, "3EB0FA", &file, None, None, |_, _| Ok(()))).await.expect("stored").expect("sent");
     assert!(ingest.write(move |b| outgoing::cancel(b, id)).await.expect("cancel"));
     let now = super::ingest::now_ms();
     assert!(ingest.store().read(move |c| outgoing::waiting(c, now)).await.expect("waiting").is_empty(), "its HD copy doesn't upload alone");
@@ -234,7 +255,7 @@ async fn a_videos_hd_copy_keeps_its_own_sidecar_and_sides() {
     let chat = ben(&ingest).await;
     let mut file = Prepared { kind: outgoing::VIDEO, media_type: 1, mime: "video/mp4".into(), width: Some(1280), height: Some(720), duration_ms: Some(4200), sidecar: Some(vec![7; 10]), ..photo("3EB0FB.enc") };
     file.hd = Some(outgoing::HdCopy { wa_id: "3EB0FBH".into(), enc_name: "3EB0FBH.enc".into(), file_len: 9, enc_len: 27, sidecar: Some(vec![8; 20]), width: 1920, height: 1080, ..Default::default() });
-    let id = ingest.write(move |b| outgoing::send_media(b, chat, "3EB0FB", &file, None, None, |_| Ok(()))).await.expect("stored").expect("sent");
+    let id = ingest.write(move |b| outgoing::send_media(b, chat, "3EB0FB", &file, None, None, |_, _| Ok(()))).await.expect("stored").expect("sent");
     ingest.write(move |b| outgoing::uploaded(b, id, 1, "https://example.com/made-up-hd", "/made/up/hd", 1_800_000_000)).await.expect("uploaded");
     let ready = ingest.store().read(move |c| outgoing::ready(c, id, 1)).await.expect("read").expect("ready");
     assert_eq!((ready.upload.sidecar.map(|s| s.len()), ready.width, ready.height, ready.duration_ms), (Some(20), Some(1920), Some(1080), Some(4200)));
@@ -242,7 +263,7 @@ async fn a_videos_hd_copy_keeps_its_own_sidecar_and_sides() {
 /// A photo stored while the app makes its copies (`outgoing::PREPARING`), as `session::uploading::reserve` stores it.
 async fn reserve_photo(ingest: &Ingest, chat: i64, wa_id: &'static str) -> i64 {
     let file = Prepared { enc_len: outgoing::PREPARING, file_len: 0, media_key: vec![], file_sha256: vec![], file_enc_sha256: vec![], ..photo(&format!("{wa_id}.enc")) };
-    ingest.write(move |b| outgoing::send_media(b, chat, wa_id, &file, None, None, |_| Ok(()))).await.expect("stored").expect("sent")
+    ingest.write(move |b| outgoing::send_media(b, chat, wa_id, &file, None, None, |_, _| Ok(()))).await.expect("stored").expect("sent")
 }
 
 async fn waiting_ids(ingest: &Ingest) -> Vec<i64> {
@@ -264,7 +285,7 @@ async fn a_photo_shows_before_its_copies_are_made_and_uploads_once_they_are() {
     file.hd = Some(outgoing::HdCopy { wa_id: "3EB0P1HD".into(), enc_name: "3EB0P1HD.enc".into(), file_len: 5000, enc_len: 5018, width: 4096, height: 2304, ..Default::default() });
     let named = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let seen = named.clone();
-    let stored = ingest.write(move |b| outgoing::ready_media(b, id, &file, |name| {
+    let stored = ingest.write(move |b| outgoing::ready_media(b, id, &file, |name, _| {
         *seen.lock().expect("name") = name.to_owned();
         Ok(())
     }));
@@ -274,7 +295,7 @@ async fn a_photo_shows_before_its_copies_are_made_and_uploads_once_they_are() {
     assert_eq!(one(&ingest, "SELECT count(*) FROM media WHERE size = 1000 AND state = 2 AND length(media_key) = 32").await, 1);
     assert_eq!(one(&ingest, "SELECT count(*) FROM outbox WHERE kind = 13").await, 1, "the HD copy waits for the photo's ack");
     let file = photo("3EB0P1.enc");
-    assert!(!ingest.write(move |b| outgoing::ready_media(b, id, &file, |_| Ok(()))).await.expect("ready"), "only once");
+    assert!(!ingest.write(move |b| outgoing::ready_media(b, id, &file, |_, _| Ok(()))).await.expect("ready"), "only once");
 }
 
 #[tokio::test]
@@ -286,7 +307,7 @@ async fn cancel_and_delete_work_while_the_copies_are_made() {
     assert_eq!(one(&ingest, "SELECT count(*) FROM message WHERE wa_id = '3EB0P2' AND send_error = -1").await, 1, "Not sent");
     let mut file = photo("3EB0P2.enc");
     file.hd = Some(outgoing::HdCopy { wa_id: "3EB0P2HD".into(), enc_name: "3EB0P2HD.enc".into(), ..Default::default() });
-    assert!(ingest.write(move |b| outgoing::ready_media(b, id, &file, |_| Ok(()))).await.expect("ready"), "a cancelled one takes its file all the same");
+    assert!(ingest.write(move |b| outgoing::ready_media(b, id, &file, |_, _| Ok(()))).await.expect("ready"), "a cancelled one takes its file all the same");
     assert_eq!(one(&ingest, "SELECT count(*) FROM outbox WHERE kind IN (11, 13)").await, 0, "and doesn't go");
     assert!(ingest.write(move |b| sends::try_again(b, id)).await.expect("again"), "Try again sends it");
     assert_eq!(waiting_ids(&ingest).await, [id], "without the HD copy, as a stop leaves it");
@@ -295,7 +316,7 @@ async fn cancel_and_delete_work_while_the_copies_are_made() {
     assert!(ingest.write(move |b| outgoing::cancel(b, gone)).await.expect("cancel"));
     assert!(ingest.write(move |b| sends::delete_unsent(b, gone)).await.expect("delete"), "Delete while it is prepared");
     let file = photo("3EB0P3.enc");
-    assert!(!ingest.write(move |b| outgoing::ready_media(b, gone, &file, |_| Ok(()))).await.expect("ready"), "deleted: its files go");
+    assert!(!ingest.write(move |b| outgoing::ready_media(b, gone, &file, |_, _| Ok(()))).await.expect("ready"), "deleted: its files go");
 }
 
 #[tokio::test]

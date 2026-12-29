@@ -234,7 +234,8 @@ struct Made {
     /// The copy's ".part" name in the media folder; the store gives it its own.
     part: PathBuf,
     encrypted: PathBuf,
-    hd_encrypted: Option<PathBuf>,
+    /// The HD copy's, as `part` and `encrypted`.
+    hd: Option<(PathBuf, PathBuf)>,
 }
 
 impl Made {
@@ -242,8 +243,26 @@ impl Made {
     async fn remove(&self) {
         let _ = tokio::fs::remove_file(&self.part).await;
         let _ = tokio::fs::remove_file(&self.encrypted).await;
-        if let Some(hd) = &self.hd_encrypted {
-            let _ = tokio::fs::remove_file(hd).await;
+        if let Some((part, encrypted)) = &self.hd {
+            let _ = tokio::fs::remove_file(part).await;
+            let _ = tokio::fs::remove_file(encrypted).await;
+        }
+    }
+
+    /// Gives the copies in `folder` the names the store gave them (`outgoing::send_media`); an HD copy
+    /// the store didn't keep is deleted.
+    fn namer(&self, folder: PathBuf) -> impl FnOnce(&str, Option<&str>) -> std::io::Result<()> + Send + 'static {
+        let (part, hd_part) = (self.part.clone(), self.hd.as_ref().map(|(part, _)| part.clone()));
+        move |name, hd_name| {
+            std::fs::rename(&part, folder.join(name))?;
+            match (hd_part, hd_name) {
+                (Some(hd_part), Some(hd_name)) => std::fs::rename(&hd_part, folder.join(hd_name)),
+                (Some(hd_part), None) => {
+                    let _ = std::fs::remove_file(hd_part);
+                    Ok(())
+                }
+                (None, _) => Ok(()),
+            }
         }
     }
 }
@@ -276,7 +295,7 @@ async fn make(request: Request, (wa_id, hd_wa_id): (&str, String), outgoing_fold
     };
     upload_log(&format!("a file of {len} bytes was copied and encrypted in {} ms", started.elapsed().as_millis()));
     let hd = match request.hd.filter(|_| [outgoing::IMAGE, outgoing::VIDEO].contains(&request.kind)) {
-        Some(hd) => match hd_copy(hd, hd_wa_id, outgoing_folder, library, limits).await {
+        Some(hd) => match hd_copy(hd, hd_wa_id, (&request.folder, outgoing_folder), library, limits).await {
             Ok(made) => made,
             Err(why) => {
                 let _ = tokio::fs::remove_file(part_of(&copy)).await;
@@ -286,7 +305,7 @@ async fn make(request: Request, (wa_id, hd_wa_id): (&str, String), outgoing_fold
         },
         None => None,
     };
-    let hd_encrypted = hd.as_ref().map(|hd| outgoing_folder.join(&hd.enc_name));
+    let hd_files = hd.as_ref().map(|hd| (part_of(&request.folder.join(&hd.wa_id)), outgoing_folder.join(&hd.enc_name)));
     let file = outgoing::Prepared {
         kind: request.kind,
         media_type: request.media_type,
@@ -308,7 +327,7 @@ async fn make(request: Request, (wa_id, hd_wa_id): (&str, String), outgoing_fold
         enc_name,
         hd,
     };
-    Ok(Made { file, part: part_of(&copy), encrypted, hd_encrypted })
+    Ok(Made { file, part: part_of(&copy), encrypted, hd: hd_files })
 }
 
 /// Checks, copies and encrypts the user's file, then stores its message under `wa_id` (`outgoing::
@@ -323,10 +342,8 @@ pub(crate) async fn store_file(
 ) -> Result<i64, NotStored> {
     let (folder, quoted, album) = (request.folder.clone(), request.quoted, request.album.clone());
     let made = make(request, (&wa_id, hd_wa_id), outgoing_folder, limits).await?;
-    let (file, named) = (made.file.clone(), made.part.clone());
-    let stored = ingest
-        .write(move |b| outgoing::send_media(b, chat, &wa_id, &file, quoted, album.as_deref(), |name| std::fs::rename(&named, folder.join(name))))
-        .await;
+    let (file, name_file) = (made.file.clone(), made.namer(folder));
+    let stored = ingest.write(move |b| outgoing::send_media(b, chat, &wa_id, &file, quoted, album.as_deref(), name_file)).await;
     let answer = match stored {
         Ok(Ok(id)) => return Ok(id),
         Ok(Err(refused)) => NotStored::Refused(refused),
@@ -357,7 +374,7 @@ pub(crate) async fn reserve(ingest: &Ingest, chat: i64, wa_id: String, request: 
         ..outgoing::Prepared::default()
     };
     let (quoted, album) = (request.quoted, request.album);
-    match ingest.write(move |b| outgoing::send_media(b, chat, &wa_id, &file, quoted, album.as_deref(), |_| Ok(()))).await {
+    match ingest.write(move |b| outgoing::send_media(b, chat, &wa_id, &file, quoted, album.as_deref(), |_, _| Ok(()))).await {
         Ok(Ok(id)) => Ok(id),
         Ok(Err(refused)) => Err(NotStored::Refused(refused)),
         Err(error) => Err(NotStored::Store(error)),
@@ -391,8 +408,8 @@ pub(crate) async fn fill(
             return Err(why);
         }
     };
-    let (file, named) = (made.file.clone(), made.part.clone());
-    match ingest.write(move |b| outgoing::ready_media(b, id, &file, |name| std::fs::rename(&named, folder.join(name)))).await {
+    let (file, name_file) = (made.file.clone(), made.namer(folder));
+    match ingest.write(move |b| outgoing::ready_media(b, id, &file, name_file)).await {
         Ok(true) => Ok(true),
         Ok(false) => {
             made.remove().await;
@@ -404,13 +421,14 @@ pub(crate) async fn fill(
         }
     }
 }
-/// Encrypts a photo's or video's HD copy into the outgoing folder, without a copy in the media
-/// folder. One over WhatsApp's limit for its kind goes without its HD copy; one that can't be read
-/// stops the send, as the file itself would.
+/// Copies a photo's or video's HD copy into the media folder (as "<its WhatsApp ID>.part"; the store
+/// names it) and encrypts it into the outgoing folder, as the file itself. One over WhatsApp's limit
+/// for its kind goes without its HD copy; one that can't be read stops the send, as the file itself
+/// would.
 async fn hd_copy(
     hd: HdRequest,
     wa_id: String,
-    outgoing_folder: &Path,
+    (media_folder, outgoing_folder): (&Path, &Path),
     library: MediaType,
     limits: crate::MediaLimits,
 ) -> Result<Option<outgoing::HdCopy>, NotStored> {
@@ -423,10 +441,10 @@ async fn hd_copy(
         return Ok(None);
     }
     let enc_name = format!("{wa_id}.enc");
-    let (source, encrypted) = (hd.source.clone(), outgoing_folder.join(&enc_name));
-    let made = tokio::task::spawn_blocking(move || prepare(&source, None, &encrypted, library, None)).await;
+    let (source, copy, encrypted) = (hd.source.clone(), media_folder.join(&wa_id), outgoing_folder.join(&enc_name));
+    let made = tokio::task::spawn_blocking(move || prepare(&source, Some(&copy), &encrypted, library, None)).await;
     let Ok(Ok(made)) = made else {
-        upload_log("an HD copy couldn't be encrypted");
+        upload_log("an HD copy couldn't be copied or encrypted");
         return Err(NotStored::Io);
     };
     Ok(Some(outgoing::HdCopy {
@@ -494,7 +512,7 @@ pub(crate) async fn keep_uploading(
             }
         }
         committed.borrow_and_update();
-        finish(&ingest, &outgoing).await;
+        finish(&ingest, &outgoing, &media).await;
         let now = now_ms();
         if connected(&status) && busy.len() < AT_ONCE {
             let waiting = ingest.store().read(move |c| outgoing::waiting(c, now)).await.unwrap_or_default();
@@ -617,9 +635,10 @@ async fn note(ingest: &Ingest, status: &watch::Receiver<Status>, ended: Finished
     }
 }
 
-/// Deletes the encrypted files whose work is over. Read first: a write is a revision, which wakes
-/// the loops (REL-SEND-07).
-async fn finish(ingest: &Ingest, outgoing: &Path) {
+/// Deletes the encrypted files whose work is over, and in the media folder the copies they leave
+/// (`outgoing::forget`, a standard copy its HD copy replaced). Read first: a write is a revision,
+/// which wakes the loops (REL-SEND-07).
+async fn finish(ingest: &Ingest, outgoing: &Path, media: &Downloads) {
     let done = ingest.store().read(outgoing::finished).await.unwrap_or_default();
     if done.is_empty() {
         return;
@@ -629,7 +648,9 @@ async fn finish(ingest: &Ingest, outgoing: &Path) {
         let _ = tokio::fs::remove_file(outgoing.join(name)).await;
     }
     let keys: Vec<(i64, i64)> = done.into_iter().map(|(msg_id, copy, _)| (msg_id, copy)).collect();
-    let _ = ingest.write(move |b| outgoing::forget(b, &keys)).await;
+    if ingest.write(move |b| outgoing::forget(b, &keys)).await.is_ok() {
+        media.remove_left().await;
+    }
 }
 
 /// Once a run: deletes what the store doesn't name in the outgoing folder (a crash while a file was

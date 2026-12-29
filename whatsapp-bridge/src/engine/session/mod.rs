@@ -33,6 +33,8 @@ mod inspect_pins;
 mod inspect_d10;
 #[cfg(test)]
 mod inspect_d11;
+#[cfg(test)]
+mod inspect_d12;
 mod members;
 #[cfg(test)]
 mod members_tests;

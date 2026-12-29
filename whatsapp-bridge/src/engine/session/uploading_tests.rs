@@ -246,3 +246,68 @@ async fn a_file_over_whatsapps_limit_is_refused_before_anything_is_written() {
     assert_eq!(one(&s.ingest, "SELECT count(*) FROM message WHERE wa_id = '3EB0UP4'").await, 0);
     assert!(!s.outgoing.exists() || std::fs::read_dir(&s.outgoing).expect("outgoing").next().is_none(), "nothing written");
 }
+
+/// A photo with its HD copy, made up, stored and uploaded by the loop; `then` ends the HD copy, as an
+/// ack or a refusal would. Returns the message's ID once the loop has finished with both.
+async fn hd_photo(s: &Setup, wa_id: &'static str, hd_wa_id: &'static str, then: impl FnOnce(&mut crate::engine::batch::Batch, i64) -> Result<(), crate::engine::store::StoreError> + Send + 'static) -> i64 {
+    let hd_source = s.source.with_file_name("made-up-source-hd.jpg");
+    std::fs::write(&hd_source, vec![7_u8; 30_000]).expect("hd source");
+    let mut asked = request(s.source.clone(), s.media.clone());
+    asked.hd = Some(super::uploading::HdRequest { source: hd_source, width: 4000, height: 3000 });
+    let id = store_file(&s.ingest, s.chat, (wa_id.into(), hd_wa_id.into()), asked, &s.outgoing, no_limits()).await.expect("stored");
+    assert!(s.media.join(format!("{id}.jpg")).is_file() && s.media.join(format!("{id}.hd.jpg")).is_file(), "both copies have their names");
+    assert!(std::fs::read_dir(&s.media).expect("media").all(|entry| !entry.expect("entry").file_name().to_string_lossy().ends_with(".part")));
+    assert_eq!(one(&s.ingest, format!("SELECT count(*) FROM upload WHERE copy = 1 AND local_name = '{id}.hd.jpg'").leak()).await, 1);
+
+    let server = Arc::new(Server::default());
+    let downloads = Arc::new(Downloads::new(s.ingest.clone(), Box::new(NoFetch), 1 << 30));
+    downloads.remember(&s.media);
+    let (_status, connected) = watch::channel(up());
+    let (stop, stopping) = watch::channel(false);
+    let uploader: Arc<dyn Uploader> = server.clone();
+    let loop_ = tokio::spawn(keep_uploading(s.ingest.clone(), uploader, connected, stopping, s.outgoing.clone(), downloads));
+    timeout(Duration::from_secs(10), async {
+        while one(&s.ingest, "SELECT count(*) FROM upload WHERE uploaded_ms > 0").await < 2 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("both uploaded");
+    let sql = format!("UPDATE message SET ack = 1 WHERE wa_id = '{wa_id}'");
+    s.ingest.write(move |b| crate::engine::store::sql::sql!(b.c, &sql).map(drop)).await.expect("acked");
+    s.ingest.write(move |b| then(b, id)).await.expect("the HD copy ended");
+    timeout(Duration::from_secs(10), async {
+        while one(&s.ingest, "SELECT count(*) FROM upload").await > 0 || one(&s.ingest, "SELECT count(*) FROM left_file").await > 0 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("finished");
+    stop.send_replace(true);
+    timeout(Duration::from_secs(10), loop_).await.expect("ends").expect("ran");
+    id
+}
+
+#[tokio::test]
+async fn an_hd_copy_that_went_replaces_the_standard_copy_in_the_media_folder() {
+    let _turn = ONE_LOOP.lock().await;
+    let s = setup("uploading-hd", 20_000).await;
+    let chat = s.chat;
+    let id = hd_photo(&s, "3EB0UP5", "3EB0UP5H", move |b, _| outgoing::acked_without_message(b, chat, "3EB0UP5H").map(drop)).await;
+    assert!(!s.media.join(format!("{id}.jpg")).exists(), "the standard copy went: nothing is kept twice");
+    assert!(s.media.join(format!("{id}.hd.jpg")).is_file());
+    let row = format!("SELECT count(*) FROM media WHERE hd = 1 AND local_path = '{id}.hd.jpg' AND size = 30000 AND width = 4000 AND height = 3000 AND state = 2");
+    assert_eq!(one(&s.ingest, row.leak()).await, 1, "Message info, the viewer, Save and Forward read the HD copy");
+    assert!(std::fs::read_dir(&s.outgoing).expect("outgoing").next().is_none(), "no encrypted file is left");
+}
+
+#[tokio::test]
+async fn an_hd_copy_that_cant_go_leaves_the_standard_copy_without_the_hd_mark() {
+    let _turn = ONE_LOOP.lock().await;
+    let s = setup("uploading-hd-refused", 20_000).await;
+    let id = hd_photo(&s, "3EB0UP6", "3EB0UP6H", |b, id| outgoing::stopped(b, id, 1, outgoing::REFUSED)).await;
+    assert!(s.media.join(format!("{id}.jpg")).is_file(), "the standard copy stays");
+    assert!(!s.media.join(format!("{id}.hd.jpg")).exists(), "the HD copy went");
+    let row = format!("SELECT count(*) FROM media WHERE hd = 0 AND local_path = '{id}.jpg' AND size = 20000");
+    assert_eq!(one(&s.ingest, row.leak()).await, 1);
+}

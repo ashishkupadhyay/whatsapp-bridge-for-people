@@ -148,7 +148,7 @@ async fn d11_test_of_29_dec() {
 
 /// A message's fields as the wire has them: number, wire type, and a varint's value, one level, and
 /// one more for length-delimited fields named in `open` (numbers only, no content).
-fn wire(raw: &[u8], open: &[u64], depth: usize) -> String {
+pub(super) fn wire(raw: &[u8], open: &[u64], depth: usize) -> String {
     fn varint(raw: &mut &[u8]) -> Option<u64> {
         let mut value = 0u64;
         for shift in (0..64).step_by(7) {

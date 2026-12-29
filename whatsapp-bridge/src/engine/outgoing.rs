@@ -73,8 +73,10 @@ pub(crate) struct Prepared {
     pub(crate) hd: Option<HdCopy>,
 }
 
-/// A photo's HD copy as the preparation made it: only its encrypted file is kept, in the outgoing
-/// folder. One that is gone can't be made again, so the HD copy alone is "not sent"; the photo went.
+/// A photo's or video's HD copy as the preparation made it: its encrypted file in the outgoing folder,
+/// and its copy in the media folder under `hd_name`, which the message takes once the HD copy went
+/// (d12, 29 Dec retest: the message kept only the standard copy, so Message info, the viewer, Save and
+/// Forward showed and gave that one, as the phone doesn't). One that can't go leaves the standard copy.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct HdCopy {
     /// Its own message's WhatsApp ID.
@@ -117,10 +119,15 @@ pub(crate) fn local_name(id: i64, extension: &str) -> String {
     format!("{id}.{extension}")
 }
 
+/// Its HD copy's name there, beside it until it went.
+pub(crate) fn hd_name(id: i64, extension: &str) -> String {
+    format!("{id}.hd.{extension}")
+}
+
 /// The user sent `file` in `chat` under the WhatsApp ID `wa_id`: the message, its file and its outbox
 /// row, as `sends::send_text_with` stores a text. `name_file` gives the copied file its name in the
 /// media folder once the message has its ID, inside the transaction, so that a row never names a file
-/// that isn't there. `album`: the header this photo or video belongs to (`new_album`). Returns the
+/// that isn't there, and its HD copy's, if it is kept (`hd_name`). `album`: the header this photo or video belongs to (`new_album`). Returns the
 /// message's ID.
 pub(crate) fn send_media(
     b: &mut Batch,
@@ -129,7 +136,7 @@ pub(crate) fn send_media(
     file: &Prepared,
     quoted: Option<i64>,
     album: Option<&str>,
-    name_file: impl FnOnce(&str) -> std::io::Result<()>,
+    name_file: impl FnOnce(&str, Option<&str>) -> std::io::Result<()>,
 ) -> Result<Result<i64, Refused>, StoreError> {
     match super::sends::writing(b.c, chat)? {
         None => return Ok(Err(Refused::NoChat)),
@@ -142,7 +149,8 @@ pub(crate) fn send_media(
     let (id, now) = (b.new_msg_id(), b.now_ms);
     let expires_ms = if expiry_s > 0 { now + expiry_s * 1000 } else { 0 };
     let name = local_name(id, &file.extension);
-    if let Err(error) = name_file(&name) {
+    let hd = file.hd.as_ref().map(|hd| (hd, hd_name(id, &file.extension)));
+    if let Err(error) = name_file(&name, hd.as_ref().map(|(_, name)| name.as_str())) {
         return Err(StoreError::File(error.kind()));
     }
     let details = album.map(|album| serde_json::json!({ "album": album }).to_string());
@@ -211,8 +219,8 @@ pub(crate) fn send_media(
         id,
     )?;
     crate::engine::ingest::receipts::keep_recipients(b, chat, wa_id)?;
-    if let Some(hd) = &file.hd {
-        keep_hd_copy(b, id, chat, file.media_type, hd)?;
+    if let Some((hd, hd_name)) = &hd {
+        keep_hd_copy(b, id, chat, file.media_type, hd, hd_name)?;
     }
     if let Some(quoted) = quoted {
         let answered = super::replies::answer(b, id, chat, quoted)?;
@@ -230,12 +238,12 @@ pub(crate) fn send_media(
 /// the copy the app made, encrypted, and its HD copy. A picture Windows couldn't read comes as a
 /// document. `false`: it isn't waiting for its file any more (deleted meanwhile): the caller deletes
 /// the files. One cancelled meanwhile takes its file all the same, so that "Try again" can send it;
-/// its HD copy stays out, as a stop leaves it.
+/// its HD copy stays out, as a stop leaves it: `name_file` gets no name for it then, and deletes it.
 pub(crate) fn ready_media(
     b: &mut Batch,
     msg_id: i64,
     file: &Prepared,
-    name_file: impl FnOnce(&str) -> std::io::Result<()>,
+    name_file: impl FnOnce(&str, Option<&str>) -> std::io::Result<()>,
 ) -> Result<bool, StoreError> {
     let found: Option<(i64, i64)> = row!(
         b.c,
@@ -247,7 +255,8 @@ pub(crate) fn ready_media(
     )?;
     let Some((chat, stopped)) = found else { return Ok(false) };
     let name = local_name(msg_id, &file.extension);
-    if let Err(error) = name_file(&name) {
+    let hd = file.hd.as_ref().filter(|_| stopped == 0).map(|hd| (hd, hd_name(msg_id, &file.extension)));
+    if let Err(error) = name_file(&name, hd.as_ref().map(|(_, name)| name.as_str())) {
         return Err(StoreError::File(error.kind()));
     }
     // A document isn't in an album, as one sent at once isn't.
@@ -299,25 +308,26 @@ pub(crate) fn ready_media(
         file.sidecar.as_deref(),
         msg_id,
     )?;
-    if let Some(hd) = file.hd.as_ref().filter(|_| stopped == 0) {
-        keep_hd_copy(b, msg_id, chat, file.media_type, hd)?;
+    if let Some((hd, hd_name)) = &hd {
+        keep_hd_copy(b, msg_id, chat, file.media_type, hd, hd_name)?;
     }
     b.touch(chat);
     b.count("files_ready_after_their_bubble");
     Ok(true)
 }
 
-/// The HD copy of photo or video `msg_id` in `chat`: its upload and its own outbox row, which goes
-/// after its message's ack (D4b).
-fn keep_hd_copy(b: &mut Batch, msg_id: i64, chat: i64, media_type: i64, hd: &HdCopy) -> Result<(), StoreError> {
+/// The HD copy of photo or video `msg_id` in `chat`, in the media folder as `name`: its upload and its
+/// own outbox row, which goes after its message's ack (D4b).
+fn keep_hd_copy(b: &mut Batch, msg_id: i64, chat: i64, media_type: i64, hd: &HdCopy, name: &str) -> Result<(), StoreError> {
     sql!(
         b.c,
         "INSERT INTO upload (msg_id, copy, wa_id, media_type, local_name, enc_name, file_len, enc_len, media_key, file_sha256,
                              file_enc_sha256, sidecar, width, height)
-         VALUES (?, 1, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         msg_id,
         hd.wa_id.as_str(),
         media_type,
+        name,
         hd.enc_name.as_str(),
         hd.file_len,
         hd.enc_len,
@@ -393,9 +403,29 @@ pub(crate) fn album_counts(payload: Option<&[u8]>) -> (u32, u32) {
 /// WhatsApp's ack of a header or an HD copy, which have no message row of their own. True when it
 /// was one.
 pub(crate) fn acked_without_message(b: &mut Batch, chat: i64, wa_id: &str) -> Result<bool, StoreError> {
-    // An HD copy that went: its photo shows "HD" (UX-CHAT-35).
+    // An HD copy that went: its photo or video shows "HD" (UX-CHAT-35) and is the HD copy from now
+    // on, as a received pair is (`ingest::messages::add_media`); the standard copy leaves the media
+    // folder with its video frame (`left_file`). One stored before its copy was kept here (local name
+    // empty) keeps its file.
     let hd_of: Option<i64> = row!(b.c, BigInt, "SELECT msg_id FROM outbox WHERE kind = ? AND chat_id = ? AND wa_id = ?", HD_COPY, chat, wa_id)?;
     if let Some(msg_id) = hd_of {
+        sql!(
+            b.c,
+            "INSERT OR IGNORE INTO left_file (name)
+             SELECT f.local_path FROM media AS f JOIN upload AS u ON u.msg_id = f.msg_id AND u.copy = 1
+             WHERE f.msg_id = ? AND f.local_path IS NOT NULL AND u.local_name <> '' AND f.local_path <> u.local_name",
+            msg_id,
+        )?;
+        sql!(
+            b.c,
+            "UPDATE media SET hd = 1, size = u.file_len, width = coalesce(u.width, media.width), height = coalesce(u.height, media.height),
+                 media_key = u.media_key, file_sha256 = u.file_sha256, file_enc_sha256 = u.file_enc_sha256,
+                 direct_path = coalesce(u.direct_path, media.direct_path), local_path = u.local_name, state = ?, frame_size = 0, used_ms = ?
+             FROM upload AS u WHERE u.msg_id = media.msg_id AND u.copy = 1 AND u.local_name <> '' AND media.msg_id = ?",
+            super::media::files::HERE,
+            b.now_ms,
+            msg_id,
+        )?;
         sql!(b.c, "UPDATE media SET hd = 1 WHERE msg_id = ?", msg_id)?;
         sql!(b.c, "UPDATE message SET rev = ? WHERE msg_id = ?", b.rev, msg_id)?;
         b.touch(chat);
@@ -700,8 +730,19 @@ pub(crate) fn finished(c: &mut SqliteConnection) -> Result<Vec<(i64, i64, String
     )
 }
 
+/// An HD copy that the message didn't take (it couldn't go, or the message went) leaves the media
+/// folder too (`left_file`).
 pub(crate) fn forget(b: &mut Batch, done: &[(i64, i64)]) -> Result<(), StoreError> {
     for (msg_id, copy) in done {
+        sql!(
+            b.c,
+            "INSERT OR IGNORE INTO left_file (name)
+             SELECT u.local_name FROM upload AS u
+             WHERE u.msg_id = ? AND u.copy = ? AND u.copy = 1 AND u.local_name <> ''
+               AND NOT EXISTS (SELECT 1 FROM media AS f WHERE f.msg_id = u.msg_id AND f.local_path = u.local_name)",
+            *msg_id,
+            *copy,
+        )?;
         sql!(b.c, "DELETE FROM upload WHERE msg_id = ? AND copy = ?", *msg_id, *copy)?;
     }
     // A file's message that went before it was sent: nothing to write any more.

@@ -255,8 +255,8 @@ fn mentioning(q: &Quoted) -> MessageField<wa::ContextInfo> {
 /// what the store has: the words, a picture's thumbnail, and the file's keys, which let the other
 /// side open it as it would the message itself. A kind this version can't rebuild goes as its words.
 /// The reply says it was chosen by the user (`quotedType` EXPLICIT), as every reply from the phone
-/// does: 870 of 870 in a recorded history (d10 test of 2026-12-29: the phone showed a reply to a grid
-/// from People without "6 photos"; this was the one field that differed, which is a guess at the cause).
+/// does: 870 of 870 in a recorded history. It was not why the phone once showed a reply to a grid
+/// from People without "6 photos" (d10 test): after a restart of both the phone showed it (d12 retest).
 pub(crate) fn context_info(quoted: &Quoted) -> wa::ContextInfo {
     wa::ContextInfo {
         stanza_id: Some(quoted.wa_id.clone()),
