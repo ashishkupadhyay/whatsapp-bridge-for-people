@@ -50,8 +50,9 @@ mod members;
 // `pe_pin_album`, and a pin's `album`. 16: notifications (D5a, D5b): the `engineIncoming` event with
 // reactions, and `pe_sending`; forwarding (D5c): `pe_forward`; Add to group (D6): `pe_is_member` and
 // `pe_add_member` (built as 15 in people11-d7, renumbered when joined); the forward picker's
-// `pe_frequent_chats` (fix 5).
-pub const PE_ABI_VERSION: u32 = 16;
+// `pe_frequent_chats` (fix 5). 17: a photo's or video's bubble before its copies (d9 retest):
+// `pe_start_media` and `pe_media_ready`; a whole grid's reaction, `pe_react_album`; message info's `hd`.
+pub const PE_ABI_VERSION: u32 = 17;
 
 /// Chats or messages one page may ask for.
 const MAX_PAGE: c_int = 500;

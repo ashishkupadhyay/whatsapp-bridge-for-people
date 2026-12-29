@@ -134,6 +134,21 @@ async fn a_delete_for_everyone_never_looks_done_before_the_ack() {
 }
 
 #[tokio::test]
+async fn the_users_own_message_is_deleted_for_everyone_only_within_60_hours() {
+    let (_folder, ingest) = start("changes-revoke-limit").await;
+    let (_, _, mine) = chat_with_ben(&ingest).await;
+    // A minute inside the limit (the phone still offered it at 59 h 41 min).
+    run(&ingest, "UPDATE message SET ts_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER) - 60 * 3600 * 1000 + 60000 WHERE wa_id = 'M1'").await;
+    assert!(ingest.write(move |b| changes::delete_for_everyone(b, mine)).await.expect("stored"), "inside 60 hours");
+    run(&ingest, "DELETE FROM outbox").await;
+    // A minute past it (the phone no longer offered it at 60 h 45 min).
+    run(&ingest, "UPDATE message SET ts_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER) - 60 * 3600 * 1000 - 60000 WHERE wa_id = 'M1'").await;
+    assert!(!ingest.write(move |b| changes::delete_for_everyone(b, mine)).await.expect("stored"), "past 60 hours");
+    assert_eq!(one(&ingest, "SELECT count(*) FROM outbox WHERE kind = 6").await, 0, "nothing asked of WhatsApp");
+    assert_eq!(changes::DELETE_FOR_EVERYONE_MS, 216_000_000);
+}
+
+#[tokio::test]
 async fn a_groups_admin_may_delete_anyones_message_for_everyone() {
     let (_folder, ingest) = start("changes-admin").await;
     play(&ingest, &[message(GROUP, BEN, "G1", 10, text("hello"))]).await;
@@ -340,6 +355,34 @@ async fn a_whole_album_is_pinned_by_its_header() {
     let due = ingest.store().read(move |c| changes::due(c, now)).await.expect("read");
     assert!(due.iter().any(|change| change.msg_id == header), "the header's changes go at once: WhatsApp has the album");
     assert!(!ingest.write(move |b| changes::pin_album(b, s1, 604_800)).await.expect("stored"), "a message of no album");
+
+    // d9 retest: a reaction to the whole grid is its header's too, and every item shows it; a reply to
+    // the grid quotes the header, and says the album's photos and videos with the first one's place.
+    assert!(ingest.write(move |b| changes::react_album(b, a2, "x")).await.expect("stored"));
+    assert_eq!(number(&ingest, format!("SELECT count(*) FROM reaction WHERE msg_id = {header} AND sender_key = 0 AND emoji = 'x'")).await, 1);
+    assert!(!ingest.write(move |b| changes::react_album(b, s1, "x")).await.expect("stored"), "a message of no album");
+    ingest
+        .write(move |b| {
+            sql!(
+                b.c,
+                "UPDATE message SET quoted_wa_id = 'ALB1', quoted_sender_key = (SELECT sender_key FROM message WHERE msg_id = ?), quoted_kind = 0 WHERE msg_id = ?",
+                a1,
+                s1,
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("stored");
+    let page = ingest.store().read(move |c| super::query::messages::page(c, chat, super::query::messages::Part::Newest, 50)).await.expect("read");
+    let of = |id: i64| page.messages.iter().find(|message| message.row.id == id).expect("on the page");
+    for item in [a1, a2] {
+        assert_eq!(of(item).album_reactions.iter().map(|reaction| reaction.emoji.as_str()).collect::<Vec<_>>(), ["x"], "the grid's reaction");
+        assert!(of(item).reactions.is_empty(), "not the item's own");
+    }
+    let reply = of(s1);
+    let quote = reply.quote.as_ref().expect("a quote");
+    assert_eq!((quote.kind, quote.msg_id), (Some(2), Some(a1)), "a photo's icon, and the first item's place");
+    assert_eq!(reply.quoted_album, Some(super::query::messages::QuotedAlbum { photos: 1, videos: 1 }));
 }
 
 #[tokio::test]
@@ -355,4 +398,21 @@ async fn a_change_to_the_users_message_waits_for_it_and_one_to_a_failed_one_goes
     ingest.write(changes::drop_dead).await.expect("dropped");
     assert_eq!(one(&ingest, "SELECT count(*) FROM outbox WHERE kind = 4").await, 0);
     assert_eq!(one(&ingest, "SELECT count(*) FROM reaction WHERE sender_key = 0 AND emoji = '👍'").await, 0, "put back");
+}
+
+#[tokio::test]
+async fn a_read_receipt_for_an_edit_counts_for_the_edited_message() {
+    let (_folder, ingest) = start("changes-edit-read").await;
+    let (chat, _, mine) = chat_with_ben(&ingest).await;
+    assert_eq!(ingest.write(move |b| changes::edit(b, mine, "mine, better", 20 * 60_000)).await.expect("stored"), Ok(()));
+    written(&ingest, Kind::Edit, Some("3EB0EDIT2")).await;
+    ack(&ingest, BEN, "3EB0EDIT2", None).await;
+    assert_eq!(one(&ingest, "SELECT count(*) FROM message WHERE wa_id = 'M1' AND json_extract(details, '$.edit_id') = '3EB0EDIT2'").await, 1);
+
+    // Ben reads the chat after the edit: his receipt answers the edit's ID (d9 retest).
+    let ben = number(&ingest, format!("SELECT person_id FROM chat WHERE chat_id = {chat}")).await;
+    let read = super::ingest::receipts::READ;
+    ingest.write(move |b| super::ingest::receipts::received(b, chat, "3EB0EDIT2", ben, read, 1_000)).await.expect("stored");
+    assert_eq!(one(&ingest, "SELECT ack FROM message WHERE wa_id = 'M1'").await, read, "blue, as on the phone");
+    assert_eq!(one(&ingest, "SELECT count(*) FROM receipt").await, 1, "Message info has the reader");
 }

@@ -274,6 +274,20 @@ fn fill(b: &mut Batch, stored: Stored, arrival: &Arrival, body: &Body, ts_source
     add_files(b, stored.id, body)
 }
 
+/// The ID an edit of the user's own message `msg` went as. Whoever reads the message after the edit
+/// answers that ID, not the message's (d9 retest: an edited message stayed grey here and was blue on
+/// the phone), so `receipts::received` takes it as the message's. Only the newest is kept.
+pub(crate) fn keep_edit_id(b: &mut Batch, msg: i64, edit_id: &str) -> Result<(), StoreError> {
+    sql!(
+        b.c,
+        "UPDATE message SET details = json_set(coalesce(details, '{}'), '$.edit_id', ?)
+         WHERE msg_id = ? AND sender_key = 0 AND (details IS NULL OR (json_valid(details) AND json_type(details) = 'object'))",
+        edit_id,
+        msg,
+    )?;
+    Ok(())
+}
+
 fn edit(b: &mut Batch, arrival: &Arrival, target: &str, body: &Body) -> Result<(), StoreError> {
     let Some(stored) = find_or_add(b, arrival.chat, arrival.sender, target)? else { return Ok(()) };
     if stored.deleted || stored.edited_ts_ms >= arrival.ts_ms.max(1) {
@@ -301,6 +315,10 @@ fn edit(b: &mut Batch, arrival: &Arrival, target: &str, body: &Body) -> Result<(
         b.rev,
         stored.id,
     )?;
+    // The user's edit from the phone: its receipts come under its own ID too.
+    if arrival.sender == ME {
+        keep_edit_id(b, stored.id, arrival.wa_id)?;
+    }
     b.count("edits");
     b.touch(arrival.chat);
     Ok(())
@@ -388,6 +406,17 @@ pub(crate) fn react(
     )?;
     if changed > 0 {
         sql!(b.c, "UPDATE message SET rev = ? WHERE msg_id = ?", b.rev, stored.id)?;
+        // A reaction to a whole grid is on its album's header: the grid's items show it (d9 retest).
+        sql!(
+            b.c,
+            "UPDATE message SET rev = ? WHERE chat_id = ? AND sender_key = ? AND kind IN (2, 3) AND json_valid(details)
+               AND json_extract(details, '$.album') = ? AND EXISTS (SELECT 1 FROM message WHERE msg_id = ? AND kind = 0)",
+            b.rev,
+            chat,
+            author,
+            wa_id,
+            stored.id,
+        )?;
         b.count("reactions");
         b.touch(chat);
         if live && author == ME && sender != ME && !emoji.is_empty() {
@@ -400,6 +429,11 @@ pub(crate) fn react(
 /// The row of a message something refers to, made if it isn't there. `None` if that can't be an ID.
 pub(crate) fn row_for(b: &mut Batch, chat: i64, sender: i64, wa_id: &str) -> Result<Option<i64>, StoreError> {
     Ok(find_or_add(b, chat, sender, wa_id)?.map(|stored| stored.id))
+}
+
+/// The row of `wa_id` when it is stored; unlike `row_for`, none is added to wait for it.
+pub(crate) fn stored_row(b: &mut Batch, chat: i64, sender: i64, wa_id: &str) -> Result<Option<i64>, StoreError> {
+    Ok(find(b, chat, sender, wa_id)?.map(|stored| stored.id))
 }
 
 fn find_or_add(b: &mut Batch, chat: i64, sender: i64, wa_id: &str) -> Result<Option<Stored>, StoreError> {

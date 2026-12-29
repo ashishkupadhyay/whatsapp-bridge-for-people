@@ -388,14 +388,18 @@ pub(crate) fn acked(b: &mut Batch, chat: i64, wa_id: &str, refused: bool) -> Res
 }
 
 /// The user's "Try again" on a message that wasn't sent: back in the outbox under the same ID, at
-/// the end of its chat's queue. `false`: it isn't such a message.
+/// the end of its chat's queue. It counts as sent now, as on the phone (d9 test of 2026-12-29: a
+/// photo cancelled at 00:51 and sent again showed 01:15 there): its time, and so its place in the
+/// chat and the chat list's time, are the retry's. `false`: it isn't such a message.
 pub(crate) fn try_again(b: &mut Batch, msg_id: i64) -> Result<bool, StoreError> {
     let found: Option<(i64, String)> = row!(
         b.c,
         (BigInt, Text),
-        "UPDATE message SET send_error = NULL, rev = ? WHERE msg_id = ? AND sender_key = 0 AND ack = 0
+        "UPDATE message SET send_error = NULL, ts_ms = ?, local_ts_ms = ?, ts_source = 1, rev = ? WHERE msg_id = ? AND sender_key = 0 AND ack = 0
              AND send_error IS NOT NULL AND kind = 1 AND revoked = 0 AND deleted_for_me = 0
          RETURNING chat_id, wa_id",
+        b.now_ms,
+        b.now_ms,
         b.rev,
         msg_id,
     )?;

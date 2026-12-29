@@ -29,6 +29,8 @@ mod inspect_d4b;
 mod inspect_pii;
 #[cfg(test)]
 mod inspect_pins;
+#[cfg(test)]
+mod inspect_d10;
 mod members;
 #[cfg(test)]
 mod members_tests;
@@ -255,6 +257,11 @@ impl Session {
             };
             super::ingest::ending::keep_removing(&to, removed, stop).await
         });
+        // Photos and videos whose preparing a quit cut off: nothing of them was kept (`outgoing::PREPARING`).
+        // Before the first send of this run can store one.
+        if ingest.write(super::outgoing::drop_unprepared).await.is_err() {
+            crate::bridge_log(crate::BRIDGE_LOG_INFO, "uploading: files whose preparing was cut off couldn't be dropped");
+        }
         let outgoing = folder.join(uploading::FOLDER);
         let uploader: Arc<dyn uploading::Uploader> = Arc::new(Arc::downgrade(&bot.client()));
         let (to, connected, stop, files, out) = (ingest.clone(), status.clone(), helping.stop.subscribe(), media.clone(), outgoing.clone());
@@ -354,6 +361,28 @@ impl Session {
             media.remember(&request.folder);
             let limits = crate::media_limits(Some(&client)).await;
             uploading::store_file(&ingest, chat, ids, request, &outgoing, limits).await
+        }
+    }
+
+    /// A photo or video the user sent in `chat`, stored at once with a new WhatsApp ID while the app makes
+    /// its copies (`uploading::reserve`; d9 test: the bubble took about 3 s). Returns the message's ID.
+    pub(crate) fn start_media(&self, chat: i64, request: uploading::Request) -> impl Future<Output = Result<i64, uploading::NotStored>> + Send + 'static {
+        let (ingest, media, wa_id) = (self.ingest.clone(), self.media.clone(), self.bot.client().generate_message_id());
+        async move {
+            media.remember(&request.folder);
+            uploading::reserve(&ingest, chat, wa_id, request).await
+        }
+    }
+
+    /// The file of message `id` that `start_media` stored: copied, encrypted and stored, then uploaded
+    /// and sent while the connection is up. `false`: the user deleted it meanwhile.
+    pub(crate) fn media_ready(&self, id: i64, request: uploading::Request) -> impl Future<Output = Result<bool, uploading::NotStored>> + Send + 'static {
+        let (ingest, client, media, outgoing) = (self.ingest.clone(), self.bot.client(), self.media.clone(), self.outgoing.clone());
+        let hd_wa_id = client.generate_message_id();
+        async move {
+            media.remember(&request.folder);
+            let limits = crate::media_limits(Some(&client)).await;
+            uploading::fill(&ingest, id, hd_wa_id, request, &outgoing, limits).await
         }
     }
 

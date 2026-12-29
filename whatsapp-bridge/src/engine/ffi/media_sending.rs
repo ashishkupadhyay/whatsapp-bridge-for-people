@@ -129,18 +129,8 @@ pub unsafe extern "C" fn pe_send_media(
 ) -> c_int {
     ffi_guard("pe_send_media", WA_ERR_PANIC, || {
         let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
-        if chat <= 0 || (thumbnail.is_null() && thumbnail_len > 0) {
-            return WA_ERR_INVALID_ARGUMENT;
-        }
-        let (Some(source), Some(folder), Some(options)) = (unsafe { folder_path(path) }, unsafe { folder_path(folder) }, unsafe { owned_str(options) }) else {
-            return WA_ERR_INVALID_ARGUMENT;
-        };
-        // A picture that isn't a small JPEG is left out: the file matters more.
-        let small = (!thumbnail.is_null() && (3..=crate::engine::links::MAX_THUMBNAIL).contains(&thumbnail_len))
-            // SAFETY: the caller's promise above; the length is bounded.
-            .then(|| unsafe { std::slice::from_raw_parts(thumbnail, thumbnail_len) }.to_vec())
-            .filter(|jpeg| jpeg.starts_with(&[0xFF, 0xD8, 0xFF]));
-        let request = match request_of(&options, source, folder, small) {
+        // SAFETY: the caller's promise above.
+        let request = match unsafe { request_from(chat, path, folder, options, thumbnail, thumbnail_len) } {
             Ok(request) => request,
             Err(status) => return status,
         };
@@ -155,6 +145,117 @@ pub unsafe extern "C" fn pe_send_media(
         spawn_request(&engine.runtime, completion, async move {
             match sending.await {
                 Ok(id) => Ok(json!({ "id": id }).to_string()),
+                Err(why) => Err(not_stored(why)),
+            }
+        });
+        WA_OK
+    })
+}
+
+/// The arguments `pe_send_media`, `pe_start_media` and `pe_media_ready` share, checked. `owner` is the
+/// chat's or the message's ID.
+///
+/// SAFETY: as `pe_send_media`'s.
+unsafe fn request_from(
+    owner: i64,
+    path: *const c_char,
+    folder: *const c_char,
+    options: *const c_char,
+    thumbnail: *const u8,
+    thumbnail_len: usize,
+) -> Result<Request, c_int> {
+    if owner <= 0 || (thumbnail.is_null() && thumbnail_len > 0) {
+        return Err(WA_ERR_INVALID_ARGUMENT);
+    }
+    let (Some(source), Some(folder), Some(options)) = (unsafe { folder_path(path) }, unsafe { folder_path(folder) }, unsafe { owned_str(options) }) else {
+        return Err(WA_ERR_INVALID_ARGUMENT);
+    };
+    // A picture that isn't a small JPEG is left out: the file matters more.
+    let small = (!thumbnail.is_null() && (3..=crate::engine::links::MAX_THUMBNAIL).contains(&thumbnail_len))
+        // SAFETY: the caller's promise above; the length is bounded.
+        .then(|| unsafe { std::slice::from_raw_parts(thumbnail, thumbnail_len) }.to_vec())
+        .filter(|jpeg| jpeg.starts_with(&[0xFF, 0xD8, 0xFF]));
+    request_of(&options, source, folder, small)
+}
+
+/// A photo or video the user sent in `chat`, stored at once while the app makes its copies (d9 test:
+/// its bubble took about 3 s), as `{"id": …}`: its bubble shows with the ring, and Cancel and Delete
+/// work meanwhile. `path` is the user's own file, only named for its type and never read; `options`
+/// as `pe_send_media`'s, without the HD copy. The file follows with `pe_media_ready`.
+///
+/// SAFETY: as `pe_send_media`'s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_start_media(
+    engine: *mut c_void,
+    chat: i64,
+    path: *const c_char,
+    folder: *const c_char,
+    options: *const c_char,
+    thumbnail: *const u8,
+    thumbnail_len: usize,
+    request_id: u64,
+) -> c_int {
+    ffi_guard("pe_start_media", WA_ERR_PANIC, || {
+        let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
+        // SAFETY: the caller's promise above.
+        let request = match unsafe { request_from(chat, path, folder, options, thumbnail, thumbnail_len) } {
+            Ok(request) if [outgoing::IMAGE, outgoing::VIDEO].contains(&request.kind) && request.hd.is_none() => request,
+            Ok(_) => return WA_ERR_INVALID_ARGUMENT,
+            Err(status) => return status,
+        };
+        let starting = match engine.slot.lock_or_recover().running() {
+            Some(running) => running.session.start_media(chat, request),
+            None => return WA_ERR_NO_CLIENT,
+        };
+        let completion = match Completion::try_new(request_id) {
+            Ok(completion) => completion,
+            Err(status) => return status,
+        };
+        spawn_request(&engine.runtime, completion, async move {
+            match starting.await {
+                Ok(id) => Ok(json!({ "id": id }).to_string()),
+                Err(why) => Err(not_stored(why)),
+            }
+        });
+        WA_OK
+    })
+}
+
+/// The file of message `id`, which `pe_start_media` stored, as `{"stored": …}`: `true` it was copied
+/// and encrypted and goes; `false` the user deleted the message meanwhile. The arguments and failures
+/// as `pe_send_media`'s; a photo Windows couldn't read comes as a `document`. After a failure the
+/// message is gone again, as a file that was never stored.
+///
+/// SAFETY: as `pe_send_media`'s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_media_ready(
+    engine: *mut c_void,
+    id: i64,
+    path: *const c_char,
+    folder: *const c_char,
+    options: *const c_char,
+    thumbnail: *const u8,
+    thumbnail_len: usize,
+    request_id: u64,
+) -> c_int {
+    ffi_guard("pe_media_ready", WA_ERR_PANIC, || {
+        let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
+        // SAFETY: the caller's promise above.
+        let request = match unsafe { request_from(id, path, folder, options, thumbnail, thumbnail_len) } {
+            Ok(request) => request,
+            Err(status) => return status,
+        };
+        let filling = match engine.slot.lock_or_recover().running() {
+            Some(running) => running.session.media_ready(id, request),
+            None => return WA_ERR_NO_CLIENT,
+        };
+        let completion = match Completion::try_new(request_id) {
+            Ok(completion) => completion,
+            Err(status) => return status,
+        };
+        spawn_request(&engine.runtime, completion, async move {
+            match filling.await {
+                Ok(stored) => Ok(json!({ "stored": stored }).to_string()),
                 Err(why) => Err(not_stored(why)),
             }
         });
@@ -293,6 +394,8 @@ mod tests {
             assert_eq!(pe_new_album(null, 1, 2, 0, 1), WA_ERR_NO_CLIENT);
             assert_eq!(pe_cancel_upload(null, 1, 1), WA_ERR_NO_CLIENT);
             assert_eq!(pe_media_limits(null, 1), WA_ERR_NO_CLIENT);
+            assert_eq!(pe_start_media(null, 1, path.as_ptr(), folder.as_ptr(), options.as_ptr(), std::ptr::null(), 0, 1), WA_ERR_NO_CLIENT);
+            assert_eq!(pe_media_ready(null, 1, path.as_ptr(), folder.as_ptr(), options.as_ptr(), std::ptr::null(), 0, 1), WA_ERR_NO_CLIENT);
         }
         let engine = pe_create();
         assert!(!engine.is_null());
@@ -305,11 +408,18 @@ mod tests {
             assert_eq!(pe_new_album(engine, 1, 20, 11, 1), WA_ERR_INVALID_ARGUMENT, "at most 30");
             assert_eq!(pe_new_album(engine, 1, -1, 3, 1), WA_ERR_INVALID_ARGUMENT);
             assert_eq!(pe_cancel_upload(engine, 0, 1), WA_ERR_INVALID_ARGUMENT);
+            let document = CString::new(r#"{"kind":"document"}"#).expect("options");
+            assert_eq!(pe_start_media(engine, 1, path.as_ptr(), folder.as_ptr(), document.as_ptr(), std::ptr::null(), 0, 1), WA_ERR_INVALID_ARGUMENT, "photos and videos only");
+            assert_eq!(pe_start_media(engine, 0, path.as_ptr(), folder.as_ptr(), options.as_ptr(), std::ptr::null(), 0, 1), WA_ERR_INVALID_ARGUMENT);
+            assert_eq!(pe_media_ready(engine, 0, path.as_ptr(), folder.as_ptr(), options.as_ptr(), std::ptr::null(), 0, 1), WA_ERR_INVALID_ARGUMENT);
+            assert_eq!(pe_media_ready(engine, 1, relative.as_ptr(), folder.as_ptr(), options.as_ptr(), std::ptr::null(), 0, 1), WA_ERR_INVALID_ARGUMENT);
             // Not started yet.
             assert_eq!(pe_send_media(engine, 1, path.as_ptr(), folder.as_ptr(), options.as_ptr(), std::ptr::null(), 0, 1), WA_ERR_NO_CLIENT);
             assert_eq!(pe_new_album(engine, 1, 2, 2, 1), WA_ERR_NO_CLIENT);
             assert_eq!(pe_cancel_upload(engine, 1, 1), WA_ERR_NO_CLIENT);
             assert_eq!(pe_media_limits(engine, 1), WA_ERR_NO_CLIENT);
+            assert_eq!(pe_start_media(engine, 1, path.as_ptr(), folder.as_ptr(), options.as_ptr(), std::ptr::null(), 0, 1), WA_ERR_NO_CLIENT);
+            assert_eq!(pe_media_ready(engine, 1, path.as_ptr(), folder.as_ptr(), options.as_ptr(), std::ptr::null(), 0, 1), WA_ERR_NO_CLIENT);
             pe_destroy(engine);
         }
     }

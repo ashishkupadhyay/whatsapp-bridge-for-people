@@ -276,7 +276,7 @@ const MAX_JID: usize = 128;
 
 /// The user's own message `id`'s info (D3, F-MSG-08): `{"group": …, "sentMs": …, "people": [{"person": …,
 /// "deliveredMs": …, "readMs": …, "playedMs": …}]}`, each time null while it hasn't come; `null` for
-/// another's message or one that isn't here.
+/// another's message or one that isn't here. `hd`: `{"width", "height", "size"}` of the HD copy that went with a photo or video from this PC, else null.
 ///
 /// SAFETY: see `engine` in `mod.rs`.
 #[unsafe(no_mangle)]

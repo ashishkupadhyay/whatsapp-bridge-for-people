@@ -102,10 +102,17 @@ fn message(message: &Message, named: &Named) -> Value {
         "starred": row.starred,
         "hasThumbnail": row.has_thumbnail,
         "sender": person(&message.sender),
-        "quote": message.quote.as_ref().map(quote),
+        "quote": message.quote.as_ref().map(|shown| {
+            let mut shown = quote(shown);
+            if let Some(album) = message.quoted_album {
+                shown["album"] = json!({ "photos": album.photos, "videos": album.videos });
+            }
+            shown
+        }),
         "media": message.media.as_ref().map(media),
         "preview": message.preview.as_ref().map(preview),
         "reactions": message.reactions.iter().map(reaction).collect::<Vec<_>>(),
+        "albumReactions": (!message.album_reactions.is_empty()).then(|| message.album_reactions.iter().map(reaction).collect::<Vec<_>>()),
     })
 }
 
@@ -242,7 +249,8 @@ pub(super) fn message_info(info: Option<&crate::engine::query::info::Info>) -> S
             json!({ "person": super::rows::person(&got.person), "deliveredMs": got.delivered_ms, "readMs": got.read_ms, "playedMs": got.played_ms })
         })
         .collect();
-    json!({ "group": info.group, "sentMs": info.sent_ms, "people": people }).to_string()
+    let hd = info.hd.map(|(width, height, size)| json!({ "width": width, "height": height, "size": size }));
+    json!({ "group": info.group, "sentMs": info.sent_ms, "people": people, "hd": hd }).to_string()
 }
 
 /// A chat's downloaded files: how many, and their bytes.

@@ -20,6 +20,19 @@ pub(crate) struct Message {
     pub(crate) reactions: Vec<Reaction>,
     /// A business message's title, footer and buttons, from its `raw` (plan-09 C4, item 3).
     pub(crate) template: Option<serde_json::Value>,
+    /// For a photo or video of an album: the reactions on the album's header, which is what the phone
+    /// reacts to when a whole grid is chosen (d9 retest). Every item of the album carries them.
+    pub(crate) album_reactions: Vec<Reaction>,
+    /// The quote is of a whole album (its header): how many photos and videos are here.
+    pub(crate) quoted_album: Option<QuotedAlbum>,
+}
+
+/// A quoted album's photos and videos (d9 retest: a reply to a grid showed "waiting for this message").
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+pub(crate) struct QuotedAlbum {
+    pub(crate) photos: i64,
+    pub(crate) videos: i64,
 }
 
 #[derive(Clone, PartialEq, Eq, Queryable)]
@@ -463,7 +476,17 @@ pub(crate) fn thumbnail(c: &mut SqliteConnection, id: i64) -> Result<Option<Vec<
 
 fn load(c: &mut SqliteConnection, sql: &str, values: &[Value]) -> Result<Vec<Message>, StoreError> {
     let loaded = rows::<Columns, Loaded>(c, sql, values)?;
-    let message = |(row, sender, quote, media, preview)| Message { row, sender, quote, media, preview, reactions: Vec::new(), template: None };
+    let message = |(row, sender, quote, media, preview)| Message {
+        row,
+        sender,
+        quote,
+        media,
+        preview,
+        reactions: Vec::new(),
+        template: None,
+        album_reactions: Vec::new(),
+        quoted_album: None,
+    };
     Ok(loaded.into_iter().map(message).collect())
 }
 
@@ -519,9 +542,81 @@ fn add_reactions(c: &mut SqliteConnection, messages: &mut [Message]) -> Result<(
     for (id, reaction) in found {
         by_message.entry(id).or_default().push(reaction);
     }
-    for message in messages {
+    for message in messages.iter_mut() {
         message.reactions = by_message.remove(&message.row.id).unwrap_or_default();
         message.reactions.sort_by_key(|reaction| (reaction.ts_ms, reaction.sender.id));
+    }
+    add_album_parts(c, messages)
+}
+
+/// What the phone does to a whole grid it puts on its album's header, a row of the missing kind: its
+/// reactions go with the album's items, and a quote of it says the album's photos and videos, with the
+/// first one's picture and place, so a click on it goes to the grid (d9 retest).
+fn add_album_parts(c: &mut SqliteConnection, messages: &mut [Message]) -> Result<(), StoreError> {
+    let items: Vec<i64> = messages.iter().filter(|message| matches!(message.row.kind, 2 | 3)).map(|message| message.row.id).collect();
+    if !items.is_empty() {
+        let ids = serde_json::Value::from_iter(items).to_string();
+        let found = rows::<(BigInt, (Text, BigInt, PersonColumns)), (i64, Reaction)>(
+            c,
+            &format!(
+                "SELECT a.msg_id, r.emoji, r.ts_ms, {} FROM json_each(?) AS ids
+                 JOIN message AS a ON a.msg_id = ids.value AND json_valid(a.details) AND json_extract(a.details, '$.album') IS NOT NULL
+                 JOIN message AS h ON h.chat_id = a.chat_id AND h.sender_key = a.sender_key AND h.wa_id = json_extract(a.details, '$.album')
+                     AND h.kind = {MISSING}
+                 JOIN reaction AS r ON r.msg_id = h.msg_id
+                 LEFT JOIN person AS s ON s.person_id = r.sender_key
+                 WHERE r.emoji <> ''",
+                person("r.sender_key", "s"),
+            ),
+            &[(&ids).into()],
+        )?;
+        let mut by_item: HashMap<i64, Vec<Reaction>> = HashMap::new();
+        for (id, reaction) in found {
+            by_item.entry(id).or_default().push(reaction);
+        }
+        for message in messages.iter_mut() {
+            if let Some(mut reactions) = by_item.remove(&message.row.id) {
+                reactions.sort_by_key(|reaction| (reaction.ts_ms, reaction.sender.id));
+                message.album_reactions = reactions;
+            }
+        }
+    }
+    // Only a quote of a row of the missing kind, or of none, may be an album's header.
+    let quoting: Vec<i64> = messages
+        .iter()
+        .filter(|message| message.quote.as_ref().is_some_and(|quote| quote.kind.unwrap_or(MISSING) == MISSING))
+        .map(|message| message.row.id)
+        .collect();
+    if quoting.is_empty() {
+        return Ok(());
+    }
+    let ids = serde_json::Value::from_iter(quoting).to_string();
+    let found = rows::<(BigInt, BigInt, BigInt, BigInt, BigInt, Bool), (i64, i64, i64, i64, i64, bool)>(
+        c,
+        "SELECT m.msg_id, sum(a.kind = 2), sum(a.kind = 3), f.msg_id, f.ts_ms, EXISTS (SELECT 1 FROM thumbnail AS t WHERE t.msg_id = f.msg_id)
+         FROM json_each(?) AS ids JOIN message AS m ON m.msg_id = ids.value
+         JOIN message AS a ON a.chat_id = m.chat_id AND a.sender_key = m.quoted_sender_key AND a.kind IN (2, 3)
+             AND a.revoked = 0 AND a.deleted_for_me = 0 AND json_valid(a.details) AND json_extract(a.details, '$.album') = m.quoted_wa_id
+         JOIN message AS f ON f.msg_id = (
+             SELECT b.msg_id FROM message AS b WHERE b.chat_id = m.chat_id AND b.sender_key = m.quoted_sender_key AND b.kind IN (2, 3)
+                 AND b.revoked = 0 AND b.deleted_for_me = 0 AND json_valid(b.details) AND json_extract(b.details, '$.album') = m.quoted_wa_id
+             ORDER BY b.ts_ms, b.msg_id LIMIT 1)
+         GROUP BY m.msg_id",
+        &[(&ids).into()],
+    )?;
+    let mut by_message: HashMap<i64, (i64, i64, i64, i64, bool)> = HashMap::new();
+    for (id, photos, videos, first, first_ts, thumbnail) in found {
+        by_message.insert(id, (photos, videos, first, first_ts, thumbnail));
+    }
+    for message in messages.iter_mut() {
+        let Some((photos, videos, first, first_ts, thumbnail)) = by_message.remove(&message.row.id) else { continue };
+        let Some(quote) = message.quote.as_mut() else { continue };
+        quote.kind = Some(if photos == 0 { 3 } else { 2 });
+        quote.msg_id = Some(first);
+        quote.ts_ms = Some(first_ts);
+        quote.has_thumbnail = Some(thumbnail);
+        quote.duration_ms = None;
+        message.quoted_album = Some(QuotedAlbum { photos, videos });
     }
     Ok(())
 }

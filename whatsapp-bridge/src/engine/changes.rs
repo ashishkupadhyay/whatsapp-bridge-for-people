@@ -75,6 +75,11 @@ pub(crate) const DEFAULT_PIN_S: i64 = 7 * 24 * 60 * 60;
 /// so, `pin_s_zero`), and such a pin never ends: its `ends_ms` is the largest time.
 pub(crate) const ALWAYS_PIN_S: i64 = 0;
 pub(crate) const NEVER_ENDS_MS: i64 = i64::MAX;
+/// How long "Delete for everyone" is offered on the user's own message after it was sent, as the phone
+/// offers it (Ashish's phone check of 29 Dec: between 59 h 41 min and 60 h 45 min): 60 hours. The app
+/// checks the same (`DeleteLimits.ForEveryoneMs`). A group admin's delete of others' messages wasn't
+/// tested and keeps no limit here.
+pub(crate) const DELETE_FOR_EVERYONE_MS: i64 = 60 * 60 * 60 * 1000;
 
 /// When a pin of `duration_s` from `at_ms` ends: never for "Always".
 pub(crate) fn pin_ends(at_ms: i64, duration_s: i64) -> i64 {
@@ -195,6 +200,36 @@ fn set_payload(b: &mut Batch, outbox_id: i64, payload: &Value) -> Result<(), Sto
 /// message can't take one.
 pub(crate) fn react(b: &mut Batch, msg: i64, emoji: &str) -> Result<bool, StoreError> {
     let Some(t) = changeable(b.c, msg)? else { return Ok(false) };
+    react_target(b, msg, &t, emoji)
+}
+
+/// Reacts to the whole album photo or video `item` is in, as the phone does: its header, as `pin_album`
+/// finds or makes it (d9 retest). `false`: `item` is in no album, or can't be reacted to here.
+pub(crate) fn react_album(b: &mut Batch, item: i64, emoji: &str) -> Result<bool, StoreError> {
+    let Some(t) = changeable(b.c, item)? else { return Ok(false) };
+    let Some(album) = album_of(b, item)? else { return Ok(false) };
+    let Some(header) = messages::row_for(b, t.chat, t.sender, &album)? else { return Ok(false) };
+    let Some(h) = target(b.c, header)?.filter(|h| !h.deleted) else { return Ok(false) };
+    react_target(b, header, &h, emoji)?;
+    // The grid shows its album's reactions: its items' rows change with it.
+    sql!(
+        b.c,
+        "UPDATE message SET rev = ? WHERE chat_id = ? AND sender_key = ? AND kind IN (2, 3) AND json_valid(details) AND json_extract(details, '$.album') = ?",
+        b.rev,
+        t.chat,
+        t.sender,
+        album.as_str(),
+    )?;
+    Ok(true)
+}
+
+/// The album's header ID a photo or video `item` carries.
+fn album_of(b: &mut Batch, item: i64) -> Result<Option<String>, StoreError> {
+    Ok(row!(b.c, Nullable<Text>, "SELECT json_extract(details, '$.album') FROM message WHERE msg_id = ? AND kind IN (2, 3) AND json_valid(details)", item)?
+        .flatten())
+}
+
+fn react_target(b: &mut Batch, msg: i64, t: &Target, emoji: &str) -> Result<bool, StoreError> {
     let emoji = clip(emoji, 64);
     let mine: Option<(String, i64)> = row!(b.c, (Text, BigInt), "SELECT emoji, ts_ms FROM reaction WHERE msg_id = ? AND sender_key = 0", msg)?;
     match waiting(b, msg, Kind::React)? {
@@ -205,7 +240,7 @@ pub(crate) fn react(b: &mut Batch, msg: i64, emoji: &str) -> Result<bool, StoreE
         }
         None => {
             let (was, was_ts) = mine.map_or((Value::Null, 0), |(emoji, ts)| (json!(emoji), ts));
-            queue(b, &t, msg, Kind::React, &json!({ "emoji": emoji, "was": was, "wasTsMs": was_ts }), 0)?;
+            queue(b, t, msg, Kind::React, &json!({ "emoji": emoji, "was": was, "wasTsMs": was_ts }), 0)?;
         }
     }
     sql!(
@@ -284,6 +319,11 @@ pub(crate) fn edit(b: &mut Batch, msg: i64, text: &str, window_ms: i64) -> Resul
 pub(crate) fn delete_for_everyone(b: &mut Batch, msg: i64) -> Result<bool, StoreError> {
     let Some(t) = changeable(b.c, msg)? else { return Ok(false) };
     if t.sender != ME && !(t.group && admin(b.c, t.chat)?) {
+        return Ok(false);
+    }
+    // One still waiting to go has no limit yet: its time becomes WhatsApp's once it went.
+    if t.sender == ME && t.ack > 0 && b.now_ms - t.ts_ms >= DELETE_FOR_EVERYONE_MS {
+        b.count("changes_deletes_for_everyone_too_late");
         return Ok(false);
     }
     let asked: i64 = row!(b.c, BigInt, "SELECT count(*) FROM outbox WHERE msg_id = ? AND kind = ?", msg, Kind::Revoke as i64)?.unwrap_or(0);
@@ -378,10 +418,7 @@ pub(crate) fn pin(b: &mut Batch, msg: i64, duration_s: i64) -> Result<bool, Stor
 /// `item` is in no album, or can't be pinned here.
 pub(crate) fn pin_album(b: &mut Batch, item: i64, duration_s: i64) -> Result<bool, StoreError> {
     let Some(t) = changeable(b.c, item)? else { return Ok(false) };
-    let album: Option<String> =
-        row!(b.c, Nullable<Text>, "SELECT json_extract(details, '$.album') FROM message WHERE msg_id = ? AND kind IN (2, 3) AND json_valid(details)", item)?
-            .flatten();
-    let Some(album) = album else { return Ok(false) };
+    let Some(album) = album_of(b, item)? else { return Ok(false) };
     let Some(header) = messages::row_for(b, t.chat, t.sender, &album)? else { return Ok(false) };
     let Some(h) = target(b.c, header)?.filter(|h| !h.deleted) else { return Ok(false) };
     pin_target(b, header, &h, duration_s)
@@ -654,6 +691,11 @@ fn done(b: &mut Batch, outbox_id: i64, ts_ms: Option<i64>) -> Result<(), StoreEr
             sql!(b.c, "DELETE FROM outbox WHERE msg_id = ? AND kind BETWEEN ? AND ?", msg, FIRST, LAST)?;
         }
         Kind::DeleteForMe => messages::clear_if_deleted(b, msg)?,
+        Kind::Edit => {
+            if let Some(sent_id) = sent_id.as_deref() {
+                messages::keep_edit_id(b, msg, sent_id)?;
+            }
+        }
         Kind::Pin => {
             // The phone shows "You pinned a message"; so does this PC, under the pin's own ID.
             if let Some(sent_id) = sent_id.as_deref() {

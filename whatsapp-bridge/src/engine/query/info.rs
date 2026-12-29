@@ -16,6 +16,9 @@ pub(crate) struct Info {
     /// The message's time.
     pub(crate) sent_ms: i64,
     pub(crate) people: Vec<Got>,
+    /// The HD copy that went with a photo or video from this PC: its width, height and size (d9 retest:
+    /// message info showed the standard copy's).
+    pub(crate) hd: Option<(i64, i64, i64)>,
 }
 
 #[cfg_attr(test, derive(Debug, PartialEq))]
@@ -75,5 +78,11 @@ pub(crate) fn info(c: &mut SqliteConnection, id: i64) -> Result<Option<Info>, St
             played_ms: played_ms.filter(|_| !hidden),
         })
         .collect();
-    Ok(Some(Info { group, sent_ms, people }))
+    let hd: Option<(i64, i64, i64)> = row!(
+        c,
+        (BigInt, BigInt, BigInt),
+        "SELECT coalesce(width, 0), coalesce(height, 0), file_len FROM upload WHERE msg_id = ? AND copy = 1",
+        id,
+    )?;
+    Ok(Some(Info { group, sent_ms, people, hd }))
 }

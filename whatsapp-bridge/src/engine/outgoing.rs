@@ -36,6 +36,11 @@ const LONGEST_WAIT_MS: i64 = 10 * 60_000;
 pub(crate) const REUSE_UPLOAD_MS: i64 = 24 * 60 * 60 * 1000;
 /// The most photos and videos in one album, as the phone sends.
 pub(crate) const MOST_IN_ALBUM: u32 = 30;
+/// `upload.enc_len` of a photo or video whose copies the app is still making (d9 test of 2026-12-29:
+/// its bubble took about 3 s, the time Windows took to make them). Its message is stored first, so the
+/// bubble shows at once with the ring, and its order, Cancel and Delete work as for any upload; the
+/// file comes with `ready_media`, and only then is it uploaded.
+pub(crate) const PREPARING: i64 = -1;
 
 /// What the user sends, as the app said it and the preparation made it.
 #[derive(Clone, Debug, Default)]
@@ -249,6 +254,134 @@ pub(crate) fn send_media(
     Ok(Ok(id))
 }
 
+/// The photo or video `msg_id` that `send_media` stored while it was prepared (`PREPARING`) has its file:
+/// the copy the app made, encrypted, and its HD copy. A picture Windows couldn't read comes as a
+/// document. `false`: it isn't waiting for its file any more (deleted meanwhile): the caller deletes
+/// the files. One cancelled meanwhile takes its file all the same, so that "Try again" can send it;
+/// its HD copy stays out, as a stop leaves it.
+pub(crate) fn ready_media(
+    b: &mut Batch,
+    msg_id: i64,
+    file: &Prepared,
+    name_file: impl FnOnce(&str) -> std::io::Result<()>,
+) -> Result<bool, StoreError> {
+    let found: Option<(i64, i64)> = row!(
+        b.c,
+        (BigInt, BigInt),
+        "SELECT m.chat_id, u.stopped FROM message AS m JOIN upload AS u ON u.msg_id = m.msg_id AND u.copy = 0
+         WHERE m.msg_id = ? AND m.sender_key = 0 AND m.deleted_for_me = 0 AND m.revoked = 0 AND u.enc_len = ?",
+        msg_id,
+        PREPARING,
+    )?;
+    let Some((chat, stopped)) = found else { return Ok(false) };
+    let name = local_name(msg_id, &file.extension);
+    if let Err(error) = name_file(&name) {
+        return Err(StoreError::File(error.kind()));
+    }
+    // A document isn't in an album, as one sent at once isn't.
+    sql!(
+        b.c,
+        "UPDATE message SET kind = ?, details = iif(? = ?, NULL, details), rev = ? WHERE msg_id = ?",
+        file.kind,
+        file.kind,
+        DOCUMENT,
+        b.rev,
+        msg_id,
+    )?;
+    sql!(
+        b.c,
+        "UPDATE media SET mime = ?, file_name = ?, size = ?, width = coalesce(?, width), height = coalesce(?, height),
+                          duration_ms = coalesce(?, duration_ms), media_key = ?, file_sha256 = ?, file_enc_sha256 = ?,
+                          local_path = ?, state = ?, used_ms = ?
+         WHERE msg_id = ?",
+        file.mime.as_str(),
+        file.file_name.as_deref(),
+        file.file_len,
+        file.width,
+        file.height,
+        file.duration_ms,
+        Some(&file.media_key[..]),
+        Some(&file.file_sha256[..]),
+        Some(&file.file_enc_sha256[..]),
+        name.as_str(),
+        super::media::files::HERE,
+        b.now_ms,
+        msg_id,
+    )?;
+    if let Some(jpeg) = &file.thumbnail {
+        sql!(b.c, "INSERT OR REPLACE INTO thumbnail (msg_id, jpeg) VALUES (?, ?)", msg_id, Some(&jpeg[..]))?;
+    }
+    sql!(
+        b.c,
+        "UPDATE upload SET media_type = ?, local_name = ?, enc_name = ?, file_len = ?, enc_len = ?, media_key = ?, file_sha256 = ?,
+                           file_enc_sha256 = ?, sidecar = ?
+         WHERE msg_id = ? AND copy = 0",
+        file.media_type,
+        name.as_str(),
+        file.enc_name.as_str(),
+        file.file_len,
+        file.enc_len,
+        Some(&file.media_key[..]),
+        Some(&file.file_sha256[..]),
+        Some(&file.file_enc_sha256[..]),
+        file.sidecar.as_deref(),
+        msg_id,
+    )?;
+    if let Some(hd) = file.hd.as_ref().filter(|_| stopped == 0) {
+        sql!(
+            b.c,
+            "INSERT INTO upload (msg_id, copy, wa_id, media_type, local_name, enc_name, file_len, enc_len, media_key, file_sha256,
+                                 file_enc_sha256, sidecar, width, height)
+             VALUES (?, 1, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            msg_id,
+            hd.wa_id.as_str(),
+            file.media_type,
+            hd.enc_name.as_str(),
+            hd.file_len,
+            hd.enc_len,
+            Some(&hd.media_key[..]),
+            Some(&hd.file_sha256[..]),
+            Some(&hd.file_enc_sha256[..]),
+            hd.sidecar.as_deref(),
+            hd.width,
+            hd.height,
+        )?;
+        sql!(
+            b.c,
+            "INSERT INTO outbox (wa_id, chat_id, kind, payload, created_ms, msg_id) VALUES (?, ?, ?, ?, ?, ?)",
+            hd.wa_id.as_str(),
+            chat,
+            HD_COPY,
+            Some(&[][..]),
+            b.now_ms,
+            msg_id,
+        )?;
+        b.count("hd_copies_stored");
+    }
+    b.touch(chat);
+    b.count("files_ready_after_their_bubble");
+    Ok(true)
+}
+
+/// Photos and videos whose preparing a quit cut off (`PREPARING` at a start): the app's copies are
+/// gone and nothing of them was kept, so they leave their chats as "Delete" would take them. Counted
+/// in the log.
+pub(crate) fn drop_unprepared(b: &mut Batch) -> Result<(), StoreError> {
+    let ids = rows::<(BigInt,), (i64,)>(
+        b.c,
+        "SELECT u.msg_id FROM upload AS u JOIN message AS m ON m.msg_id = u.msg_id
+         WHERE u.copy = 0 AND u.enc_len = ? AND m.deleted_for_me = 0 AND m.ack = 0",
+        &[PREPARING.into()],
+    )?;
+    for (id,) in ids {
+        sql!(b.c, "UPDATE message SET send_error = ? WHERE msg_id = ?", GAVE_UP, id)?;
+        if super::sends::delete_unsent(b, id)? {
+            b.count("unprepared_files_dropped");
+        }
+    }
+    Ok(())
+}
+
 /// A new album of `images` photos and `videos` videos in `chat`, under the header's WhatsApp ID
 /// `wa_id`: its header waits in the outbox before its items, which name it (`send_media`'s `album`).
 pub(crate) fn new_album(b: &mut Batch, chat: i64, wa_id: &str, images: u32, videos: u32) -> Result<Result<(), Refused>, StoreError> {
@@ -321,7 +454,7 @@ pub(crate) fn waiting(c: &mut SqliteConnection, now_ms: i64) -> Result<Vec<Waiti
                 u.file_enc_sha256, u.sidecar
          FROM upload AS u
          JOIN message AS m ON m.msg_id = u.msg_id
-         WHERE u.uploaded_ms = 0 AND u.stopped = 0 AND u.next_ms <= ? AND m.revoked = 0 AND m.deleted_for_me = 0
+         WHERE u.uploaded_ms = 0 AND u.stopped = 0 AND u.next_ms <= ? AND u.enc_len >= 0 AND m.revoked = 0 AND m.deleted_for_me = 0
            AND EXISTS (SELECT 1 FROM outbox AS o WHERE o.kind IN (?, ?) AND o.chat_id = m.chat_id AND o.wa_id = u.wa_id)
            AND NOT EXISTS (SELECT 1 FROM upload AS z WHERE z.msg_id = u.msg_id AND z.copy = 0 AND z.stopped <> 0)
          ORDER BY u.msg_id, u.copy",
@@ -441,15 +574,17 @@ pub(crate) fn cancel(b: &mut Batch, msg_id: i64) -> Result<bool, StoreError> {
 /// The user's "Try again" on a file's message that wasn't sent (`sends::try_again`): back in the
 /// outbox under the same ID. The same encrypted file goes again, or, if the server had it lately,
 /// only the message; a forwarded file (D5c), which has no encrypted copy here, always only the
-/// message. `false`: it isn't such a message.
+/// message. Like a text's, it counts as sent now (`sends::try_again`). `false`: it isn't such a message.
 pub(crate) fn try_again(b: &mut Batch, msg_id: i64) -> Result<bool, StoreError> {
     let found: Option<(i64, String)> = row!(
         b.c,
         (BigInt, Text),
-        "UPDATE message SET send_error = NULL, rev = ? WHERE msg_id = ? AND sender_key = 0 AND ack = 0
+        "UPDATE message SET send_error = NULL, ts_ms = ?, local_ts_ms = ?, ts_source = 1, rev = ? WHERE msg_id = ? AND sender_key = 0 AND ack = 0
              AND send_error IS NOT NULL AND revoked = 0 AND deleted_for_me = 0
-             AND EXISTS (SELECT 1 FROM upload WHERE upload.msg_id = message.msg_id AND copy = 0)
+             AND EXISTS (SELECT 1 FROM upload WHERE upload.msg_id = message.msg_id AND copy = 0 AND enc_len >= 0)
          RETURNING chat_id, wa_id",
+        b.now_ms,
+        b.now_ms,
         b.rev,
         msg_id,
     )?;

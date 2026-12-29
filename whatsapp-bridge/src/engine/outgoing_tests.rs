@@ -239,3 +239,74 @@ async fn a_videos_hd_copy_keeps_its_own_sidecar_and_sides() {
     let ready = ingest.store().read(move |c| outgoing::ready(c, id, 1)).await.expect("read").expect("ready");
     assert_eq!((ready.upload.sidecar.map(|s| s.len()), ready.width, ready.height, ready.duration_ms), (Some(20), Some(1920), Some(1080), Some(4200)));
 }
+/// A photo stored while the app makes its copies (`outgoing::PREPARING`), as `session::uploading::reserve` stores it.
+async fn reserve_photo(ingest: &Ingest, chat: i64, wa_id: &'static str) -> i64 {
+    let file = Prepared { enc_len: outgoing::PREPARING, file_len: 0, media_key: vec![], file_sha256: vec![], file_enc_sha256: vec![], ..photo(&format!("{wa_id}.enc")) };
+    ingest.write(move |b| outgoing::send_media(b, chat, wa_id, &file, None, None, |_| Ok(()))).await.expect("stored").expect("sent")
+}
+
+async fn waiting_ids(ingest: &Ingest) -> Vec<i64> {
+    let now = super::ingest::now_ms();
+    ingest.store().read(move |c| outgoing::waiting(c, now)).await.expect("waiting").into_iter().map(|file| file.msg_id).collect()
+}
+
+#[tokio::test]
+async fn a_photo_shows_before_its_copies_are_made_and_uploads_once_they_are() {
+    let (_folder, ingest) = start("outgoing-preparing").await;
+    let chat = ben(&ingest).await;
+    let id = reserve_photo(&ingest, chat, "3EB0P1").await;
+    assert_eq!(one(&ingest, "SELECT count(*) FROM message WHERE wa_id = '3EB0P1' AND kind = 2 AND ack = 0").await, 1, "the bubble is there");
+    assert_eq!(one(&ingest, "SELECT count(*) FROM outbox WHERE kind = 11").await, 1, "in its place in the outbox");
+    assert!(waiting_ids(&ingest).await.is_empty(), "nothing to upload yet");
+    assert!(!ingest.write(move |b| sends::try_again(b, id)).await.expect("again"), "nothing to try again");
+
+    let mut file = photo("3EB0P1.enc");
+    file.hd = Some(outgoing::HdCopy { wa_id: "3EB0P1HD".into(), enc_name: "3EB0P1HD.enc".into(), file_len: 5000, enc_len: 5018, width: 4096, height: 2304, ..Default::default() });
+    let named = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let seen = named.clone();
+    let stored = ingest.write(move |b| outgoing::ready_media(b, id, &file, |name| {
+        *seen.lock().expect("name") = name.to_owned();
+        Ok(())
+    }));
+    assert!(stored.await.expect("ready"), "its file came");
+    assert_eq!(*named.lock().expect("name"), format!("{id}.jpg"));
+    assert_eq!(waiting_ids(&ingest).await, [id, id], "the photo and its HD copy upload now");
+    assert_eq!(one(&ingest, "SELECT count(*) FROM media WHERE size = 1000 AND state = 2 AND length(media_key) = 32").await, 1);
+    assert_eq!(one(&ingest, "SELECT count(*) FROM outbox WHERE kind = 13").await, 1, "the HD copy waits for the photo's ack");
+    let file = photo("3EB0P1.enc");
+    assert!(!ingest.write(move |b| outgoing::ready_media(b, id, &file, |_| Ok(()))).await.expect("ready"), "only once");
+}
+
+#[tokio::test]
+async fn cancel_and_delete_work_while_the_copies_are_made() {
+    let (_folder, ingest) = start("outgoing-preparing-cancel").await;
+    let chat = ben(&ingest).await;
+    let id = reserve_photo(&ingest, chat, "3EB0P2").await;
+    assert!(ingest.write(move |b| outgoing::cancel(b, id)).await.expect("cancel"), "Cancel stops it before its upload");
+    assert_eq!(one(&ingest, "SELECT count(*) FROM message WHERE wa_id = '3EB0P2' AND send_error = -1").await, 1, "Not sent");
+    let mut file = photo("3EB0P2.enc");
+    file.hd = Some(outgoing::HdCopy { wa_id: "3EB0P2HD".into(), enc_name: "3EB0P2HD.enc".into(), ..Default::default() });
+    assert!(ingest.write(move |b| outgoing::ready_media(b, id, &file, |_| Ok(()))).await.expect("ready"), "a cancelled one takes its file all the same");
+    assert_eq!(one(&ingest, "SELECT count(*) FROM outbox WHERE kind IN (11, 13)").await, 0, "and doesn't go");
+    assert!(ingest.write(move |b| sends::try_again(b, id)).await.expect("again"), "Try again sends it");
+    assert_eq!(waiting_ids(&ingest).await, [id], "without the HD copy, as a stop leaves it");
+
+    let gone = reserve_photo(&ingest, chat, "3EB0P3").await;
+    assert!(ingest.write(move |b| outgoing::cancel(b, gone)).await.expect("cancel"));
+    assert!(ingest.write(move |b| sends::delete_unsent(b, gone)).await.expect("delete"), "Delete while it is prepared");
+    let file = photo("3EB0P3.enc");
+    assert!(!ingest.write(move |b| outgoing::ready_media(b, gone, &file, |_| Ok(()))).await.expect("ready"), "deleted: its files go");
+}
+
+#[tokio::test]
+async fn a_start_drops_the_photos_whose_copies_a_quit_cut_off() {
+    let (_folder, ingest) = start("outgoing-preparing-quit").await;
+    let chat = ben(&ingest).await;
+    let cut = reserve_photo(&ingest, chat, "3EB0P4").await;
+    let kept = send_photo(&ingest, chat, "3EB0P5", None).await;
+    ingest.write(outgoing::drop_unprepared).await.expect("dropped");
+    assert_eq!(one(&ingest, "SELECT count(*) FROM message WHERE wa_id = '3EB0P4' AND deleted_for_me = 1").await, 1, "nothing of it was kept");
+    assert_eq!(one(&ingest, "SELECT count(*) FROM message WHERE wa_id = '3EB0P5' AND deleted_for_me = 0").await, 1);
+    assert_eq!(waiting_ids(&ingest).await, [kept]);
+    let _ = cut;
+}

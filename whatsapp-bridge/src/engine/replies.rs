@@ -22,6 +22,26 @@ const NOT_ANSWERABLE: &str = "0, 16, 17, 18, 19";
 /// (gone, deleted, revoked, in another chat): the text goes without a quote, as the phone does when
 /// the message went while the reply was typed.
 pub(crate) fn answer(b: &mut Batch, msg_id: i64, chat: i64, quoted: i64) -> Result<bool, StoreError> {
+    if let Some(album) = album_of(b.c, chat, quoted)? {
+        // A grid's photo or video: the reply answers the whole album, by its header's ID, as the phone's
+        // replies to a grid do (d9 retest, UX-CHAT-125). The store may not have the header itself.
+        let changed = sql!(
+            b.c,
+            &format!(
+                "UPDATE message SET (quoted_wa_id, quoted_sender_key, quoted_kind, quoted_preview) = (
+                     SELECT ?, q.sender_key, 0, NULL FROM message AS q WHERE q.msg_id = ?)
+                 WHERE msg_id = ? AND EXISTS (
+                     SELECT 1 FROM message AS q WHERE q.msg_id = ? AND q.chat_id = ? AND q.revoked = 0 AND q.deleted_for_me = 0
+                         AND q.kind NOT IN ({NOT_ANSWERABLE}))"
+            ),
+            album.as_str(),
+            quoted,
+            msg_id,
+            quoted,
+            chat,
+        )?;
+        return Ok(changed > 0);
+    }
     let changed = sql!(
         b.c,
         &format!(
@@ -38,6 +58,24 @@ pub(crate) fn answer(b: &mut Batch, msg_id: i64, chat: i64, quoted: i64) -> Resu
         chat,
     )?;
     Ok(changed > 0)
+}
+
+/// The album's header ID when message `quoted` is a photo or video shown in a grid: one of at least two
+/// of its sender's items of that album still in `chat` (`ConversationAlbums.Smallest`).
+fn album_of(c: &mut SqliteConnection, chat: i64, quoted: i64) -> Result<Option<String>, StoreError> {
+    Ok(row!(
+        c,
+        Nullable<Text>,
+        "SELECT json_extract(q.details, '$.album') FROM message AS q
+         WHERE q.msg_id = ? AND q.chat_id = ? AND q.kind IN (2, 3) AND json_valid(q.details)
+           AND json_extract(q.details, '$.album') IS NOT NULL
+           AND (SELECT count(*) FROM message AS a WHERE a.chat_id = q.chat_id AND a.sender_key = q.sender_key AND a.kind IN (2, 3)
+                    AND a.revoked = 0 AND a.deleted_for_me = 0 AND json_valid(a.details)
+                    AND json_extract(a.details, '$.album') = json_extract(q.details, '$.album')) >= 2",
+        quoted,
+        chat,
+    )?
+    .flatten())
 }
 
 /// Whether message `quoted` can be answered in `chat`: the draft keeps only such a one.
@@ -83,6 +121,8 @@ pub(crate) struct Quoted {
     /// other side shows names in the quote only with them (D2 test: the phone showed "@" and digits).
     pub(crate) mentions: Vec<String>,
     pub(crate) everyone: bool,
+    /// A whole album answered (kind 0, its header): how many photos and videos it has here.
+    pub(crate) album: Option<(u32, u32)>,
 }
 
 /// The mentions kept in a message's details (`ingest::content::with_mentions`).
@@ -120,6 +160,7 @@ pub(crate) fn quoted(c: &mut SqliteConnection, msg_id: i64) -> Result<Option<Quo
         Nullable<Binary>,
         Nullable<Text>,
         Nullable<Text>,
+        Nullable<Text>,
     );
     type Row = (
         String,
@@ -140,6 +181,7 @@ pub(crate) fn quoted(c: &mut SqliteConnection, msg_id: i64) -> Result<Option<Quo
         Option<Vec<u8>>,
         Option<String>,
         Option<String>,
+        Option<String>,
     );
     let found = super::store::sql::rows::<Columns, Row>(
         c,
@@ -150,7 +192,11 @@ pub(crate) fn quoted(c: &mut SqliteConnection, msg_id: i64) -> Result<Option<Quo
                 f.file_sha256, f.file_enc_sha256, t.jpeg,
                 CASE q.kind WHEN 10 THEN coalesce(json_extract(q.details, '$.name'), json_extract(q.details, '$.address'))
                             WHEN 12 THEN json_extract(q.details, '$[0].name') ELSE r.quoted_preview END,
-                q.details
+                q.details,
+                CASE WHEN coalesce(q.kind, r.quoted_kind) = 0 THEN (
+                    SELECT printf('%d,%d', coalesce(sum(a.kind = 2), 0), coalesce(sum(a.kind = 3), 0)) FROM message AS a
+                    WHERE a.chat_id = r.chat_id AND a.sender_key = r.quoted_sender_key AND a.kind IN (2, 3) AND json_valid(a.details)
+                      AND json_extract(a.details, '$.album') = r.quoted_wa_id) END
          FROM message AS r
          LEFT JOIN person AS p ON p.person_id = r.quoted_sender_key
          LEFT JOIN message AS q ON q.chat_id = r.chat_id AND q.wa_id = r.quoted_wa_id AND q.sender_key = r.quoted_sender_key
@@ -160,8 +206,12 @@ pub(crate) fn quoted(c: &mut SqliteConnection, msg_id: i64) -> Result<Option<Quo
         &[msg_id.into()],
     )?;
     Ok(found.into_iter().next().map(
-        |(wa_id, participant, kind, text, caption, mime, file_name, size, width, height, duration_ms, direct_path, media_key, file_sha256, file_enc_sha256, thumbnail, words, details)| {
+        |(wa_id, participant, kind, text, caption, mime, file_name, size, width, height, duration_ms, direct_path, media_key, file_sha256, file_enc_sha256, thumbnail, words, details, album)| {
             let (mentions, everyone) = mentions_of(details.as_deref());
+            let album = album.and_then(|counts| {
+                let (photos, videos) = counts.split_once(',')?;
+                Some((photos.parse().ok()?, videos.parse().ok()?)).filter(|&(p, v): &(u32, u32)| p + v > 0)
+            });
             Quoted {
             wa_id,
             participant,
@@ -182,6 +232,7 @@ pub(crate) fn quoted(c: &mut SqliteConnection, msg_id: i64) -> Result<Option<Quo
             words,
             mentions,
             everyone,
+            album,
             }
         },
     ))
@@ -217,6 +268,18 @@ fn copy(q: &Quoted) -> Option<wa::Message> {
     let size = q.size.and_then(|size| u64::try_from(size).ok());
     let (width, height) = (q.width.and_then(|w| u32::try_from(w).ok()), q.height.and_then(|h| u32::try_from(h).ok()));
     let message = match q.kind {
+        // A whole grid: the album message, as the phone's replies to a grid carry it.
+        0 if q.album.is_some() => {
+            let (photos, videos) = q.album.unwrap_or_default();
+            wa::Message {
+                album_message: MessageField::some(wa::message::AlbumMessage {
+                    expected_image_count: Some(photos),
+                    expected_video_count: Some(videos),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        }
         2 => wa::Message {
             image_message: MessageField::some(wa::message::ImageMessage {
                 mimetype: q.mime.clone(),

@@ -228,17 +228,30 @@ pub(crate) fn mime_of(kind: i64, source: &Path, file_name: Option<&str>) -> Stri
     .to_owned()
 }
 
-/// Checks, copies and encrypts the user's file, then stores its message under `wa_id` (`outgoing::
-/// send_media`). Returns the message's ID. `limits`: WhatsApp's, as the old core knows them; a file
-/// over a fallback limit (WhatsApp hasn't sent its own yet) goes, and the server has the last word.
-pub(crate) async fn store_file(
-    ingest: &Ingest,
-    chat: i64,
-    (wa_id, hd_wa_id): (String, String),
-    request: Request,
-    outgoing_folder: &Path,
-    limits: crate::MediaLimits,
-) -> Result<i64, NotStored> {
+/// A file copied and encrypted for its message, with the names it was written under.
+struct Made {
+    file: outgoing::Prepared,
+    /// The copy's ".part" name in the media folder; the store gives it its own.
+    part: PathBuf,
+    encrypted: PathBuf,
+    hd_encrypted: Option<PathBuf>,
+}
+
+impl Made {
+    /// The store didn't take it: nothing of it stays.
+    async fn remove(&self) {
+        let _ = tokio::fs::remove_file(&self.part).await;
+        let _ = tokio::fs::remove_file(&self.encrypted).await;
+        if let Some(hd) = &self.hd_encrypted {
+            let _ = tokio::fs::remove_file(hd).await;
+        }
+    }
+}
+
+/// Checks, copies and encrypts the user's file for the message `wa_id`, and its HD copy for `hd_wa_id`.
+/// `limits`: WhatsApp's, as the old core knows them; a file over a fallback limit (WhatsApp hasn't sent
+/// its own yet) goes, and the server has the last word.
+async fn make(request: Request, (wa_id, hd_wa_id): (&str, String), outgoing_folder: &Path, limits: crate::MediaLimits) -> Result<Made, NotStored> {
     let len = match tokio::fs::metadata(&request.source).await {
         Ok(meta) if meta.is_file() => meta.len(),
         _ => return Err(NotStored::NoFile),
@@ -251,7 +264,7 @@ pub(crate) async fn store_file(
     let mime = mime_of(request.kind, &request.source, request.file_name.as_deref());
     let file_name = request.file_name.clone().filter(|_| request.kind == outgoing::DOCUMENT);
     let extension = crate::engine::media::files::extension(request.kind, Some(&mime), file_name.as_deref());
-    let copy = request.folder.join(&wa_id);
+    let copy = request.folder.join(wa_id);
     let enc_name = format!("{wa_id}.enc");
     let encrypted = outgoing_folder.join(&enc_name);
     let (source, copy_at, encrypted_at) = (request.source.clone(), copy.clone(), encrypted.clone());
@@ -273,6 +286,7 @@ pub(crate) async fn store_file(
         },
         None => None,
     };
+    let hd_encrypted = hd.as_ref().map(|hd| outgoing_folder.join(&hd.enc_name));
     let file = outgoing::Prepared {
         kind: request.kind,
         media_type: request.media_type,
@@ -294,9 +308,22 @@ pub(crate) async fn store_file(
         enc_name,
         hd,
     };
-    let hd_enc = file.hd.as_ref().map(|hd| outgoing_folder.join(&hd.enc_name));
-    let (part, folder, quoted, album) = (part_of(&copy), request.folder.clone(), request.quoted, request.album);
-    let named = part.clone();
+    Ok(Made { file, part: part_of(&copy), encrypted, hd_encrypted })
+}
+
+/// Checks, copies and encrypts the user's file, then stores its message under `wa_id` (`outgoing::
+/// send_media`). Returns the message's ID.
+pub(crate) async fn store_file(
+    ingest: &Ingest,
+    chat: i64,
+    (wa_id, hd_wa_id): (String, String),
+    request: Request,
+    outgoing_folder: &Path,
+    limits: crate::MediaLimits,
+) -> Result<i64, NotStored> {
+    let (folder, quoted, album) = (request.folder.clone(), request.quoted, request.album.clone());
+    let made = make(request, (&wa_id, hd_wa_id), outgoing_folder, limits).await?;
+    let (file, named) = (made.file.clone(), made.part.clone());
     let stored = ingest
         .write(move |b| outgoing::send_media(b, chat, &wa_id, &file, quoted, album.as_deref(), |name| std::fs::rename(&named, folder.join(name))))
         .await;
@@ -305,14 +332,78 @@ pub(crate) async fn store_file(
         Ok(Err(refused)) => NotStored::Refused(refused),
         Err(error) => NotStored::Store(error),
     };
-    let _ = tokio::fs::remove_file(&part).await;
-    let _ = tokio::fs::remove_file(&encrypted).await;
-    if let Some(hd_enc) = hd_enc {
-        let _ = tokio::fs::remove_file(&hd_enc).await;
-    }
+    made.remove().await;
     Err(answer)
 }
 
+/// The photo or video the user sent, stored before the app made its copies (`outgoing::PREPARING`;
+/// d9 test: its bubble took about 3 s): its message, with what the app knows already, under `wa_id`.
+/// `request.source` is the user's own file, only named for its type. Its file comes with `fill`.
+pub(crate) async fn reserve(ingest: &Ingest, chat: i64, wa_id: String, request: Request) -> Result<i64, NotStored> {
+    let mime = mime_of(request.kind, &request.source, None);
+    let extension = crate::engine::media::files::extension(request.kind, Some(&mime), None);
+    let file = outgoing::Prepared {
+        kind: request.kind,
+        media_type: request.media_type,
+        mime,
+        caption: request.caption,
+        width: request.width,
+        height: request.height,
+        duration_ms: request.duration_ms,
+        thumbnail: request.thumbnail,
+        enc_len: outgoing::PREPARING,
+        enc_name: format!("{wa_id}.enc"),
+        extension,
+        ..outgoing::Prepared::default()
+    };
+    let (quoted, album) = (request.quoted, request.album);
+    match ingest.write(move |b| outgoing::send_media(b, chat, &wa_id, &file, quoted, album.as_deref(), |_| Ok(()))).await {
+        Ok(Ok(id)) => Ok(id),
+        Ok(Err(refused)) => Err(NotStored::Refused(refused)),
+        Err(error) => Err(NotStored::Store(error)),
+    }
+}
+
+/// The file of message `id`, stored by `reserve`: copied, encrypted and stored with it, then uploaded.
+/// `Ok(false)`: the message went meanwhile (the user deleted it); nothing of the file stays. A file that
+/// can't be stored takes its message away, as one that was never stored: the line under the box says
+/// it wasn't sent (UX-CTRL-08).
+pub(crate) async fn fill(
+    ingest: &Ingest,
+    id: i64,
+    hd_wa_id: String,
+    request: Request,
+    outgoing_folder: &Path,
+    limits: crate::MediaLimits,
+) -> Result<bool, NotStored> {
+    let Some(wa_id) = ingest.store().read(move |c| outgoing::wa_id_of(c, id)).await.map_err(NotStored::Store)? else { return Ok(false) };
+    let folder = request.folder.clone();
+    let made = match make(request, (&wa_id, hd_wa_id), outgoing_folder, limits).await {
+        Ok(made) => made,
+        Err(why) => {
+            let dropped = ingest.write(move |b| {
+                outgoing::stopped(b, id, 0, REFUSED)?;
+                crate::engine::sends::delete_unsent(b, id)
+            });
+            if dropped.await.is_err() {
+                upload_log("a file that couldn't be stored stays with its message");
+            }
+            return Err(why);
+        }
+    };
+    let (file, named) = (made.file.clone(), made.part.clone());
+    match ingest.write(move |b| outgoing::ready_media(b, id, &file, |name| std::fs::rename(&named, folder.join(name)))).await {
+        Ok(true) => Ok(true),
+        Ok(false) => {
+            made.remove().await;
+            Ok(false)
+        }
+        Err(error) => {
+            made.remove().await;
+            Err(NotStored::Store(error))
+        }
+    }
+}
 /// Encrypts a photo's or video's HD copy into the outgoing folder, without a copy in the media
 /// folder. One over WhatsApp's limit for its kind goes without its HD copy; one that can't be read
 /// stops the send, as the file itself would.

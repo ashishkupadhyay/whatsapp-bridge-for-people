@@ -79,6 +79,9 @@ async fn a_refusal_shows_not_sent_and_try_again_keeps_the_id() {
     assert!(at(&ingest, NOW + 1000, move |b| sends::try_again(b, id)).await);
     assert_eq!(one(&ingest, "SELECT count(*) FROM outbox WHERE kind = 3 AND wa_id = '3EB0SEND3'").await, 1, "the same ID");
     assert_eq!(one(&ingest, "SELECT count(*) FROM message WHERE wa_id = '3EB0SEND3' AND send_error IS NULL").await, 1, "the clock again");
+    // Sent now, as on the phone (d9 test): its time and place are the retry's.
+    assert_eq!(one(&ingest, "SELECT ts_ms FROM message WHERE wa_id = '3EB0SEND3'").await, NOW + 1000);
+    assert_eq!(one(&ingest, "SELECT local_ts_ms FROM message WHERE wa_id = '3EB0SEND3'").await, NOW + 1000);
     assert!(!at(&ingest, NOW + 2000, move |b| sends::try_again(b, id)).await, "only a message that wasn't sent");
 }
 

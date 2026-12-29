@@ -50,7 +50,28 @@ pub(crate) fn received(
     kind: i64,
     ts_ms: i64,
 ) -> Result<(), StoreError> {
-    let Some(message) = row_for(b, chat, ME, wa_id)? else { return Ok(()) };
+    // An ID that isn't stored may be an edit's: whoever reads the message after its edit answers that
+    // ID (`messages::keep_edit_id`). Looked for only then; else a row waits for the message, as before.
+    let message = match super::messages::stored_row(b, chat, ME, wa_id)? {
+        Some(message) => message,
+        None => match row!(
+            b.c,
+            BigInt,
+            "SELECT msg_id FROM message WHERE chat_id = ? AND sender_key = 0 AND edited_ts_ms > 0 AND json_valid(details)
+               AND json_extract(details, '$.edit_id') = ? ORDER BY msg_id DESC LIMIT 1",
+            chat,
+            wa_id,
+        )? {
+            Some(message) => {
+                b.count("receipts_for_an_edit");
+                message
+            }
+            None => match row_for(b, chat, ME, wa_id)? {
+                Some(message) => message,
+                None => return Ok(()),
+            },
+        },
+    };
     let new = sql!(
         b.c,
         "INSERT OR IGNORE INTO receipt (msg_id, recipient_id, type, ts_ms) VALUES (?, ?, ?, ?)",

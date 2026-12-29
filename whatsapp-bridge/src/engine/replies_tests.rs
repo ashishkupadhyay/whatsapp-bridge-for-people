@@ -218,3 +218,50 @@ async fn a_reply_to_a_message_with_a_mention_carries_whom_it_mentions() {
     let named = ingest.store().read(move |c| super::query::mentions::named(c, &page.messages)).await.expect("read");
     assert!(named.mentioned(&digits).is_some(), "the quote's mention is named");
 }
+/// d9 retest: a reply to a grid quotes the whole album, by its header's ID, as the phone does: the copy
+/// is the album message with its counts, and the chat shows "2 photos, 1 video" from the album's items.
+#[tokio::test]
+async fn a_reply_to_a_grid_answers_the_whole_album() {
+    fn item(album: &str, video: bool) -> wa::Message {
+        let media = if video {
+            wa::Message { video_message: MessageField::some(wa::message::VideoMessage { direct_path: Some("/v/made-up".into()), ..Default::default() }), ..Default::default() }
+        } else {
+            wa::Message { image_message: MessageField::some(wa::message::ImageMessage { direct_path: Some("/i/made-up".into()), ..Default::default() }), ..Default::default() }
+        };
+        let association = wa::MessageAssociation {
+            association_type: Some(wa::message_association::AssociationType::MEDIA_ALBUM),
+            parent_message_key: MessageField::some(wa::MessageKey { id: Some(album.into()), from_me: Some(false), ..Default::default() }),
+            ..Default::default()
+        };
+        wa::Message {
+            associated_child_message: MessageField::some(wa::message::FutureProofMessage { message: MessageField::some(media) }),
+            message_context_info: MessageField::some(wa::MessageContextInfo { message_association: MessageField::some(association), ..Default::default() }),
+            ..Default::default()
+        }
+    }
+    let (_folder, ingest) = start("reply-grid").await;
+    let (_, group) = two_chats(&ingest).await;
+    play(&ingest, &[
+        message(GROUP, BEN, "A1", 20, item("ALB1", false)),
+        message(GROUP, BEN, "A2", 21, item("ALB1", false)),
+        message(GROUP, BEN, "A3", 22, item("ALB1", true)),
+        message(GROUP, BEN, "L1", 23, item("ALB2", false)),
+    ])
+    .await;
+    let (a2, l1) = (msg(&ingest, "A2").await, msg(&ingest, "L1").await);
+    let id = at(&ingest, NOW, move |b| sends::send_text(b, group, "3EB0GRID1", "made up", Some(a2))).await.expect("stored");
+    assert_eq!(number(&ingest, format!("SELECT quoted_wa_id = 'ALB1' AND quoted_kind = 0 AND quoted_preview IS NULL FROM message WHERE msg_id = {id}")).await, 1);
+    let quote = quoted(&ingest, id).await.expect("a reply");
+    assert_eq!((quote.wa_id.as_str(), quote.participant.as_deref(), quote.album), ("ALB1", Some(BEN), Some((2, 1))));
+    let context = replies::context_info(&quote);
+    assert_eq!(context.stanza_id.as_deref(), Some("ALB1"));
+    let album = context.quoted_message.as_option().and_then(|m| m.album_message.as_option()).expect("the album message");
+    assert_eq!((album.expected_image_count, album.expected_video_count), (Some(2), Some(1)));
+    let page = ingest.store().read(move |c| super::query::messages::page(c, group, super::query::messages::Part::Newest, 20)).await.expect("read");
+    let shown = page.messages.iter().find(|m| m.row.id == id).and_then(|m| m.quote.as_ref()).expect("a quote");
+    let counts = page.messages.iter().find(|m| m.row.id == id).and_then(|m| m.quoted_album.as_ref()).map(|a| (a.photos, a.videos));
+    assert_eq!((shown.kind, counts), (Some(2), Some((2, 1))), "the grid's photos and videos");
+    // The only item of its album left in the chat isn't a grid: a reply quotes it alone.
+    let alone = at(&ingest, NOW + 1, move |b| sends::send_text(b, group, "3EB0GRID2", "made up", Some(l1))).await.expect("stored");
+    assert_eq!(number(&ingest, format!("SELECT quoted_wa_id = 'L1' AND quoted_kind = 2 FROM message WHERE msg_id = {alone}")).await, 1);
+}

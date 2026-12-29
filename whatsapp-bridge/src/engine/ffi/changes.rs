@@ -60,6 +60,16 @@ pub unsafe extern "C" fn pe_react(engine: *mut c_void, id: i64, emoji: *const c_
     unsafe { change("pe_react", engine, id, request_id, move |b, _| changes::react(b, id, &emoji), rows::done) }
 }
 
+/// The user's reaction to the whole album photo or video `id` is in, by its header as the phone does
+/// (d9 retest), as `pe_react` reacts to one message.
+///
+/// SAFETY: see `engine` in `mod.rs`; `emoji` is a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_react_album(engine: *mut c_void, id: i64, emoji: *const c_char, request_id: u64) -> c_int {
+    let Some(emoji) = (unsafe { owned_str(emoji) }).filter(|emoji| emoji.chars().count() <= 64) else { return WA_ERR_INVALID_ARGUMENT };
+    unsafe { change("pe_react_album", engine, id, request_id, move |b, _| changes::react_album(b, id, &emoji), rows::done) }
+}
+
 /// The user's new words `text` for their own text message `id`, as `{"done": true}` or `{"done":
 /// false, "why": …}`: "tooLate" past WhatsApp's window, "notEditable", "badText". `WA_ERR_TOO_LARGE`:
 /// longer than WhatsApp takes.
