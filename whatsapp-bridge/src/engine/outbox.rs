@@ -27,23 +27,15 @@ struct Range {
     from: (i64, i64),
     /// Read up to here, this one too.
     to: (i64, i64),
-    /// The phone is told the chat was read (C4, Ashish's yes of 25 Dec). Since C5 every read here
-    /// tells it, as receipts alone didn't always clear the phone (C5 test: 15 archived chats read here
-    /// stayed unread there). A read waiting from an older build keeps what it had.
-    #[serde(default)]
-    sync: bool,
-    /// The chat counted unread when it was read here: if no receipt can go, the phone is told instead.
-    #[serde(default)]
-    counted: bool,
 }
 
 /// The user read `chat` up to `to` on this PC: the counts change at once, and the receipts wait in
 /// the outbox. `false`: it was read that far already.
 pub(crate) fn mark_read(b: &mut Batch, chat: i64, to: Place) -> Result<bool, StoreError> {
-    let Some((ts_ms, msg_id, older, marked, unread)): Option<(i64, i64, i64, i64, i64)> = row!(
+    let Some((ts_ms, msg_id, older, marked)): Option<(i64, i64, i64, i64)> = row!(
         b.c,
-        (BigInt, BigInt, BigInt, BigInt, BigInt),
-        "SELECT read_ts_ms, read_msg_id, unread_older, marked_unread, unread FROM chat WHERE chat_id = ?",
+        (BigInt, BigInt, BigInt, BigInt),
+        "SELECT read_ts_ms, read_msg_id, unread_older, marked_unread FROM chat WHERE chat_id = ?",
         chat,
     )?
     else {
@@ -63,14 +55,11 @@ pub(crate) fn mark_read(b: &mut Batch, chat: i64, to: Place) -> Result<bool, Sto
     let waiting = waiting.and_then(|payload| serde_json::from_slice::<Range>(&payload).ok());
     let from = waiting.map_or(start, |range| range.from.min(start));
     let to = (to.ts_ms, to.id).max((ts_ms, msg_id)).max(waiting.map_or((0, 0), |range| range.to));
-    let sync = true;
-    let _ = (marked, older);
-    let counted = unread > 0 || waiting.is_some_and(|range| range.counted);
     if marked != 0 {
         // Read here after the phone marked it unread: an older change from the phone, coming late, loses.
         super::ingest::app_state::read_here(b, chat)?;
     }
-    let payload = serde_json::to_vec(&Range { from, to, sync, counted }).unwrap_or_default();
+    let payload = serde_json::to_vec(&Range { from, to }).unwrap_or_default();
     sql!(
         b.c,
         "INSERT INTO outbox (wa_id, chat_id, kind, payload, created_ms) VALUES (?, ?, ?, ?, ?)
@@ -162,9 +151,9 @@ pub(crate) fn due_reads(c: &mut SqliteConnection, now_ms: i64) -> Result<Vec<Rea
                 None => messages.push((sender, vec![wa_id])),
             }
         }
-        // Nothing else would clear it: marked unread, a count from history, or no receipt to send.
-        let tell = range.sync || range.counted && messages.is_empty();
-        let tell_phone = tell.then(|| {
+        // Every read here tells the phone too (C4, Ashish's yes of 25 Dec): receipts alone didn't
+        // always clear it (C5 test: 15 archived chats read here stayed unread there).
+        let tell_phone = Some({
             let mut chats: Vec<String> = if kind == 0 { [lid, pn].into_iter().flatten().collect() } else { Vec::new() };
             if chats.is_empty() {
                 chats.push(jid.clone());

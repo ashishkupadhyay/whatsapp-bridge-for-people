@@ -1,5 +1,5 @@
-//! Takes the user's changes to messages from the outbox to WhatsApp (plan-09 stage D2b), as
-//! `sending.rs` does with texts: while the connection is up, when something was stored, when a wait
+//! Takes the user's changes to messages from the outbox to WhatsApp (plan-09 stage D2b), in the loop
+//! it shares with texts (`retrying.rs`): while the connection is up, when something was stored, when a wait
 //! ends, and on every connect, never on a timer of its own (REL-SEND-04). `changes.rs` says what is
 //! due and what became of a try.
 //!
@@ -7,12 +7,13 @@
 //! and the core takes an edit within its window; no number is guessed (the coordinator's note of 26 Dec).
 
 use super::Session;
+use super::retrying::{self, Attempt, Queue, connected};
 use super::status::{Phase, Status};
 use crate::engine::batch::Batch;
 use crate::engine::changes::{self, Due, Kind};
 use crate::engine::ingest::{Ingest, now_ms, stopped};
 use crate::engine::store::StoreError;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
@@ -20,8 +21,6 @@ use whatsapp_rust::{PinDuration, RevokeType};
 use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::{Client, Jid, async_trait};
 
-const LONGEST: Duration = Duration::from_secs(15 * 60);
-const AFTER_WRITES: Duration = Duration::from_millis(50);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 /// As for texts: a try whose wait ended long before this look wasn't waited for on an up connection.
 const LATE_MS: i64 = 60_000;
@@ -136,90 +135,23 @@ impl Changer for Client {
     }
 }
 
-fn connected(status: &watch::Receiver<Status>) -> bool {
-    status.borrow().phase == Phase::Connected
-}
-
-/// Runs until `stop`.
-pub(super) async fn keep_changing(
-    ingest: &Ingest,
-    changer: &impl Changer,
-    status: watch::Receiver<Status>,
-    stop: watch::Receiver<bool>,
-) {
-    let dropped = AtomicBool::new(false);
-    let mut watched = status.clone();
-    let drops = async {
-        let status = &mut watched;
-        loop {
-            if status.wait_for(|status| status.phase != Phase::Connected).await.is_err() {
-                return;
-            }
-            dropped.store(true, Ordering::Release);
-            if status.wait_for(|status| status.phase == Phase::Connected).await.is_err() {
-                return;
-            }
-        }
+/// Runs until `stop` (`retrying.rs`).
+pub(super) async fn keep_changing(ingest: &Ingest, changer: &impl Changer, status: watch::Receiver<Status>, stop: watch::Receiver<bool>) {
+    let queue = Queue {
+        connection_lost: changes::connection_lost,
+        any_dead: changes::any_dead,
+        drop_dead: changes::drop_dead,
+        due: changes::due,
+        next_due: changes::next_due,
+        log_due: |_| {},
     };
-    tokio::select! {
-        () = change_while_connected(ingest, changer, status, stop, &dropped) => {}
-        () = drops => {}
-    }
+    retrying::keep_going(ingest, queue, changer, status, stop).await;
 }
 
-async fn change_while_connected(
-    ingest: &Ingest,
-    changer: &impl Changer,
-    mut status: watch::Receiver<Status>,
-    stop: watch::Receiver<bool>,
-    dropped: &AtomicBool,
-) {
-    let mut committed = ingest.committed();
-    let _ = ingest.write(changes::connection_lost).await;
-    loop {
-        if dropped.swap(false, Ordering::AcqRel) || !connected(&status) {
-            let _ = ingest.write(changes::connection_lost).await;
-        }
-        tokio::select! {
-            up = status.wait_for(|status| status.phase == Phase::Connected) => {
-                if up.is_err() {
-                    return;
-                }
-            }
-            () = stopped(stop.clone()) => return,
-        }
-        committed.borrow_and_update();
-        if ingest.store().read(changes::any_dead).await.unwrap_or(false) {
-            let _ = ingest.write(changes::drop_dead).await;
-        }
-        let now = now_ms();
-        let due = ingest.store().read(move |c| changes::due(c, now)).await.unwrap_or_default();
-        for change in due {
-            if !connected(&status) {
-                break;
-            }
-            if !change_one(ingest, changer, &status, &change, now).await {
-                break;
-            }
-        }
-        let next = ingest.store().read(move |c| changes::next_due(c, now)).await.ok().flatten();
-        let wait = next.map_or(LONGEST, |at| Duration::from_millis(u64::try_from(at - now_ms()).unwrap_or(0)).min(LONGEST));
-        tokio::select! {
-            changed = committed.changed() => {
-                if changed.is_err() {
-                    return;
-                }
-                sleep(AFTER_WRITES).await;
-            }
-            () = sleep(wait), if next.is_some() => {}
-            closed = async { status.wait_for(|status| status.phase != Phase::Connected).await.is_err() } => {
-                if closed {
-                    return;
-                }
-                let _ = ingest.write(changes::connection_lost).await;
-            }
-            () = stopped(stop.clone()) => return,
-        }
+#[async_trait]
+impl<C: Changer> Attempt<Due> for C {
+    async fn one(&self, ingest: &Ingest, status: &watch::Receiver<Status>, change: &Due, now: i64) -> bool {
+        change_one(ingest, self, status, change, now).await
     }
 }
 

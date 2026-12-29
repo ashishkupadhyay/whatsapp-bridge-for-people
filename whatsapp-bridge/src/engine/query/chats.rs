@@ -98,7 +98,7 @@ pub(crate) struct Preview {
     pub(crate) sender: Person,
     /// A reaction newer than the message, which the row shows instead, as the phone does
     /// ("You reacted 👍 to "…"", plan-09 C4 item 4): the user's own, or someone's to the user's
-    /// message. JSON: `{"emoji", "byMe", "name", "kind", "text"}`.
+    /// message. JSON: `{"emoji", "byMe", "name", "kind", "text", "album"}` (`reaction_sql`).
     pub(crate) reaction: Option<String>,
     /// A notice that is the line (C5 retest, `Batch::settle`): its details and the people among its
     /// values, in their order, as an open chat has them. JSON: `{"details", "named"}`.
@@ -185,23 +185,35 @@ const REACTION_DEPTH: i64 = 50;
 ///
 /// Without a sort: `max()` makes SQLite take the other columns from the newest reaction's row, and
 /// the messages come from `message_page` from the 50th newest on.
+///
+/// A reaction to a whole grid is on its album's header, which has no time of its own (`react`): the
+/// header counts by its items' time, and its line says what the grid holds, "6 photos", as the phone
+/// has it (d10 test of 2026-12-29: the list kept the last message). JSON `album`: `{"photos", "videos"}`.
 fn reaction_sql() -> String {
+    let newest = format!(
+        "coalesce((SELECT ts_ms FROM message WHERE chat_id = c.chat_id ORDER BY ts_ms DESC LIMIT 1 OFFSET {}), 0)",
+        REACTION_DEPTH - 1
+    );
+    let items = "FROM message AS a WHERE a.chat_id = rm.chat_id AND a.sender_key = rm.sender_key AND a.kind IN (2, 3)
+                      AND a.revoked = 0 AND a.deleted_for_me = 0 AND json_valid(a.details)
+                      AND json_extract(a.details, '$.album') = rm.wa_id";
     format!(
         "(SELECT iif(max(r.ts_ms) IS NULL, NULL, json_object('emoji', r.emoji,
                  'byMe', json(iif(r.sender_key = 0, 'true', 'false')), 'kind', rm.kind,
-                 'text', substr({}, 1, 100), 'fileName', rf.file_name, 'durationMs', rf.duration_ms,
-                 'name', CASE WHEN r.sender_key <> 0 THEN coalesce(rp.first_name, rp.saved_name, rp.verified_name, rp.push_name) END))
+                 'text', substr({words}, 1, 100), 'fileName', rf.file_name, 'durationMs', rf.duration_ms,
+                 'name', CASE WHEN r.sender_key <> 0 THEN coalesce(rp.first_name, rp.saved_name, rp.verified_name, rp.push_name) END,
+                 'album', CASE WHEN rm.kind = 0 THEN (SELECT json_object('photos', count(*) FILTER (WHERE a.kind = 2),
+                                                                         'videos', count(*) FILTER (WHERE a.kind = 3)) {items}) END))
           FROM message AS rm
           JOIN reaction AS r ON r.msg_id = rm.msg_id
           LEFT JOIN media AS rf ON rf.msg_id = rm.msg_id
           LEFT JOIN person AS rp ON rp.person_id = r.sender_key
           WHERE rm.chat_id = c.chat_id
-                AND rm.ts_ms >= coalesce((SELECT ts_ms FROM message WHERE chat_id = c.chat_id
-                                          ORDER BY ts_ms DESC LIMIT 1 OFFSET {}), 0)
+                AND (rm.ts_ms >= {newest}
+                     OR rm.ts_ms = 0 AND rm.kind = 0 AND EXISTS (SELECT 1 {items} AND a.ts_ms >= {newest}))
                 AND r.emoji <> '' AND r.ts_ms > c.last_ts_ms AND rm.revoked = 0 AND rm.deleted_for_me = 0
                 AND (r.sender_key = 0 OR rm.sender_key = 0))",
-        words("rm"),
-        REACTION_DEPTH - 1
+        words = words("rm"),
     )
 }
 

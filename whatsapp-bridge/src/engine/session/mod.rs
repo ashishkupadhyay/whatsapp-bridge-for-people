@@ -31,6 +31,8 @@ mod inspect_pii;
 mod inspect_pins;
 #[cfg(test)]
 mod inspect_d10;
+#[cfg(test)]
+mod inspect_d11;
 mod members;
 #[cfg(test)]
 mod members_tests;
@@ -45,6 +47,7 @@ mod privacy_tests;
 #[cfg(test)]
 mod reading_tests;
 mod reconnect;
+mod retrying;
 mod ringing;
 mod recover;
 mod sending;

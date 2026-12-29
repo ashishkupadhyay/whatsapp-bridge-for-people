@@ -212,35 +212,7 @@ pub(crate) fn send_media(
     )?;
     crate::engine::ingest::receipts::keep_recipients(b, chat, wa_id)?;
     if let Some(hd) = &file.hd {
-        sql!(
-            b.c,
-            "INSERT INTO upload (msg_id, copy, wa_id, media_type, local_name, enc_name, file_len, enc_len, media_key, file_sha256,
-                                 file_enc_sha256, sidecar, width, height)
-             VALUES (?, 1, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            id,
-            hd.wa_id.as_str(),
-            file.media_type,
-            hd.enc_name.as_str(),
-            hd.file_len,
-            hd.enc_len,
-            Some(&hd.media_key[..]),
-            Some(&hd.file_sha256[..]),
-            Some(&hd.file_enc_sha256[..]),
-            hd.sidecar.as_deref(),
-            hd.width,
-            hd.height,
-        )?;
-        sql!(
-            b.c,
-            "INSERT INTO outbox (wa_id, chat_id, kind, payload, created_ms, msg_id) VALUES (?, ?, ?, ?, ?, ?)",
-            hd.wa_id.as_str(),
-            chat,
-            HD_COPY,
-            Some(&[][..]),
-            now,
-            id,
-        )?;
-        b.count("hd_copies_stored");
+        keep_hd_copy(b, id, chat, file.media_type, hd)?;
     }
     if let Some(quoted) = quoted {
         let answered = super::replies::answer(b, id, chat, quoted)?;
@@ -328,39 +300,46 @@ pub(crate) fn ready_media(
         msg_id,
     )?;
     if let Some(hd) = file.hd.as_ref().filter(|_| stopped == 0) {
-        sql!(
-            b.c,
-            "INSERT INTO upload (msg_id, copy, wa_id, media_type, local_name, enc_name, file_len, enc_len, media_key, file_sha256,
-                                 file_enc_sha256, sidecar, width, height)
-             VALUES (?, 1, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            msg_id,
-            hd.wa_id.as_str(),
-            file.media_type,
-            hd.enc_name.as_str(),
-            hd.file_len,
-            hd.enc_len,
-            Some(&hd.media_key[..]),
-            Some(&hd.file_sha256[..]),
-            Some(&hd.file_enc_sha256[..]),
-            hd.sidecar.as_deref(),
-            hd.width,
-            hd.height,
-        )?;
-        sql!(
-            b.c,
-            "INSERT INTO outbox (wa_id, chat_id, kind, payload, created_ms, msg_id) VALUES (?, ?, ?, ?, ?, ?)",
-            hd.wa_id.as_str(),
-            chat,
-            HD_COPY,
-            Some(&[][..]),
-            b.now_ms,
-            msg_id,
-        )?;
-        b.count("hd_copies_stored");
+        keep_hd_copy(b, msg_id, chat, file.media_type, hd)?;
     }
     b.touch(chat);
     b.count("files_ready_after_their_bubble");
     Ok(true)
+}
+
+/// The HD copy of photo or video `msg_id` in `chat`: its upload and its own outbox row, which goes
+/// after its message's ack (D4b).
+fn keep_hd_copy(b: &mut Batch, msg_id: i64, chat: i64, media_type: i64, hd: &HdCopy) -> Result<(), StoreError> {
+    sql!(
+        b.c,
+        "INSERT INTO upload (msg_id, copy, wa_id, media_type, local_name, enc_name, file_len, enc_len, media_key, file_sha256,
+                             file_enc_sha256, sidecar, width, height)
+         VALUES (?, 1, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        msg_id,
+        hd.wa_id.as_str(),
+        media_type,
+        hd.enc_name.as_str(),
+        hd.file_len,
+        hd.enc_len,
+        Some(&hd.media_key[..]),
+        Some(&hd.file_sha256[..]),
+        Some(&hd.file_enc_sha256[..]),
+        hd.sidecar.as_deref(),
+        hd.width,
+        hd.height,
+    )?;
+    sql!(
+        b.c,
+        "INSERT INTO outbox (wa_id, chat_id, kind, payload, created_ms, msg_id) VALUES (?, ?, ?, ?, ?, ?)",
+        hd.wa_id.as_str(),
+        chat,
+        HD_COPY,
+        Some(&[][..]),
+        b.now_ms,
+        msg_id,
+    )?;
+    b.count("hd_copies_stored");
+    Ok(())
 }
 
 /// Photos and videos whose preparing a quit cut off (`PREPARING` at a start): the app's copies are

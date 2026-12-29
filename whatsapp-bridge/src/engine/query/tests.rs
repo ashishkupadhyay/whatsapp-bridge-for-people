@@ -571,3 +571,56 @@ async fn an_album_is_counted_in_the_chat_list() {
     play(&ingest, &[message(ANA, ANA, "DEL", 103, delete("A1", true, None))]).await;
     assert_eq!(album(folder(&ingest, Folder::Chats).await), Some((Some(1), Some(1))), "a deleted photo doesn't count");
 }
+
+/// A reaction to a whole grid shows in the chat's row as the phone has it, "You reacted 😮 to "6 photos""
+/// (d10 test of 2026-12-29: its album's header has no time, so the list kept the last message; the grid
+/// had 36 newer messages). The grid counts by its items' time, as any message within the newest 50; a
+/// newer message shows instead.
+#[tokio::test]
+async fn a_reaction_to_a_grid_shows_in_the_chat_list() {
+    use whatsapp_rust::buffa::MessageField;
+    use whatsapp_rust::waproto::whatsapp as wa;
+    let item = |video: bool| {
+        let media = if video {
+            wa::Message { video_message: MessageField::some(wa::message::VideoMessage { direct_path: Some("/v/made-up".into()), ..Default::default() }), ..Default::default() }
+        } else {
+            wa::Message { image_message: MessageField::some(wa::message::ImageMessage { direct_path: Some("/i/made-up".into()), ..Default::default() }), ..Default::default() }
+        };
+        let association = wa::MessageAssociation {
+            association_type: Some(wa::message_association::AssociationType::MEDIA_ALBUM),
+            parent_message_key: MessageField::some(wa::MessageKey { id: Some("ALB1".into()), from_me: Some(true), ..Default::default() }),
+            ..Default::default()
+        };
+        wa::Message {
+            associated_child_message: MessageField::some(wa::message::FutureProofMessage { message: MessageField::some(media) }),
+            message_context_info: MessageField::some(wa::MessageContextInfo { message_association: MessageField::some(association), ..Default::default() }),
+            ..Default::default()
+        }
+    };
+    let (_folder, ingest) = start("reaction-grid").await;
+    let line = |chats: Vec<Chat>| {
+        let chat = chats.into_iter().find(|chat| who(chat) == ANA).expect("the chat");
+        chat.preview.and_then(|preview| preview.reaction).map(|json| serde_json::from_str::<serde_json::Value>(&json).expect("json"))
+    };
+    play(&ingest, &[
+        message(ANA, ME_PN, "A1", 100, item(false)),
+        message(ANA, ME_PN, "A2", 101, item(false)),
+        message(ANA, ME_PN, "A3", 102, item(true)),
+    ])
+    .await;
+    // Messages after the grid, as in the test, all older than the reaction.
+    let later: Vec<_> = (0..36).map(|i| message(ANA, ANA, &format!("T{i}"), 200 + i, text("made up"))).collect();
+    play(&ingest, &later).await;
+    play(&ingest, &[message(ANA, ME_PN, "R1", 300, reaction("ALB1", true, None, "😮", 300))]).await;
+    let mine = line(folder(&ingest, Folder::Chats).await).expect("the user's reaction to the grid");
+    assert_eq!((mine["emoji"].as_str(), mine["byMe"].as_bool(), mine["kind"].as_i64()), (Some("😮"), Some(true), Some(0)));
+    assert_eq!((mine["album"]["photos"].as_i64(), mine["album"]["videos"].as_i64()), (Some(2), Some(1)));
+
+    play(&ingest, &[message(ANA, ME_PN, "R2", 310, reaction("ALB1", true, None, "", 310))]).await;
+    assert_eq!(line(folder(&ingest, Folder::Chats).await), None, "taken back: the last message shows again");
+    play(&ingest, &[message(ANA, ANA, "R3", 320, reaction("ALB1", false, None, "❤", 320))]).await;
+    let theirs = line(folder(&ingest, Folder::Chats).await).expect("Ana's, to the user's grid");
+    assert_eq!((theirs["byMe"].as_bool(), theirs["album"]["photos"].as_i64()), (Some(false), Some(2)));
+    play(&ingest, &[message(ANA, ANA, "T99", 330, text("newer"))]).await;
+    assert_eq!(line(folder(&ingest, Folder::Chats).await), None, "a newer message shows instead");
+}

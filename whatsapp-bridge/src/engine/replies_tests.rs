@@ -255,6 +255,8 @@ async fn a_reply_to_a_grid_answers_the_whole_album() {
     assert_eq!((quote.wa_id.as_str(), quote.participant.as_deref(), quote.album), ("ALB1", Some(BEN), Some((2, 1))));
     let context = replies::context_info(&quote);
     assert_eq!(context.stanza_id.as_deref(), Some("ALB1"));
+    // As every reply from the phone (d10 test of 2026-12-29): the user chose the message answered.
+    assert_eq!(context.quoted_type, Some(wa::context_info::QuotedType::EXPLICIT));
     let album = context.quoted_message.as_option().and_then(|m| m.album_message.as_option()).expect("the album message");
     assert_eq!((album.expected_image_count, album.expected_video_count), (Some(2), Some(1)));
     let page = ingest.store().read(move |c| super::query::messages::page(c, group, super::query::messages::Part::Newest, 20)).await.expect("read");

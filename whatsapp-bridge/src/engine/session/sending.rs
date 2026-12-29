@@ -1,22 +1,22 @@
-//! Takes the user's messages from the outbox to WhatsApp (plan-09 stage D1), as `reading.rs` does
-//! with read receipts: while the connection is up, when something was stored, when a wait for an ack
-//! ends, and on every connect, never on a timer of its own (REL-SEND-04). One message at a time per
+//! Takes the user's messages from the outbox to WhatsApp (plan-09 stage D1), in the loop it shares
+//! with changes (`retrying.rs`): while the connection is up, when something was stored, when a wait
+//! for an ack ends, and on every connect, never on a timer of its own (REL-SEND-04). One message at a time per
 //! chat, in the order they were written; chats apart (REL-SEND-03). Every try uses the message's
 //! stored ID (`SendOptions::message_id`), so a try again can't make a second message (REL-SEND-01).
 //!
 //! Only tries on an up connection count towards "Not sent" (`sends.rs`). A connection that goes
 //! puts back what waited for its ack, uncounted, to be written again on the next one.
 
-use super::status::{Phase, Status};
-use crate::engine::ingest::{Ingest, now_ms, stopped};
+use super::retrying::{self, Attempt, Queue, connected};
+use super::status::Status;
+use crate::engine::ingest::Ingest;
 use crate::engine::links::{self, Link};
 use crate::engine::outgoing;
 use crate::engine::replies::{self, Quoted};
 use crate::engine::sends::{self, Due};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::watch;
-use tokio::time::{sleep, timeout};
+use tokio::time::timeout;
 use whatsapp_rust::buffa::MessageField;
 use whatsapp_rust::UploadOptions;
 use whatsapp_rust::send::SendOptions;
@@ -24,11 +24,6 @@ use whatsapp_rust::wacore::download::MediaType;
 use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::{Client, Jid, async_trait};
 
-/// The longest wait without a look, in case the clock jumped.
-const LONGEST: Duration = Duration::from_secs(15 * 60);
-/// Things are stored in bursts; one look after them is enough. Short: a message should leave soon
-/// after the user sent it.
-const AFTER_WRITES: Duration = Duration::from_millis(50);
 /// The longest a write may take before it counts as failed. The library drops a dead connection by
 /// itself; this only keeps one stuck write from holding up the rest.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -162,104 +157,26 @@ pub(super) fn message_with(sent: &Sent<'_>, uploaded: Option<&Uploaded>) -> wa::
     wa::Message { extended_text_message: MessageField::some(text), ..Default::default() }
 }
 
-fn connected(status: &watch::Receiver<Status>) -> bool {
-    status.borrow().phase == Phase::Connected
-}
-
-/// Runs until `stop`.
-pub(super) async fn keep_sending(
-    ingest: &Ingest,
-    writer: &impl Writer,
-    status: watch::Receiver<Status>,
-    stop: watch::Receiver<bool>,
-) {
-    // Every drop of the connection, also one that is over before the loop looks again (while it
-    // writes, or waits for the store): the watch keeps only the newest state.
-    let dropped = AtomicBool::new(false);
-    let mut watched = status.clone();
-    let drops = async {
-        let status = &mut watched;
-        loop {
-            let closed = status.wait_for(|status| status.phase != Phase::Connected).await.is_err();
-            if closed {
-                return;
-            }
-            dropped.store(true, Ordering::Release);
-            let closed = status.wait_for(|status| status.phase == Phase::Connected).await.is_err();
-            if closed {
-                return;
-            }
-        }
-    };
-    tokio::select! {
-        () = send_while_connected(ingest, writer, status, stop, &dropped) => {}
-        () = drops => {}
-    }
-}
-
-async fn send_while_connected(
-    ingest: &Ingest,
-    writer: &impl Writer,
-    mut status: watch::Receiver<Status>,
-    stop: watch::Receiver<bool>,
-    dropped: &AtomicBool,
-) {
-    let mut committed = ingest.committed();
-    // What waited for an ack before the app closed goes again on this run's first connection.
-    let _ = ingest.write(sends::connection_lost).await;
-    loop {
-        if dropped.swap(false, Ordering::AcqRel) || !connected(&status) {
-            // The connection went, maybe while a write ran or another wait won below, and maybe it
-            // is back already: what waited for its ack goes again, uncounted.
-            let _ = ingest.write(sends::connection_lost).await;
-        }
-        tokio::select! {
-            up = status.wait_for(|status| status.phase == Phase::Connected) => {
-                if up.is_err() {
-                    return;
-                }
-            }
-            () = stopped(stop.clone()) => return,
-        }
-        committed.borrow_and_update();
-        // Only a write with something to do: each write is a revision, which wakes this loop again.
-        if ingest.store().read(sends::any_unsendable).await.unwrap_or(false) {
-            let _ = ingest.write(|b| sends::drop_unsendable(b).map(drop)).await;
-        }
-        let now = now_ms();
-        let due = ingest.store().read(move |c| sends::due(c, now)).await.unwrap_or_default();
-        if !due.is_empty() {
+/// Runs until `stop` (`retrying.rs`).
+pub(super) async fn keep_sending(ingest: &Ingest, writer: &impl Writer, status: watch::Receiver<Status>, stop: watch::Receiver<bool>) {
+    let queue = Queue {
+        connection_lost: sends::connection_lost,
+        any_dead: sends::any_unsendable,
+        drop_dead: |b| sends::drop_unsendable(b).map(drop),
+        due: sends::due,
+        next_due: sends::next_due,
+        log_due: |due| {
             let again = due.iter().filter(|text| text.unanswered || text.attempts > 0).count();
             send_log(&format!("{} messages are due ({again} tried before)", due.len()));
-        }
-        for text in due {
-            if !connected(&status) {
-                break;
-            }
-            if !send(ingest, writer, &status, &text, now).await {
-                break;
-            }
-        }
-        let next = ingest.store().read(move |c| sends::next_due(c, now)).await.ok().flatten();
-        let wait = next.map_or(LONGEST, |at| Duration::from_millis(u64::try_from(at - now_ms()).unwrap_or(0)).min(LONGEST));
-        tokio::select! {
-            changed = committed.changed() => {
-                if changed.is_err() {
-                    return;
-                }
-                sleep(AFTER_WRITES).await;
-            }
-            () = sleep(wait), if next.is_some() => {}
-            // A bool, not the watch's guard, which can't be held over the write below.
-            closed = async { status.wait_for(|status| status.phase != Phase::Connected).await.is_err() } => {
-                if closed {
-                    return;
-                }
-                // Uncounted: the wait for the ack ended with the connection (sends.rs).
-                let _ = ingest.write(sends::connection_lost).await;
-            }
-            () = stopped(stop.clone()) => return,
-        }
+        },
+    };
+    retrying::keep_going(ingest, queue, writer, status, stop).await;
+}
+
+#[async_trait]
+impl<W: Writer> Attempt<Due> for W {
+    async fn one(&self, ingest: &Ingest, status: &watch::Receiver<Status>, text: &Due, now: i64) -> bool {
+        send(ingest, self, status, text, now).await
     }
 }
 

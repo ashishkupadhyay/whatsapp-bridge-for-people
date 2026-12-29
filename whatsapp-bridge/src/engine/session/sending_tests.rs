@@ -147,6 +147,72 @@ async fn connected_with_nothing_to_send_or_waiting_for_an_ack_it_makes_no_commit
         .expect("ends");
 }
 
+/// The app quits while a message waits for its ack: on the next start it goes again, under its own ID.
+#[tokio::test]
+async fn a_message_left_waiting_for_its_ack_at_a_quit_goes_again_under_its_id_after_the_next_start() {
+    let (_folder, ingest) = start("sending-quit").await;
+    play(&ingest, &[message(BEN, BEN, "B1", 10, text("hi"))]).await;
+    let (ben, _) = chat_and_places(&ingest, BEN).await;
+    ingest.write(move |b| sends::send_text(b, ben, "3EB0QUIT1", "made up", None)).await.expect("stored").expect("sent");
+    let library = Library::default();
+    let (_status, connected) = watch::channel(up());
+    let (stop, stopping) = watch::channel(false);
+    let before_the_quit = async {
+        timeout(Duration::from_secs(10), library.wait_for(1)).await.expect("written");
+        sleep(Duration::from_millis(200)).await;
+        stop.send_replace(true);
+    };
+    timeout(Duration::from_secs(30), async { tokio::join!(keep_sending(&ingest, &library, connected, stopping), before_the_quit) })
+        .await
+        .expect("ends");
+    let (_status, connected) = watch::channel(up());
+    let (stop, stopping) = watch::channel(false);
+    let after_the_start = async {
+        timeout(Duration::from_secs(10), library.wait_for(2)).await.expect("written again after the start");
+        ack(&ingest, "3EB0QUIT1").await;
+        sleep(Duration::from_millis(300)).await;
+        stop.send_replace(true);
+    };
+    timeout(Duration::from_secs(30), async { tokio::join!(keep_sending(&ingest, &library, connected, stopping), after_the_start) })
+        .await
+        .expect("ends");
+    assert_eq!(library.ids(), ["3EB0QUIT1", "3EB0QUIT1"], "never under another ID, and not again after the ack");
+    assert_eq!(one(&ingest, "SELECT count(*) FROM outbox WHERE kind = 3").await, 0, "nothing left");
+}
+
+/// Two messages of a chat keep their order through a dropped connection: the first goes again before
+/// the second goes at all.
+#[tokio::test]
+async fn waiting_messages_keep_their_order_through_a_dropped_connection() {
+    let (_folder, ingest) = start("sending-drop-order").await;
+    play(&ingest, &[message(BEN, BEN, "B1", 10, text("hi"))]).await;
+    let (ben, _) = chat_and_places(&ingest, BEN).await;
+    for id in ["3EB0DROP1", "3EB0DROP2"] {
+        ingest.write(move |b| sends::send_text(b, ben, id, "made up", None)).await.expect("stored").expect("sent");
+    }
+    let library = Library::default();
+    let (status, connected) = watch::channel(up());
+    let (stop, stopping) = watch::channel(false);
+    let steps = async {
+        timeout(Duration::from_secs(10), library.wait_for(1)).await.expect("the first is written");
+        status.send_replace(Status::START);
+        sleep(Duration::from_millis(200)).await;
+        status.send_replace(up());
+        timeout(Duration::from_secs(10), library.wait_for(2)).await.expect("written again");
+        sleep(Duration::from_millis(150)).await;
+        assert_eq!(library.ids(), ["3EB0DROP1", "3EB0DROP1"], "the second still waits for the first's ack");
+        ack(&ingest, "3EB0DROP1").await;
+        timeout(Duration::from_secs(10), library.wait_for(3)).await.expect("the second is written");
+        ack(&ingest, "3EB0DROP2").await;
+        sleep(Duration::from_millis(300)).await;
+        stop.send_replace(true);
+    };
+    timeout(Duration::from_secs(30), async { tokio::join!(keep_sending(&ingest, &library, connected, stopping), steps) })
+        .await
+        .expect("ends");
+    assert_eq!(library.ids(), ["3EB0DROP1", "3EB0DROP1", "3EB0DROP2"]);
+    assert_eq!(one(&ingest, "SELECT count(*) FROM outbox WHERE kind = 3").await, 0, "nothing left");
+}
 #[test]
 fn a_link_preview_goes_in_an_extended_text() {
     use crate::engine::links::Link;
