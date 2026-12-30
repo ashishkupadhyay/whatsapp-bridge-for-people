@@ -18,6 +18,9 @@ mod replies_tests;
 mod changes;
 #[cfg(test)]
 mod changes_tests;
+mod chat_changes;
+#[cfg(test)]
+mod chat_changes_tests;
 #[cfg(test)]
 mod deleted_rows_tests;
 mod sends;

@@ -1,13 +1,14 @@
 //! Changes to a message (plan-09 stage D2b): react, edit, delete for everyone or for me with its
-//! Undo, star, pin and unpin. Each is stored at once and answers `{"done": …}` (`false`: the message
-//! can't take it); it goes while the connection is up, and a refusal comes as an `engineRefused`
-//! event (`account.rs`). The same conventions as `mod.rs`. Nothing of the text is logged.
+//! Undo, star, pin and unpin; and to a chat (E1): mute. Each is stored at once and answers `{"done": …}`
+//! (`false`: the message or chat can't take it); it goes while the connection is up, and a refusal
+//! comes as an `engineRefused` event (`account.rs`). The same conventions as `mod.rs`. Nothing of the
+//! text is logged.
 
 use super::account::failed;
 use super::engine;
 use super::message_rows as rows;
 use crate::engine::batch::Batch;
-use crate::engine::changes;
+use crate::engine::{changes, chat_changes};
 use crate::engine::sends::{self, MAX_TEXT_CHARS};
 use crate::engine::store::StoreError;
 use crate::{
@@ -148,4 +149,19 @@ pub unsafe extern "C" fn pe_pin_album(engine: *mut c_void, id: i64, duration_s: 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pe_unpin(engine: *mut c_void, id: i64, request_id: u64) -> c_int {
     unsafe { change("pe_unpin", engine, id, request_id, move |b, _| changes::unpin(b, id), rows::done) }
+}
+
+/// Mutes chat `chat` until `until_ms` (Unix ms; -1: always) or unmutes it (0), on this PC (E1). It
+/// shows at once and goes to the phone while the connection is up; given up after the outbox's limits,
+/// the chat gets back what it had and an `engineRefused` event says so ("mute" or "unmute", with
+/// message 0). An Undo is the same call with the earlier end. Answers `{"done": …}`; `false`: no such
+/// chat.
+///
+/// SAFETY: see `engine` in `mod.rs`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_mute(engine: *mut c_void, chat: i64, until_ms: i64, request_id: u64) -> c_int {
+    if until_ms < chat_changes::ALWAYS {
+        return WA_ERR_INVALID_ARGUMENT;
+    }
+    unsafe { change("pe_mute", engine, chat, request_id, move |b, _| chat_changes::mute(b, chat, until_ms), rows::done) }
 }

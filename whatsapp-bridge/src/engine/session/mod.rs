@@ -5,6 +5,9 @@ mod bots;
 mod tallies;
 mod device_store;
 mod changing;
+mod chat_changing;
+#[cfg(test)]
+mod chat_changing_tests;
 #[cfg(test)]
 mod changing_tests;
 mod reading;
@@ -37,6 +40,8 @@ mod inspect_d11;
 mod inspect_d12;
 #[cfg(test)]
 mod inspect_d13;
+#[cfg(test)]
+mod inspect_e1;
 mod members;
 #[cfg(test)]
 mod members_tests;
@@ -237,6 +242,9 @@ impl Session {
         let (to, client) = (ingest.clone(), bot.client());
         let (connected, stop) = (status.clone(), helping.stop.subscribe());
         helping.running.spawn(async move { changing::keep_changing(&to, &*client, connected, stop).await });
+        let (to, client) = (ingest.clone(), bot.client());
+        let (connected, stop) = (status.clone(), helping.stop.subscribe());
+        helping.running.spawn(async move { chat_changing::keep_changing(&to, &*client, connected, stop).await });
         let limits = Arc::new(changing::Limits::default());
         let (kept, client) = (limits.clone(), bot.client());
         let (connected, stop) = (status.clone(), helping.stop.subscribe());
@@ -312,6 +320,7 @@ impl Session {
         let ingest = self.ingest.clone();
         async move { ingest.write(move |b| super::outbox::mark_read(b, chat, to)).await }
     }
+
 
     /// The user sent `text` in `chat`: stored at once with a new WhatsApp ID, then sent while the
     /// connection is up (plan D1). Returns the message's ID, or why it wasn't stored.

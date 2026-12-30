@@ -33,9 +33,11 @@ fn pending(b: &mut Batch, id: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// A back-and-forth: the PC writes the even ones and Ana the odd ones. Returns what the chat shows
-/// at the end. `acks_after`: how many messages later WhatsApp's confirmation comes.
-async fn conversation(name: &str, clock_off_ms: i64, acks_after: i64) -> Vec<(String, i64, i64)> {
+/// A back-and-forth: the PC writes the even ones, and Ana and the user's phone the odd ones in turn.
+/// Returns what the chat shows at the end: ID, WhatsApp's time, its source and, for what came from
+/// elsewhere, the time the bubble shows (this PC's own sends move theirs by the outbox's time of
+/// writing, which `sends_tests` covers). `acks_after`: how many messages later WhatsApp's confirmation comes.
+async fn conversation(name: &str, clock_off_ms: i64, acks_after: i64) -> Vec<(String, i64, i64, i64)> {
     let (_folder, ingest) = start(name).await;
     let mut acks = Vec::new();
     for n in 0..MESSAGES {
@@ -46,7 +48,9 @@ async fn conversation(name: &str, clock_off_ms: i64, acks_after: i64) -> Vec<(St
             let ack = ServerAck::builder().id(format!("N{n}")).class("message".into()).from(jid(ANA));
             acks.push((n + acks_after, event(Event::ServerAck(ack.timestamp(time(server)).build()))));
         } else {
-            let hers = message(ANA, ANA, &format!("N{n}"), server, text("hers"));
+            // The phone's: with this PC's clock slow, it came "before" it was sent (exit test A2).
+            let from = if n % 4 == 1 { ME_PN } else { ANA };
+            let hers = message(ANA, from, &format!("N{n}"), server, text("theirs"));
             at(&ingest, now_ms, move |b| hers.apply(b)).await;
         }
         let due = acks.extract_if(.., |(when, _)| *when <= n || n == MESSAGES - 1);
@@ -59,12 +63,19 @@ async fn conversation(name: &str, clock_off_ms: i64, acks_after: i64) -> Vec<(St
         query::page(c, chat.expect("a chat"), Part::Newest, 100)
     });
     let messages = page.await.expect("read").messages;
-    messages.into_iter().map(|message| (message.row.wa_id, message.row.ts_ms, message.row.ts_source)).collect()
+    let received = |id: &str| id[1..].parse::<i64>().is_ok_and(|n| n % 2 == 1);
+    messages
+        .into_iter()
+        .map(|message| {
+            let shown = if received(&message.row.wa_id) { message.row.shown_ms } else { 0 };
+            (message.row.wa_id, message.row.ts_ms, message.row.ts_source, shown)
+        })
+        .collect()
 }
 
 #[tokio::test]
 async fn a_wrong_clock_changes_neither_order_nor_times() {
-    let phone: Vec<_> = (0..MESSAGES).map(|n| (format!("N{n}"), (START + n * EVERY) * 1000, 0)).collect();
+    let phone: Vec<_> = (0..MESSAGES).map(|n| (format!("N{n}"), (START + n * EVERY) * 1000, 0, if n % 2 == 1 { (START + n * EVERY) * 1000 } else { 0 })).collect();
     const TEN_MINUTES: i64 = 10 * 60 * 1000;
     for off in [0, TEN_MINUTES, -TEN_MINUTES] {
         for acks_after in [0, 1, 5] {

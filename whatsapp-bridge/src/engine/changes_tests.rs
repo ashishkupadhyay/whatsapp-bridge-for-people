@@ -84,7 +84,7 @@ async fn a_refused_reaction_puts_the_one_before_back_and_tells_the_app() {
     ack(&ingest, BEN, "3EB0REACT2", Some("479")).await;
     assert_eq!(one(&ingest, "SELECT count(*) FROM reaction WHERE sender_key = 0 AND emoji = '❤️' AND ts_ms = 5").await, 1, "the old one is back");
     let refused = ingest.store().read(move |c| changes::refusals(c, before)).await.expect("read");
-    assert_eq!(refused.iter().map(|r| (r.chat, r.msg, r.kind)).collect::<Vec<_>>(), [(chat, ben, Kind::React)]);
+    assert_eq!(refused.iter().map(|r| (r.chat, r.msg, r.kind)).collect::<Vec<_>>(), [(chat, ben, Kind::React.name())]);
     assert_eq!(one(&ingest, "SELECT count(*) FROM outbox").await, 0);
 }
 
@@ -415,4 +415,27 @@ async fn a_read_receipt_for_an_edit_counts_for_the_edited_message() {
     ingest.write(move |b| super::ingest::receipts::received(b, chat, "3EB0EDIT2", ben, read, 1_000)).await.expect("stored");
     assert_eq!(one(&ingest, "SELECT ack FROM message WHERE wa_id = 'M1'").await, read, "blue, as on the phone");
     assert_eq!(one(&ingest, "SELECT count(*) FROM receipt").await, 1, "Message info has the reader");
+}
+
+/// A group where only admins may change its settings: no pin for a member who isn't one, as on the phone
+/// (Ashish, 30 Dec: "No it doesn't" offer Pin there). An admin may; so may anyone once it opens again.
+#[tokio::test]
+async fn only_admins_pin_where_only_admins_change_the_settings() {
+    let (_folder, ingest) = start("changes-pin-admins").await;
+    play(&ingest, &[message(GROUP, BEN, "G1", 10, text("pin me"))]).await;
+    let (chat, g1) = (one(&ingest, "SELECT chat_id FROM message WHERE wa_id = 'G1'").await, one(&ingest, "SELECT msg_id FROM message WHERE wa_id = 'G1'").await);
+    let may = |ingest: &Ingest| {
+        let store = ingest.store().clone();
+        async move { store.read(move |c| changes::can_pin(c, chat)).await.expect("read") }
+    };
+    run(&ingest, "UPDATE chat SET admins_settings = 1 WHERE kind = 1").await;
+    assert!(!may(&ingest).await, "a member only");
+    assert!(!ingest.write(move |b| changes::pin(b, g1, 604_800)).await.expect("asked"), "refused");
+    assert_eq!(one(&ingest, "SELECT count(*) FROM outbox").await, 0, "nothing goes");
+
+    run(&ingest, "INSERT OR REPLACE INTO member (chat_id, person_id, role) SELECT chat_id, 0, 1 FROM chat WHERE kind = 1").await;
+    assert!(may(&ingest).await, "an admin");
+    run(&ingest, "UPDATE member SET role = 0 WHERE person_id = 0").await;
+    run(&ingest, "UPDATE chat SET admins_settings = 0 WHERE kind = 1").await;
+    assert!(may(&ingest).await, "everyone again");
 }

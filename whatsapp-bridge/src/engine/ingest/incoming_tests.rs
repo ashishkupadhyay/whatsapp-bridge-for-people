@@ -2,7 +2,7 @@
 //! else, once, and only while they are unread in a chat that isn't muted. Made-up people (SEC-REL-03).
 
 use super::durability_tests::{chunk, finish_history};
-use super::tests::{ANA, BEN, GROUP, ME_PN, inbound, jid, mark_read, mute, play, reaction, start, text};
+use super::tests::{ANA, BEN, GROUP, ME_PN, delete, delete_for_me, inbound, jid, mark_read, message, mute, play, reaction, start, text, unmute};
 use super::*;
 use crate::engine::query::incoming::{Incoming, notifiable};
 use whatsapp_rust::buffa::MessageField;
@@ -117,4 +117,46 @@ async fn a_reaction_to_the_users_own_message_is_handed_on_once() {
     assert_eq!(again.len(), 1);
     play(&ingest, &[mute(ANA, -1, 1_006)]).await;
     assert!(worth(&ingest, again, now_ms).await.is_empty(), "muted");
+}
+/// What was taken away before the app looked hears nothing (30 Dec: the notification doc's missing test):
+/// a message deleted for everyone and one deleted on this side only. A locked chat's is still handed on,
+/// marked locked, so that the notice names no one.
+#[tokio::test]
+async fn a_deleted_message_is_not_notified_and_a_locked_chats_says_so() {
+    let (_folder, ingest) = start("incoming-deleted").await;
+    let mut arrivals = ingest.arrivals().expect("arrivals");
+    let now_ms = 2_000_000;
+
+    ingest.messages(me(), vec![inbound(ANA, ANA, "A1", 1_000, text("made up"))]).await.expect("stored");
+    let revoked = arrived(&mut arrivals);
+    play(&ingest, &[message(ANA, ANA, "A2", 1_001, delete("A1", true, None))]).await;
+    arrived(&mut arrivals);
+    assert!(worth(&ingest, revoked, now_ms).await.is_empty(), "deleted for everyone");
+
+    ingest.messages(me(), vec![inbound(BEN, BEN, "B1", 1_000, text("made up"))]).await.expect("stored");
+    let gone = arrived(&mut arrivals);
+    play(&ingest, &[delete_for_me(BEN, BEN, "B1", 1_001)]).await;
+    assert!(worth(&ingest, gone, now_ms).await.is_empty(), "deleted for me");
+
+    ingest.messages(me(), vec![inbound(GROUP, BEN, "G1", 1_000, text("made up"))]).await.expect("stored");
+    let locked = arrived(&mut arrivals);
+    ingest.store().write(|c| crate::engine::store::sql::run(c, "UPDATE chat SET locked = 1 WHERE chat_id = (SELECT chat_id FROM message WHERE wa_id = 'G1')", &[])).await.expect("lock");
+    let worth_it = worth(&ingest, locked, now_ms).await;
+    assert_eq!(worth_it.len(), 1);
+    assert!(worth_it[0].locked);
+}
+/// Unmuted on the phone (E1): the chat's next message notifies again.
+#[tokio::test]
+async fn a_chat_unmuted_on_the_phone_is_notified_again() {
+    let (_folder, ingest) = start("incoming-unmuted").await;
+    let mut arrivals = ingest.arrivals().expect("arrivals");
+    let now_ms = 2_000_000;
+
+    play(&ingest, &[mute(ANA, -1, 900)]).await;
+    ingest.messages(me(), vec![inbound(ANA, ANA, "A1", 1_000, text("made up"))]).await.expect("stored");
+    assert!(worth(&ingest, arrived(&mut arrivals), now_ms).await.is_empty(), "muted");
+
+    play(&ingest, &[unmute(ANA, 1_100)]).await;
+    ingest.messages(me(), vec![inbound(ANA, ANA, "A2", 1_200, text("made up too"))]).await.expect("stored");
+    assert_eq!(worth(&ingest, arrived(&mut arrivals), now_ms).await.len(), 1, "unmuted");
 }

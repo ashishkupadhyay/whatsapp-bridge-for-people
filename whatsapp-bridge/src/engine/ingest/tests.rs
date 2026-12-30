@@ -105,7 +105,7 @@ fn key(id: &str, from_me: bool, participant: Option<&str>) -> MessageField<wa::M
     })
 }
 
-fn photo(path: &str, caption: &str) -> wa::Message {
+pub(in crate::engine) fn photo(path: &str, caption: &str) -> wa::Message {
     wa::Message {
         image_message: MessageField::some(wa::message::ImageMessage {
             direct_path: Some(path.into()),
@@ -117,7 +117,7 @@ fn photo(path: &str, caption: &str) -> wa::Message {
     }
 }
 
-fn hd_copy(of: &str, path: &str) -> wa::Message {
+pub(in crate::engine) fn hd_copy(of: &str, path: &str) -> wa::Message {
     let association = wa::MessageAssociation {
         association_type: Some(wa::message_association::AssociationType::HD_IMAGE_DUAL_UPLOAD),
         parent_message_key: key(of, true, None),
@@ -219,6 +219,12 @@ pub(in crate::engine) fn mute(chat: &str, until_ms: i64, at: i64) -> Step {
     let action = wa::sync_action_value::MuteAction { muted: Some(true), mute_end_timestamp: end, ..Default::default() };
     let mute = MuteUpdate::builder().jid(jid(chat)).timestamp(time(at)).action(Box::new(action));
     event(Event::MuteUpdate(mute.from_full_sync(false).build()))
+}
+
+pub(in crate::engine) fn unmute(chat: &str, at: i64) -> Step {
+    let action = wa::sync_action_value::MuteAction { muted: Some(false), mute_end_timestamp: Some(0), ..Default::default() };
+    let unmute = MuteUpdate::builder().jid(jid(chat)).timestamp(time(at)).action(Box::new(action));
+    event(Event::MuteUpdate(unmute.from_full_sync(false).build()))
 }
 
 pub(in crate::engine) fn clear(chat: &str, last: i64, delete_starred: bool, at: i64) -> Step {

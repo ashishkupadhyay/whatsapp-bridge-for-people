@@ -50,20 +50,30 @@ pub(crate) fn received(
     kind: i64,
     ts_ms: i64,
 ) -> Result<(), StoreError> {
-    // An ID that isn't stored may be an edit's: whoever reads the message after its edit answers that
-    // ID (`messages::keep_edit_id`). Looked for only then; else a row waits for the message, as before.
+    // An ID that isn't stored may be an edit's or an HD copy's, which count for their message
+    // (`messages::keep_id`), or a delete's (`messages::revoke`), which shows no ticks. Looked for only
+    // then; else a row waits for the message, as before. Before E1 the last two left empty hidden rows.
     let message = match super::messages::stored_row(b, chat, ME, wa_id)? {
         Some(message) => message,
         None => match row!(
             b.c,
-            BigInt,
-            "SELECT msg_id FROM message WHERE chat_id = ? AND sender_key = 0 AND edited_ts_ms > 0 AND json_valid(details)
-               AND json_extract(details, '$.edit_id') = ? ORDER BY msg_id DESC LIMIT 1",
+            (BigInt, Bool),
+            "SELECT msg_id, revoked = 1 FROM message WHERE chat_id = ? AND sender_key = 0 AND json_valid(details)
+               AND ((edited_ts_ms > 0 AND json_extract(details, '$.edit_id') = ?)
+                    OR (kind IN (2, 3) AND json_extract(details, '$.hd_id') = ?)
+                    OR (revoked = 1 AND json_extract(details, '$.revoke_id') = ?))
+             ORDER BY msg_id DESC LIMIT 1",
             chat,
             wa_id,
+            wa_id,
+            wa_id,
         )? {
-            Some(message) => {
-                b.count("receipts_for_an_edit");
+            Some((_, true)) => {
+                b.count("receipts_for_a_delete");
+                return Ok(());
+            }
+            Some((message, false)) => {
+                b.count("receipts_for_an_edit_or_hd_copy");
                 message
             }
             None => match row_for(b, chat, ME, wa_id)? {

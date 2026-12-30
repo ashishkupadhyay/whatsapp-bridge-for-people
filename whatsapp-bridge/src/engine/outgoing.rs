@@ -427,6 +427,8 @@ pub(crate) fn acked_without_message(b: &mut Batch, chat: i64, wa_id: &str) -> Re
             msg_id,
         )?;
         sql!(b.c, "UPDATE media SET hd = 1 WHERE msg_id = ?", msg_id)?;
+        // Its receipts name the copy: they count for the photo or video (`receipts::received`).
+        super::ingest::messages::keep_id(b, msg_id, super::ingest::messages::HD_ID, wa_id)?;
         sql!(b.c, "UPDATE message SET rev = ? WHERE msg_id = ?", b.rev, msg_id)?;
         b.touch(chat);
     }

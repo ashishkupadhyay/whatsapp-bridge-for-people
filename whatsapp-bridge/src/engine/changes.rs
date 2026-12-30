@@ -714,7 +714,7 @@ fn done(b: &mut Batch, outbox_id: i64, ts_ms: Option<i64>) -> Result<(), StoreEr
         Kind::DeleteForMe => messages::clear_if_deleted(b, msg)?,
         Kind::Edit => {
             if let Some(sent_id) = sent_id.as_deref() {
-                messages::keep_edit_id(b, msg, sent_id)?;
+                messages::keep_id(b, msg, messages::EDIT_ID, sent_id)?;
             }
         }
         Kind::Pin => {
@@ -788,20 +788,28 @@ fn refused(b: &mut Batch, outbox_id: i64, counter: &'static str) -> Result<(), S
         }
         Kind::Revoke => {}
     }
-    sql!(b.c, "DELETE FROM refusal WHERE refusal_id <= (SELECT max(refusal_id) FROM refusal) - ?", KEPT_REFUSALS)?;
-    sql!(b.c, "INSERT INTO refusal (chat_id, msg_id, kind, at_ms) VALUES (?, ?, ?, ?)", chat, msg, kind as i64, b.now_ms)?;
+    note_refusal(b, chat, msg, kind as i64)?;
     changed(b, chat, msg)?;
     b.count(counter);
     Ok(())
 }
 
-/// A refusal for the app: the chat, the message and what didn't go.
+/// Keeps a refusal for the app: of a change to message `msg` (a `Kind`), or to chat `chat` with `msg` 0
+/// (`chat_changes`). Only the newest few.
+pub(crate) fn note_refusal(b: &mut Batch, chat: i64, msg: i64, kind: i64) -> Result<(), StoreError> {
+    sql!(b.c, "DELETE FROM refusal WHERE refusal_id <= (SELECT max(refusal_id) FROM refusal) - ?", KEPT_REFUSALS)?;
+    sql!(b.c, "INSERT INTO refusal (chat_id, msg_id, kind, at_ms) VALUES (?, ?, ?, ?)", chat, msg, kind, b.now_ms)?;
+    Ok(())
+}
+
+/// A refusal for the app: the chat, the message (0 for a change to the chat) and what didn't go, by its
+/// name in the app's events (`Kind::name`, `chat_changes::refusal_name`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Refusal {
     pub(crate) id: i64,
     pub(crate) chat: i64,
     pub(crate) msg: i64,
-    pub(crate) kind: Kind,
+    pub(crate) kind: &'static str,
 }
 
 /// The refusals after `after`, oldest first.
@@ -811,7 +819,13 @@ pub(crate) fn refusals(c: &mut SqliteConnection, after: i64) -> Result<Vec<Refus
         "SELECT refusal_id, chat_id, msg_id, kind FROM refusal WHERE refusal_id > ? ORDER BY refusal_id",
         &[after.into()],
     )?;
-    Ok(found.into_iter().filter_map(|(id, chat, msg, kind)| Some(Refusal { id, chat, msg, kind: Kind::of(kind)? })).collect())
+    Ok(found
+        .into_iter()
+        .filter_map(|(id, chat, msg, kind)| {
+            let name = Kind::of(kind).map(Kind::name).or_else(|| super::chat_changes::refusal_name(kind))?;
+            Some(Refusal { id, chat, msg, kind: name })
+        })
+        .collect())
 }
 
 /// The newest refusal's number: the app hears only of those after it.

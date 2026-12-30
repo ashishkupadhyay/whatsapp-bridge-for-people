@@ -8,7 +8,7 @@ use crate::engine::batch::{Arrived, Batch};
 use crate::engine::identity::{self, Ids, ME};
 use crate::engine::store::StoreError;
 use crate::engine::store::sql::{row, sql};
-use diesel::sql_types::BigInt;
+use diesel::sql_types::{BigInt, Nullable, Text};
 use whatsapp_rust::waproto::whatsapp as wa;
 
 // `message.ts_source`.
@@ -94,6 +94,7 @@ pub(crate) fn apply(b: &mut Batch, arrival: &Arrival, content: Content) -> Resul
             if stored.waits_for_message() {
                 fill(b, stored, &Arrival { wa_id: &parent_id, ..*arrival }, &body, OF_THE_CHANGE)?;
             }
+            keep_id(b, stored.id, HD_ID, arrival.wa_id)?;
             body.media.as_ref().map_or(Ok(()), |media| add_media(b, stored.id, media, true))
         }
         Content::Pin { key, pinned, ts_ms, duration_s } => {
@@ -156,6 +157,14 @@ pub(crate) fn notice(name: &str, values: &[String]) -> Option<String> {
     Some(serde_json::json!({ "type": name, "values": values }).to_string())
 }
 
+/// When an arriving message counts as stored here: never before WhatsApp's time. The bubble of a
+/// message of the user's shows its stored time when that is earlier (`query::messages::shown_time`),
+/// which only one written on this PC is; with this PC's clock slow, one from the phone was stored
+/// "before" it was sent and showed the slow time (30 Dec test, exit test A2).
+fn stored_at(b: &Batch, ts_ms: i64) -> i64 {
+    b.now_ms.max(ts_ms)
+}
+
 /// Adds the message, or fills the row that waited for it. A repeat only brings what can have
 /// changed since.
 fn add(b: &mut Batch, arrival: &Arrival, body: &Body) -> Result<(), StoreError> {
@@ -175,7 +184,7 @@ fn add(b: &mut Batch, arrival: &Arrival, body: &Body) -> Result<(), StoreError> 
         wa_id,
         ts_ms,
         if ts_ms == 0 { MISSING } else { SERVER },
-        b.now_ms,
+        stored_at(b, ts_ms),
         body.kind as i64,
         body.text.as_deref(),
         body.caption,
@@ -225,9 +234,10 @@ fn add(b: &mut Batch, arrival: &Arrival, body: &Body) -> Result<(), StoreError> 
 fn fill(b: &mut Batch, stored: Stored, arrival: &Arrival, body: &Body, ts_source: i64) -> Result<(), StoreError> {
     let filled = sql!(
         b.c,
-        "UPDATE message SET kind = ?, ts_ms = ?, ts_source = ?, expires_ms = ?, rev = ?
+        "UPDATE message SET kind = ?, ts_ms = ?, local_ts_ms = max(local_ts_ms, ?), ts_source = ?, expires_ms = ?, rev = ?
          WHERE msg_id = ? AND NOT EXISTS (SELECT 1 FROM chat WHERE chat_id = ? AND cleared_before_ms >= max(?, 1))",
         body.kind as i64,
+        arrival.ts_ms,
         arrival.ts_ms,
         ts_source,
         arrival.expires_ms,
@@ -274,15 +284,23 @@ fn fill(b: &mut Batch, stored: Stored, arrival: &Arrival, body: &Body, ts_source
     add_files(b, stored.id, body)
 }
 
-/// The ID an edit of the user's own message `msg` went as. Whoever reads the message after the edit
-/// answers that ID, not the message's (d9 retest: an edited message stayed grey here and was blue on
-/// the phone), so `receipts::received` takes it as the message's. Only the newest is kept.
-pub(crate) fn keep_edit_id(b: &mut Batch, msg: i64, edit_id: &str) -> Result<(), StoreError> {
+/// Where a message of the user's keeps another ID that is answered for it (`keep_id`).
+pub(crate) const EDIT_ID: &str = "$.edit_id";
+pub(crate) const HD_ID: &str = "$.hd_id";
+
+/// Another ID of message `msg`: the one the user's newest edit of it went as (`EDIT_ID`), or its HD
+/// copy's (`HD_ID`, anyone's). Whoever reads the message after the edit answers the edit's ID, not the
+/// message's (d9 retest: an edited message stayed grey here and was blue on the phone), and an HD
+/// copy's receipts name the copy (d13: they left empty hidden rows), so `receipts::received` takes it
+/// as the message's; a delete, edit or reaction of the copy is the message's (`find_or_add`). Only
+/// the newest is kept.
+pub(crate) fn keep_id(b: &mut Batch, msg: i64, key: &'static str, id: &str) -> Result<(), StoreError> {
     sql!(
         b.c,
-        "UPDATE message SET details = json_set(coalesce(details, '{}'), '$.edit_id', ?)
-         WHERE msg_id = ? AND sender_key = 0 AND (details IS NULL OR (json_valid(details) AND json_type(details) = 'object'))",
-        edit_id,
+        "UPDATE message SET details = json_set(coalesce(details, '{}'), ?, ?)
+         WHERE msg_id = ? AND (details IS NULL OR (json_valid(details) AND json_type(details) = 'object'))",
+        key,
+        id,
         msg,
     )?;
     Ok(())
@@ -317,7 +335,7 @@ fn edit(b: &mut Batch, arrival: &Arrival, target: &str, body: &Body) -> Result<(
     )?;
     // The user's edit from the phone: its receipts come under its own ID too.
     if arrival.sender == ME {
-        keep_edit_id(b, stored.id, arrival.wa_id)?;
+        keep_id(b, stored.id, EDIT_ID, arrival.wa_id)?;
     }
     b.count("edits");
     b.touch(arrival.chat);
@@ -334,24 +352,34 @@ pub(crate) fn revoke(b: &mut Batch, chat: i64, author: i64, wa_id: &str, ts_ms: 
         // In a chat that was cleared, it is probably one of those that were cleared.
         sql!(
             b.c,
-            "UPDATE message SET kind = ?, ts_ms = ?, ts_source = ? WHERE msg_id = ? AND deleted_for_me = 0
+            "UPDATE message SET kind = ?, ts_ms = ?, local_ts_ms = max(local_ts_ms, ?), ts_source = ? WHERE msg_id = ? AND deleted_for_me = 0
                  AND (SELECT cleared_before_ms FROM chat WHERE chat.chat_id = message.chat_id) = 0",
             Kind::Text as i64,
+            ts_ms,
             ts_ms,
             OF_THE_CHANGE,
             stored.id,
         )?;
     }
+    // Its HD copy's ID stays with it: the phone deletes that one too (`find_or_add`).
+    let hd: Option<String> = row!(
+        b.c,
+        Nullable<Text>,
+        "SELECT json_extract(details, '$.hd_id') FROM message WHERE msg_id = ? AND json_valid(details)",
+        stored.id,
+    )?
+    .flatten();
     sql!(b.c, "UPDATE message SET revoked = 1, rev = ? WHERE msg_id = ?", b.rev, stored.id)?;
     b.count("deletes_for_everyone");
     b.touch(chat);
     clear_if_deleted(b, stored.id)?;
-    if let Some((id, sender)) = by {
+    if by.is_some() || hd.is_some() {
         sql!(
             b.c,
-            "UPDATE message SET details = json_object('revoke_id', ?, 'revoke_by', ?) WHERE msg_id = ? AND deleted_for_me = 0",
-            id,
-            sender,
+            "UPDATE message SET details = json_object('revoke_id', ?, 'revoke_by', ?, 'hd_id', ?) WHERE msg_id = ? AND deleted_for_me = 0",
+            by.map(|(id, _)| id),
+            by.map(|(_, sender)| sender),
+            hd.as_deref(),
             stored.id,
         )?;
     }
@@ -473,6 +501,22 @@ fn find_or_add(b: &mut Batch, chat: i64, sender: i64, wa_id: &str) -> Result<Opt
     }
     if let Some(stored) = find(b, chat, sender, wa_id)? {
         return Ok(Some(stored));
+    }
+    // An HD copy's ID is its photo's or video's: a delete, edit or reaction under it is the message's
+    // (30 Dec test: the phone's delete of an HD photo's copy showed as a deleted message of its own,
+    // under "Today").
+    let photo: Option<String> = row!(
+        b.c,
+        Text,
+        "SELECT wa_id FROM message WHERE chat_id = ? AND sender_key = ? AND kind IN (2, 3) AND json_valid(details)
+             AND json_extract(details, '$.hd_id') = ?",
+        chat,
+        sender,
+        wa_id,
+    )?;
+    if let Some(photo) = photo {
+        b.count("changes_of_an_hd_copy");
+        return find(b, chat, sender, &photo);
     }
     let id = b.new_msg_id();
     sql!(

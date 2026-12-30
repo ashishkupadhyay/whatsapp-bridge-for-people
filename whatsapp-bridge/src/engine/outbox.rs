@@ -57,7 +57,7 @@ pub(crate) fn mark_read(b: &mut Batch, chat: i64, to: Place) -> Result<bool, Sto
     let to = (to.ts_ms, to.id).max((ts_ms, msg_id)).max(waiting.map_or((0, 0), |range| range.to));
     if marked != 0 {
         // Read here after the phone marked it unread: an older change from the phone, coming late, loses.
-        super::ingest::app_state::read_here(b, chat)?;
+        super::ingest::app_state::changed_here(b, super::ingest::app_state::Action::Read, chat)?;
     }
     let payload = serde_json::to_vec(&Range { from, to }).unwrap_or_default();
     sql!(

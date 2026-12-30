@@ -61,7 +61,10 @@ pub(crate) fn apply(b: &mut Batch, event: &Event) -> Result<bool, StoreError> {
                 (true, _) => -1,
             };
             let at = time(e.timestamp, e.action_timestamp);
-            set(b, &e.jid, Action::Mute, "UPDATE chat SET muted_until_ms = ? WHERE chat_id = ?", until, at)?;
+            if let Some(chat) = set(b, &e.jid, Action::Mute, "UPDATE chat SET muted_until_ms = ? WHERE chat_id = ?", until, at)? {
+                // A newer change from the phone wins over one still waiting here (E1).
+                crate::engine::chat_changes::phone_changed(b, chat, at)?;
+            }
         }
         Event::ArchiveUpdate(e) => {
             let at = time(e.timestamp, e.action_timestamp);
@@ -262,10 +265,11 @@ fn set(b: &mut Batch, jid: &Jid, action: Action, update: &str, value: i64, at: i
     Ok(Some(chat))
 }
 
-/// The user read `chat` on this PC after it was marked unread: People tells the phone, and a change
-/// from the phone made before now no longer applies. A later one does: People follows the phone.
-pub(crate) fn read_here(b: &mut Batch, chat: i64) -> Result<(), StoreError> {
-    is_newest(b, Action::Read, chat, b.now_ms).map(|_| ())
+/// The user changed `action`'s setting of `id` on this PC (read a chat marked unread, muted it): People
+/// tells the phone, and a change from the phone made before now no longer applies, nor does the echo
+/// of this one, which has its time. A later one does: People follows the phone.
+pub(crate) fn changed_here(b: &mut Batch, action: Action, id: i64) -> Result<(), StoreError> {
+    is_newest(b, action, id, b.now_ms).map(|_| ())
 }
 
 fn is_newest(b: &mut Batch, action: Action, id: i64, at: i64) -> Result<bool, StoreError> {
