@@ -103,19 +103,21 @@ struct Target {
     text: Option<String>,
     edited_ts_ms: i64,
     group: bool,
+    /// Gone from the user's screen already (Delete for me).
+    hidden: bool,
 }
 
 fn target(c: &mut SqliteConnection, msg: i64) -> Result<Option<Target>, StoreError> {
-    type Columns = (BigInt, BigInt, Text, BigInt, BigInt, Bool, BigInt, Bool, Nullable<Text>, BigInt, Bool);
+    type Columns = (BigInt, BigInt, Text, BigInt, BigInt, Bool, BigInt, Bool, Nullable<Text>, BigInt, Bool, Bool);
     let found = row!(
         c,
         Columns,
         "SELECT m.chat_id, m.sender_key, m.wa_id, m.kind, m.ack, m.send_error IS NOT NULL, m.ts_ms,
-                m.revoked + m.deleted_for_me > 0, m.text, m.edited_ts_ms, ch.kind = 1
+                m.revoked + m.deleted_for_me > 0, m.text, m.edited_ts_ms, ch.kind = 1, m.deleted_for_me = 1
          FROM message AS m JOIN chat AS ch ON ch.chat_id = m.chat_id WHERE m.msg_id = ? AND ch.deleted_ms = 0",
         msg,
     )?;
-    Ok(found.map(|(chat, sender, wa_id, kind, ack, failed, ts_ms, deleted, text, edited_ts_ms, group)| Target {
+    Ok(found.map(|(chat, sender, wa_id, kind, ack, failed, ts_ms, deleted, text, edited_ts_ms, group, hidden)| Target {
         chat,
         sender,
         wa_id,
@@ -127,6 +129,7 @@ fn target(c: &mut SqliteConnection, msg: i64) -> Result<Option<Target>, StoreErr
         text,
         edited_ts_ms,
         group,
+        hidden,
     }))
 }
 
@@ -336,9 +339,11 @@ pub(crate) fn delete_for_everyone(b: &mut Batch, msg: i64) -> Result<bool, Store
 }
 
 /// Delete for me: the message leaves the screen at once, and the phone hears of it after `undo_ms`,
-/// unless the user's Undo (`undo_delete`) comes first. Its content goes only then.
+/// unless the user's Undo (`undo_delete`) comes first. Its content goes only then. A "deleted" row
+/// too (d13 retest: "Couldn't delete this message"): the phone hears of it under its delete's ID
+/// (`due`).
 pub(crate) fn delete_for_me(b: &mut Batch, msg: i64, undo_ms: i64) -> Result<bool, StoreError> {
-    let Some(t) = target(b.c, msg)?.filter(|t| !t.deleted && t.kind != MISSING && !t.failed) else { return Ok(false) };
+    let Some(t) = target(b.c, msg)?.filter(|t| !t.hidden && t.kind != MISSING && !t.failed) else { return Ok(false) };
     queue(b, &t, msg, Kind::DeleteForMe, &json!({}), b.now_ms + undo_ms.clamp(0, LONGEST_WAIT_MS))?;
     sql!(b.c, "UPDATE message SET deleted_for_me = 1, rev = ? WHERE msg_id = ?", b.rev, msg)?;
     b.count("changes_deletes_for_me");
@@ -501,25 +506,37 @@ pub(crate) fn due(c: &mut SqliteConnection, now_ms: i64) -> Result<Vec<Due>, Sto
     type Columns = (
         (BigInt, BigInt, BigInt, BigInt, Binary, BigInt, BigInt, BigInt),
         (Nullable<Text>, BigInt, Nullable<Text>, BigInt, Nullable<Text>, BigInt, BigInt, Bool),
+        (Nullable<Text>, Nullable<BigInt>, Nullable<Text>),
     );
-    type Found = ((i64, i64, i64, i64, Vec<u8>, i64, i64, i64), (Option<String>, i64, Option<String>, i64, Option<String>, i64, i64, bool));
+    type Found = (
+        (i64, i64, i64, i64, Vec<u8>, i64, i64, i64),
+        (Option<String>, i64, Option<String>, i64, Option<String>, i64, i64, bool),
+        (Option<String>, Option<i64>, Option<String>),
+    );
+    // A delete for me of a "deleted" row names its delete, as the phone does (`messages::revoke`).
     let found = rows::<Columns, Found>(
         c,
-        "SELECT o.outbox_id, o.chat_id, o.msg_id, o.kind, o.payload, o.state, o.attempts, o.next_attempt_ms,
-                coalesce(ch.jid, p.lid, p.pn), ch.kind, m.wa_id, m.sender_key, coalesce(s.lid, s.pn), m.ts_ms,
-                CASE WHEN m.kind = 0 THEN 1 ELSE m.ack END, m.send_error IS NOT NULL
-         FROM outbox AS o
-         JOIN chat AS ch ON ch.chat_id = o.chat_id
-         LEFT JOIN person AS p ON p.person_id = ch.person_id
-         JOIN message AS m ON m.msg_id = o.msg_id
-         LEFT JOIN person AS s ON s.person_id = m.sender_key
-         WHERE o.kind BETWEEN ? AND ?
-         ORDER BY o.outbox_id",
+        &format!(
+            "SELECT o.outbox_id, o.chat_id, o.msg_id, o.kind, o.payload, o.state, o.attempts, o.next_attempt_ms,
+                    coalesce(ch.jid, p.lid, p.pn), ch.kind, m.wa_id, m.sender_key, coalesce(s.lid, s.pn), m.ts_ms,
+                    CASE WHEN m.kind = 0 THEN 1 ELSE m.ack END, m.send_error IS NOT NULL,
+                    r.revoke_id, r.revoke_by, (SELECT coalesce(v.lid, v.pn) FROM person AS v WHERE v.person_id = r.revoke_by)
+             FROM outbox AS o
+             JOIN chat AS ch ON ch.chat_id = o.chat_id
+             LEFT JOIN person AS p ON p.person_id = ch.person_id
+             JOIN message AS m ON m.msg_id = o.msg_id
+             LEFT JOIN person AS s ON s.person_id = m.sender_key
+             LEFT JOIN (SELECT msg_id, json_extract(details, '$.revoke_id') AS revoke_id, json_extract(details, '$.revoke_by') AS revoke_by
+                        FROM message WHERE revoked = 1 AND json_valid(details)) AS r ON r.msg_id = m.msg_id AND o.kind = {} AND r.revoke_id IS NOT NULL
+             WHERE o.kind BETWEEN ? AND ?
+             ORDER BY o.outbox_id",
+            Kind::DeleteForMe as i64
+        ),
         &[FIRST.into(), LAST.into()],
     )?;
     let mut waiting_messages = Vec::new();
     let mut due = Vec::new();
-    for ((outbox_id, chat_id, msg_id, kind, payload, state, attempts, next_ms), (to, chat_kind, wa_id, sender, author, ts_ms, ack, failed)) in found {
+    for ((outbox_id, chat_id, msg_id, kind, payload, state, attempts, next_ms), (to, chat_kind, wa_id, sender, author, ts_ms, ack, failed), revoke) in found {
         if waiting_messages.contains(&msg_id) {
             continue;
         }
@@ -536,6 +553,10 @@ pub(crate) fn due(c: &mut SqliteConnection, now_ms: i64) -> Result<Vec<Due>, Sto
         if sender == ME && (ack == 0 || failed) {
             continue;
         }
+        let (wa_id, key_sender, author) = match revoke {
+            (Some(revoke_id), Some(by), by_address) => (revoke_id, by, by_address),
+            _ => (wa_id, sender, author),
+        };
         due.push(Due {
             outbox_id,
             chat_id,
@@ -545,8 +566,8 @@ pub(crate) fn due(c: &mut SqliteConnection, now_ms: i64) -> Result<Vec<Due>, Sto
             to: to.unwrap_or_default(),
             group: chat_kind == 1,
             wa_id,
-            from_me: sender == ME,
-            author: author.filter(|_| sender != ME),
+            from_me: key_sender == ME,
+            author: author.filter(|_| key_sender != ME),
             ts_ms,
             attempts,
             unanswered: state == WRITTEN,
@@ -685,7 +706,7 @@ fn done(b: &mut Batch, outbox_id: i64, ts_ms: Option<i64>) -> Result<(), StoreEr
     match kind {
         Kind::Revoke => {
             if let Some(t) = target(b.c, msg)? {
-                messages::revoke(b, chat, t.sender, &t.wa_id, at)?;
+                messages::revoke(b, chat, t.sender, &t.wa_id, at, sent_id.as_deref().map(|id| (id, ME)))?;
             }
             // What else waited for it is moot now.
             sql!(b.c, "DELETE FROM outbox WHERE msg_id = ? AND kind BETWEEN ? AND ?", msg, FIRST, LAST)?;

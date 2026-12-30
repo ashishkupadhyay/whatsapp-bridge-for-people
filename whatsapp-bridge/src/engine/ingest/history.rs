@@ -380,7 +380,7 @@ fn message(b: &mut Batch, chat: i64, peer: Option<i64>, message: &wa::WebMessage
     b.count("history_messages");
     let content = match message.message_stub_type {
         Some(StubType::REVOKE) => {
-            messages::revoke(b, chat, sender, wa_id, arrival.ts_ms)?;
+            messages::revoke(b, chat, sender, wa_id, arrival.ts_ms, None)?;
             // Brings the message's own time.
             Content::Message(Body::of(Kind::Text))
         }

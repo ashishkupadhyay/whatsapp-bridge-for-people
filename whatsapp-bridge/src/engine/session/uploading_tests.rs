@@ -311,3 +311,61 @@ async fn an_hd_copy_that_cant_go_leaves_the_standard_copy_without_the_hd_mark() 
     let row = format!("SELECT count(*) FROM media WHERE hd = 0 AND local_path = '{id}.jpg' AND size = 20000");
     assert_eq!(one(&s.ingest, row.leak()).await, 1);
 }
+
+/// A photo's copies count as one (d13 retest: "98 kB of 172 kB" while 1.3 MB went): the total is
+/// both from the start, and the count never starts again nor goes back for the HD copy.
+#[test]
+fn a_photos_copies_count_as_one_upload() {
+    use super::uploading::Shown;
+    use crate::uploads::Phase;
+    let mut shown = Shown::new(outgoing::Together { len: 1_000, uploaded_len: 0, left: 2 });
+    assert_eq!(shown.sent(0, Phase::Preparing, 0), (Phase::Preparing, 0));
+    assert_eq!(shown.sent(1, Phase::Preparing, 0), (Phase::Preparing, 0));
+    assert_eq!(shown.sent(0, Phase::Uploading, 100), (Phase::Uploading, 100));
+    assert_eq!(shown.sent(1, Phase::Uploading, 300), (Phase::Uploading, 400), "both copies' bytes");
+    assert!(!shown.ended(0, 200, true), "the HD copy still goes");
+    assert_eq!(shown.sum(), 500, "the standard copy whole, and what the HD copy sent");
+    assert_eq!(shown.sent(1, Phase::Uploading, 800), (Phase::Uploading, 1_000));
+    assert!(shown.ended(1, 800, true));
+    assert_eq!((shown.total, shown.sum()), (1_000, 1_000));
+
+    // An HD copy that begins once the standard copy is on the server goes on from it.
+    let mut later = Shown::new(outgoing::Together { len: 1_000, uploaded_len: 200, left: 1 });
+    assert_eq!(later.sent(1, Phase::Preparing, 0), (Phase::Uploading, 200), "never back to 0");
+
+    // An HD copy the server refuses leaves the standard copy's total.
+    let mut refused = Shown::new(outgoing::Together { len: 1_000, uploaded_len: 0, left: 2 });
+    refused.sent(0, Phase::Uploading, 200);
+    refused.sent(1, Phase::Uploading, 50);
+    assert!(!refused.ended(1, 800, false));
+    assert_eq!((refused.total, refused.sum()), (200, 200));
+    assert!(refused.ended(0, 200, true));
+}
+
+/// The ring stays while the HD copy goes, and its Cancel then stops only the HD copy: the photo went.
+#[tokio::test]
+async fn cancel_after_the_photo_went_stops_its_hd_copy_only() {
+    let s = setup("uploading-hd-cancel", 20_000).await;
+    let hd_source = s.source.with_file_name("made-up-source-hd.jpg");
+    std::fs::write(&hd_source, vec![7_u8; 30_000]).expect("hd source");
+    let mut asked = request(s.source.clone(), s.media.clone());
+    asked.hd = Some(super::uploading::HdRequest { source: hd_source, width: 4000, height: 3000 });
+    let id = store_file(&s.ingest, s.chat, ("3EB0UP7".into(), "3EB0UP7H".into()), asked, &s.outgoing, no_limits()).await.expect("stored");
+    let chat = s.chat;
+    let uploading = move |ingest: Arc<Ingest>| async move {
+        let found = ingest.store().read(move |c| crate::engine::query::messages::by_id(c, chat, id)).await.expect("read");
+        found.and_then(|message| message.media).expect("a photo").uploading
+    };
+    assert!(uploading(s.ingest.clone()).await, "both copies go");
+    s.ingest
+        .write(|b| crate::engine::store::sql::sql!(b.c, "UPDATE upload SET uploaded_ms = 1 WHERE copy = 0").map(drop))
+        .await
+        .expect("the photo is on the server");
+    s.ingest.write(|b| crate::engine::store::sql::sql!(b.c, "UPDATE message SET ack = 1 WHERE wa_id = '3EB0UP7'").map(drop)).await.expect("written");
+    assert!(uploading(s.ingest.clone()).await, "the ring stays until the HD copy is there");
+    assert!(s.ingest.write(move |b| outgoing::cancel(b, id)).await.expect("cancelled"), "the HD copy stops");
+    assert_eq!(one(&s.ingest, "SELECT stopped FROM upload WHERE copy = 1").await, outgoing::CANCELLED);
+    assert_eq!(one(&s.ingest, "SELECT count(*) FROM message WHERE wa_id = '3EB0UP7' AND send_error IS NULL").await, 1, "the photo went");
+    assert!(!uploading(s.ingest.clone()).await);
+    assert!(!s.ingest.write(move |b| outgoing::cancel(b, id)).await.expect("asked"), "nothing more to stop");
+}

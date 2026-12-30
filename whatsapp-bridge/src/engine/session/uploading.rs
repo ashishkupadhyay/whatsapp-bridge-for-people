@@ -11,18 +11,19 @@
 //!   is made again from the file in the media folder with the stored key, which gives the same bytes.
 //! * At most `AT_ONCE` uploads run; large ones also wait for the old core's gate.
 //! * Progress goes as the old core's `uploadProgress` events, with the message's ID as text, at most
-//!   every 150 ms (UX-CHAT-32). Cancel (`crate::uploads::cancel`) stops a running one within a buffer.
+//!   every 150 ms (UX-CHAT-32). A message's copies count as one: an HD copy's bytes are its photo's or
+//!   video's too (`Shown`). Cancel (`crate::uploads::cancel`) stops a running one within a buffer.
 //! * Sizes, counts and times only in the log, never a path, a name or a URL (SEC-LOG-01).
 
 use super::status::{Phase, Status};
 use crate::engine::ingest::{Ingest, now_ms, stopped};
 use crate::engine::media::Downloads;
-use crate::engine::outgoing::{self, CANCELLED, REFUSED, Waiting};
-use crate::uploads::{self as control, Ended, Failure, Stop, UploadControl, UploadGuard};
-use std::collections::HashSet;
+use crate::engine::outgoing::{self, CANCELLED, REFUSED, Together, Waiting};
+use crate::uploads::{self as control, Ended, Failure, Phase as Step, Stop, UploadControl, UploadGuard};
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -468,7 +469,8 @@ pub(crate) fn part_of(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// The ID its progress events carry: the message's, and ".hd" for its HD copy.
+/// The ID an upload runs under, which Cancel names: the message's, and ".hd" for its HD copy. Its
+/// progress goes out as the message's (`Shown`).
 fn progress_id(msg_id: i64, copy: i64) -> String {
     if copy == 0 { msg_id.to_string() } else { format!("{msg_id}.hd") }
 }
@@ -482,8 +484,102 @@ struct Finished {
     msg_id: i64,
     copy: i64,
     file_len: i64,
+    enc_len: i64,
     outcome: Result<Done, Failure>,
     _guard: Option<UploadGuard>,
+}
+
+/// One message's copies on their way, as its bubble counts them: one total for them all, so that an
+/// HD copy never starts the count again (d13 retest: an HD photo showed "98 kB of 172 kB", its
+/// standard copy alone, while 1.3 MB went). Encrypted bytes, as the uploads count them.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Shown {
+    pub(super) total: u64,
+    /// Of the copies already on the server.
+    uploaded: u64,
+    /// What each running copy sent so far.
+    running: HashMap<i64, u64>,
+    /// Copies not on the server yet.
+    left: i64,
+}
+
+/// The messages whose copies go now. Small: a few at a time (`AT_ONCE`).
+static SHOWN: LazyLock<Mutex<HashMap<i64, Shown>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+impl Shown {
+    pub(super) fn new(together: Together) -> Self {
+        let bytes = |n: i64| u64::try_from(n).unwrap_or(0);
+        Self { total: bytes(together.len), uploaded: bytes(together.uploaded_len), running: HashMap::new(), left: together.left }
+    }
+
+    /// A running copy's step and bytes, as the message's: a copy that begins after another sent
+    /// bytes goes on from them.
+    pub(super) fn sent(&mut self, copy: i64, step: Step, done: u64) -> (Step, u64) {
+        self.running.insert(copy, if step == Step::Preparing { 0 } else { done });
+        let sum = self.sum();
+        (if step == Step::Preparing && sum > 0 { Step::Uploading } else { step }, sum)
+    }
+
+    /// A copy is on the server (`uploaded`) or stops for good. True when it was the message's last.
+    pub(super) fn ended(&mut self, copy: i64, enc_len: u64, uploaded: bool) -> bool {
+        self.running.remove(&copy);
+        self.left -= 1;
+        if uploaded {
+            self.uploaded += enc_len;
+        } else {
+            self.total = self.total.saturating_sub(enc_len);
+        }
+        self.left <= 0
+    }
+
+    pub(super) fn sum(&self) -> u64 {
+        (self.uploaded + self.running.values().sum::<u64>()).min(self.total)
+    }
+}
+
+fn shown_lock() -> std::sync::MutexGuard<'static, HashMap<i64, Shown>> {
+    SHOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Tells the app how far message `msg_id`'s copies got, as one; no lock is held while it does.
+fn show(msg_id: i64, (step, done, total): (Step, u64, u64)) {
+    let [done, total] = [done, total].map(|n| i64::try_from(n).unwrap_or(i64::MAX));
+    crate::events::push_upload_progress(&msg_id.to_string(), step.as_str(), done, total);
+}
+
+/// A copy's progress, from its upload (`control::begin_reporting`).
+fn sent(msg_id: i64, copy: i64, together: Together, step: Step, done: u64) {
+    let told = {
+        let mut shown = shown_lock();
+        let one = shown.entry(msg_id).or_insert_with(|| Shown::new(together));
+        let (step, done) = one.sent(copy, step, done);
+        (step, done, one.total)
+    };
+    show(msg_id, told);
+}
+
+/// A copy's upload ended (`Some(true)` on the server, `Some(false)` stopped for good, `None` to go
+/// again, from 0): what the bubble shows then.
+fn copy_ended(msg_id: i64, copy: i64, enc_len: i64, outcome: Option<bool>) {
+    let told = {
+        let mut shown = shown_lock();
+        let Some(one) = shown.get_mut(&msg_id) else { return };
+        let told = match outcome {
+            // The message's own copy can't go: nothing of it goes.
+            Some(false) if copy == 0 => (Step::Stopped, 0, one.total),
+            Some(uploaded) if one.ended(copy, u64::try_from(enc_len).unwrap_or(0), uploaded) => (Step::Uploaded, one.total, one.total),
+            Some(_) => (Step::Uploading, one.sum(), one.total),
+            None => {
+                one.running.remove(&copy);
+                (if copy == 0 { Step::Stopped } else { Step::Uploading }, one.sum(), one.total)
+            }
+        };
+        if matches!(told.0, Step::Uploaded) || (outcome == Some(false) && copy == 0) {
+            shown.remove(&msg_id);
+        }
+        told
+    };
+    show(msg_id, told);
 }
 
 /// Runs until `stop`. `outgoing` is the account's folder for encrypted files; `media` knows the media
@@ -548,6 +644,7 @@ pub(crate) async fn keep_uploading(
                 // The uploads stop within a buffer; the files stay for the next start.
                 control::stop_running(busy.iter().map(|(msg_id, copy)| progress_id(*msg_id, *copy)));
                 let _ = tokio::time::timeout(STOPPING, async { while running.join_next().await.is_some() {} }).await;
+                shown_lock().clear();
                 return;
             }
         }
@@ -556,11 +653,12 @@ pub(crate) async fn keep_uploading(
 
 /// One upload of one file.
 async fn upload_one(uploader: &dyn Uploader, file: Waiting, outgoing: &Path, folder: Option<PathBuf>) -> Finished {
-    let (msg_id, copy, file_len) = (file.msg_id, file.copy, file.file_len);
-    let ended = |outcome, guard| Finished { msg_id, copy, file_len, outcome, _guard: guard };
+    let (msg_id, copy, file_len, enc_len, together) = (file.msg_id, file.copy, file.file_len, file.enc_len, file.together);
+    let ended = |outcome, guard| Finished { msg_id, copy, file_len, enc_len, outcome, _guard: guard };
     let id = progress_id(msg_id, copy);
+    let reporter: control::Reporter = Box::new(move |step, done| sent(msg_id, copy, together, step, done));
     // Running already (a look just after a panic): this one does nothing, and writes nothing.
-    let Some(guard) = control::begin(&id) else { return ended(Err(Failure::Shutdown), None) };
+    let Some(guard) = control::begin_reporting(&id, Some(reporter)) else { return ended(Err(Failure::Shutdown), None) };
     let watched = Arc::clone(guard.control());
     let total = u64::try_from(file_len).unwrap_or(0);
     watched.report(control::Phase::Preparing, 0, total, true);
@@ -610,17 +708,20 @@ async fn remake(file: &Waiting, encrypted: &Path, folder: Option<&Path>, watched
 /// Writes down how an upload ended and tells the app.
 async fn note(ingest: &Ingest, status: &watch::Receiver<Status>, ended: Finished) {
     let (msg_id, copy) = (ended.msg_id, ended.copy);
-    let id = progress_id(msg_id, copy);
     let size = ended.file_len;
     let up = connected(status);
+    match &ended.outcome {
+        Ok(_) => copy_ended(msg_id, copy, ended.enc_len, Some(true)),
+        Err(Failure::Refused | Failure::Cancelled) => copy_ended(msg_id, copy, ended.enc_len, Some(false)),
+        Err(Failure::Network | Failure::Stalled) => copy_ended(msg_id, copy, ended.enc_len, None),
+        Err(Failure::Shutdown) => {}
+    }
     let written = match ended.outcome {
         Ok(done) => {
-            crate::events::push_upload_progress(&id, control::Phase::Uploaded.as_str(), size, size);
             upload_log(&format!("a file of {size} bytes is on the media server"));
             ingest.write(move |b| outgoing::uploaded(b, msg_id, copy, &done.url, &done.direct_path, done.key_at_s)).await
         }
         Err(failure) => {
-            crate::events::push_upload_progress(&id, control::Phase::Stopped.as_str(), 0, size);
             upload_log(&format!("an upload of {size} bytes ended: {}", failure.describe()));
             match failure {
                 Failure::Network | Failure::Stalled => ingest.write(move |b| outgoing::upload_failed(b, msg_id, copy, up)).await,

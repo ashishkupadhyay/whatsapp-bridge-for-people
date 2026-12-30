@@ -156,10 +156,15 @@ pub(crate) struct UploadControl {
     /// Milliseconds after `started` of the last progress event; `u64::MAX` before the first.
     last_report_ms: AtomicU64,
     wake: tokio::sync::Notify,
+    /// Where its progress goes instead of an event of its own (`begin_reporting`).
+    reporter: Option<Reporter>,
 }
 
+/// Takes an upload's progress: its phase and the bytes done.
+pub(crate) type Reporter = Box<dyn Fn(Phase, u64) + Send + Sync>;
+
 impl UploadControl {
-    fn new(id: &str) -> Self {
+    fn new(id: &str, reporter: Option<Reporter>) -> Self {
         Self {
             id: id.to_string(),
             state: AtomicU8::new(STATE_RUNNING),
@@ -167,6 +172,7 @@ impl UploadControl {
             last_activity_ms: AtomicU64::new(0),
             last_report_ms: AtomicU64::new(u64::MAX),
             wake: tokio::sync::Notify::new(),
+            reporter,
         }
     }
 
@@ -228,7 +234,10 @@ impl UploadControl {
             return;
         }
         self.last_report_ms.store(now, Ordering::Relaxed);
-        crate::events::push_upload_progress(&self.id, phase.as_str(), done as i64, total as i64);
+        match &self.reporter {
+            Some(reporter) => reporter(phase, done),
+            None => crate::events::push_upload_progress(&self.id, phase.as_str(), done as i64, total as i64),
+        }
     }
 }
 
@@ -264,11 +273,16 @@ impl Drop for UploadGuard {
 
 /// Registers the upload of message `id`. `None` when that message is uploading already.
 pub(crate) fn begin(id: &str) -> Option<UploadGuard> {
+    begin_reporting(id, None)
+}
+
+/// As `begin`; its progress goes to `reporter`, which tells the app, instead of an event of its own.
+pub(crate) fn begin_reporting(id: &str, reporter: Option<Reporter>) -> Option<UploadGuard> {
     let mut map = lock(&UPLOADS);
     if map.contains_key(id) {
         return None;
     }
-    let control = Arc::new(UploadControl::new(id));
+    let control = Arc::new(UploadControl::new(id, reporter));
     map.insert(id.to_string(), Arc::clone(&control));
     Some(UploadGuard(control))
 }
@@ -523,12 +537,12 @@ mod tests {
 
     #[test]
     fn a_cancel_stops_a_running_upload_but_not_one_the_server_has() {
-        let control = UploadControl::new("ID1");
+        let control = UploadControl::new("ID1", None);
         assert!(control.request_stop(Stop::Cancelled));
         assert_eq!(control.stopped(), Some(Stop::Cancelled));
         assert!(!control.mark_uploaded(), "a stopped upload must not be written");
 
-        let control = UploadControl::new("ID2");
+        let control = UploadControl::new("ID2", None);
         assert!(control.mark_uploaded());
         assert!(!control.request_stop(Stop::Cancelled));
         assert!(!control.request_stop(Stop::Stalled));
@@ -537,7 +551,7 @@ mod tests {
 
     #[test]
     fn a_stopped_upload_fails_every_read() {
-        let control = Arc::new(UploadControl::new("ID3"));
+        let control = Arc::new(UploadControl::new("ID3", None));
         let mut reader = ProgressReader::for_encryption(std::io::Cursor::new(vec![7u8; 100]), Arc::clone(&control));
         let mut buf = [0u8; 40];
         assert_eq!(reader.read(&mut buf).expect("first read"), 40);
@@ -550,7 +564,7 @@ mod tests {
 
     #[test]
     fn a_body_read_to_the_end_is_counted_once() {
-        let control = Arc::new(UploadControl::new("ID8"));
+        let control = Arc::new(UploadControl::new("ID8", None));
         let full = Arc::new(AtomicU64::new(0));
         // Resumed from byte 60 of 100: 40 bytes left.
         let mut reader =
@@ -571,7 +585,7 @@ mod tests {
 
     #[test]
     fn idle_time_counts_from_the_last_activity() {
-        let control = UploadControl::new("ID4");
+        let control = UploadControl::new("ID4", None);
         let start = control.started;
         assert_eq!(control.idle_for(start + Duration::from_secs(31)), Duration::from_secs(31));
         control.last_activity_ms.store(30_000, Ordering::Relaxed);
@@ -580,14 +594,14 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_watchdog_stops_an_upload_with_no_bytes_for_30_s() {
-        let control = UploadControl::new("ID5");
+        let control = UploadControl::new("ID5", None);
         let ended = watch(&control, std::future::pending::<()>(), true).await;
         assert!(matches!(ended, Ended::Stopped(Stop::Stalled)));
     }
 
     #[tokio::test(start_paused = true)]
     async fn waiting_for_the_slot_is_not_a_stall_and_a_cancel_ends_it() {
-        let control = Arc::new(UploadControl::new("ID6"));
+        let control = Arc::new(UploadControl::new("ID6", None));
         let canceller = Arc::clone(&control);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(120)).await;
@@ -599,7 +613,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_finished_step_returns_its_output() {
-        let control = UploadControl::new("ID7");
+        let control = UploadControl::new("ID7", None);
         let ended = watch(&control, async { 42 }, true).await;
         assert!(matches!(ended, Ended::Done(42)));
     }

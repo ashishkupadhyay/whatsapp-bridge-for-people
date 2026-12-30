@@ -312,6 +312,22 @@ pub(crate) fn written(b: &mut Batch, outbox_id: i64, unanswered: bool) -> Result
     Ok(())
 }
 
+/// When this PC's clock said the library wrote message `wa_id` of `chat` last, while it waits for
+/// its ack (`written`): `None` when it isn't such a message.
+pub(crate) fn written_at(b: &mut Batch, chat: i64, wa_id: &str) -> Result<Option<i64>, StoreError> {
+    let found: Option<(i64, i64)> = row!(
+        b.c,
+        (BigInt, BigInt),
+        "SELECT next_attempt_ms, attempts FROM outbox WHERE kind IN (?, ?) AND chat_id = ? AND wa_id = ? AND state = ?",
+        TEXT,
+        super::outgoing::MEDIA,
+        chat,
+        wa_id,
+        WRITTEN,
+    )?;
+    Ok(found.map(|(next, attempts)| next - wait_ms(attempts)))
+}
+
 /// The library couldn't write it. `connected`: the connection was up all along, so the try counts;
 /// otherwise it waits for the next connection without counting.
 pub(crate) fn not_written(b: &mut Batch, outbox_id: i64, connected: bool) -> Result<(), StoreError> {

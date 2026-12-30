@@ -18,6 +18,8 @@ mod replies_tests;
 mod changes;
 #[cfg(test)]
 mod changes_tests;
+#[cfg(test)]
+mod deleted_rows_tests;
 mod sends;
 mod forward;
 mod members;

@@ -35,6 +35,8 @@ mod inspect_d10;
 mod inspect_d11;
 #[cfg(test)]
 mod inspect_d12;
+#[cfg(test)]
+mod inspect_d13;
 mod members;
 #[cfg(test)]
 mod members_tests;
@@ -412,13 +414,15 @@ impl Session {
     /// file on its way.
     pub(crate) fn cancel_upload(&self, id: i64) -> impl Future<Output = Result<Option<bool>, StoreError>> + Send + 'static {
         let ingest = self.ingest.clone();
-        // Its HD copy stops with it; the photo's answer is the one that counts.
-        let _ = crate::uploads::cancel(&format!("{id}.hd"));
+        // Its HD copy stops with it; the photo's answer is the one that counts, unless only the HD
+        // copy still went (the ring counts both).
+        let hd = crate::uploads::cancel(&format!("{id}.hd"));
         let running = crate::uploads::cancel(&id.to_string());
         async move {
             match running {
                 crate::uploads::CancelResult::Stopped => Ok(Some(true)),
                 crate::uploads::CancelResult::TooLate => Ok(Some(false)),
+                crate::uploads::CancelResult::NotRunning if hd == crate::uploads::CancelResult::Stopped => Ok(Some(true)),
                 crate::uploads::CancelResult::NotRunning => {
                     let stopped = ingest.write(move |b| super::outgoing::cancel(b, id)).await?;
                     Ok(stopped.then_some(true))

@@ -69,7 +69,7 @@ pub(crate) fn apply(b: &mut Batch, arrival: &Arrival, content: Content) -> Resul
             let author = author_of(b, arrival, key)?;
             match (author, key.id.as_deref()) {
                 (Some(author), Some(id)) if author == arrival.sender || arrival.by_admin => {
-                    revoke(b, arrival.chat, author, id, arrival.ts_ms)
+                    revoke(b, arrival.chat, author, id, arrival.ts_ms, Some((arrival.wa_id, arrival.sender)))
                 }
                 // Only the sender and a group's admins can delete a message for everyone.
                 _ => {
@@ -324,7 +324,10 @@ fn edit(b: &mut Batch, arrival: &Arrival, target: &str, body: &Body) -> Result<(
     Ok(())
 }
 
-pub(crate) fn revoke(b: &mut Batch, chat: i64, author: i64, wa_id: &str, ts_ms: i64) -> Result<(), StoreError> {
+/// Message `wa_id` of `author` is deleted for everyone. `by`: the delete's own ID and who sent it,
+/// when known. The phone names a "deleted" row by them: its Delete for me of one comes under that ID,
+/// and expects People's under it too (d13 retest: neither side took the other's). History has none.
+pub(crate) fn revoke(b: &mut Batch, chat: i64, author: i64, wa_id: &str, ts_ms: i64, by: Option<(&str, i64)>) -> Result<(), StoreError> {
     let Some(stored) = find_or_add(b, chat, author, wa_id)? else { return Ok(()) };
     if stored.kind == Kind::Missing as i64 {
         // Shown as a deleted message at the time it was deleted, until the message brings its own.
@@ -342,10 +345,38 @@ pub(crate) fn revoke(b: &mut Batch, chat: i64, author: i64, wa_id: &str, ts_ms: 
     sql!(b.c, "UPDATE message SET revoked = 1, rev = ? WHERE msg_id = ?", b.rev, stored.id)?;
     b.count("deletes_for_everyone");
     b.touch(chat);
-    clear_if_deleted(b, stored.id)
+    clear_if_deleted(b, stored.id)?;
+    if let Some((id, sender)) = by {
+        sql!(
+            b.c,
+            "UPDATE message SET details = json_object('revoke_id', ?, 'revoke_by', ?) WHERE msg_id = ? AND deleted_for_me = 0",
+            id,
+            sender,
+            stored.id,
+        )?;
+    }
+    Ok(())
 }
 
+/// The message deleted for everyone whose delete went as `revoke_id` (`revoke`).
+fn revoked_as(b: &mut Batch, chat: i64, revoke_id: &str) -> Result<Option<i64>, StoreError> {
+    row!(
+        b.c,
+        BigInt,
+        "SELECT msg_id FROM message WHERE chat_id = ? AND revoked = 1 AND deleted_for_me = 0 AND json_valid(details)
+             AND json_extract(details, '$.revoke_id') = ?",
+        chat,
+        revoke_id,
+    )
+}
+
+/// Delete for me from the user's phone, of message `wa_id`; of a "deleted" row it names the delete.
 pub(crate) fn delete_for_me(b: &mut Batch, chat: i64, sender: i64, wa_id: &str) -> Result<(), StoreError> {
+    if let Some(id) = revoked_as(b, chat, wa_id)? {
+        sql!(b.c, "UPDATE message SET deleted_for_me = 1, rev = ? WHERE msg_id = ?", b.rev, id)?;
+        b.touch(chat);
+        return clear_if_deleted(b, id);
+    }
     let Some(stored) = find_or_add(b, chat, sender, wa_id)? else { return Ok(()) };
     sql!(b.c, "UPDATE message SET deleted_for_me = 1, rev = ? WHERE msg_id = ?", b.rev, stored.id)?;
     b.touch(chat);

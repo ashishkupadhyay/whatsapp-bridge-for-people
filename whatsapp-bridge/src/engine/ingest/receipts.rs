@@ -195,7 +195,15 @@ pub(crate) fn read_up_to(b: &mut Batch, chat: i64, ts_ms: i64, message: i64) -> 
     Ok(())
 }
 
-/// WhatsApp has the user's message, and its time is the one that counts (REL-TIME-01).
+/// How far this PC's clock may be from WhatsApp's and still count as right: WhatsApp's time is in
+/// whole seconds and comes a network trip after this PC's.
+const CLOCK_OFF_MS: i64 = 10_000;
+
+/// WhatsApp has the user's message, and its time is the one that counts (REL-TIME-01). The time the
+/// user pressed Send, which the bubble shows (UX-CHAT-100), was this PC's clock: when the time
+/// WhatsApp got the message and this PC's time of writing it (`sends::written_at`) are more than
+/// `CLOCK_OFF_MS` apart, the clock was wrong, and the pressed time moves by as much, so that a wrong
+/// clock doesn't stay in the bubble (REL-TIME-03, REL-TEST-03). A late ack changes nothing of that.
 pub(crate) fn server_ack(b: &mut Batch, ack: &ServerAck) -> Result<(), StoreError> {
     let (Some("message"), Some(to)) = (ack.class.as_deref(), &ack.from) else { return Ok(()) };
     let Some(chat) = identity::chat(b, to, None)? else { return Ok(()) };
@@ -228,13 +236,17 @@ pub(crate) fn server_ack(b: &mut Batch, ack: &ServerAck) -> Result<(), StoreErro
         b.count("send_errors");
         crate::engine::sends::acked(b, chat, &ack.id, true)?;
     } else {
+        let at = ack.timestamp.map(|at| at.timestamp_millis());
+        let off = at.zip(crate::engine::sends::written_at(b, chat, &ack.id)?).map(|(at, written)| at - written).filter(|off| off.abs() > CLOCK_OFF_MS);
         sql!(
             b.c,
             "UPDATE message SET ack = max(ack, ?), send_error = NULL, ts_ms = coalesce(?, ts_ms),
+                 local_ts_ms = CASE WHEN ts_source <> 0 THEN local_ts_ms + coalesce(?, 0) ELSE local_ts_ms END,
                  ts_source = CASE WHEN ? THEN 0 ELSE ts_source END, rev = ? WHERE msg_id = ?",
             SENT,
-            ack.timestamp.map(|at| at.timestamp_millis()),
-            ack.timestamp.is_some(),
+            at,
+            off,
+            at.is_some(),
             b.rev,
             message,
         )?;

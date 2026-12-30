@@ -408,3 +408,28 @@ async fn what_is_still_sending_is_counted_for_quitting() {
     play(&ingest, &[ack("3EB0SEND7", BEN, None)]).await;
     assert_eq!(sending().await.0, 1, "WhatsApp has one");
 }
+
+/// The user presses Send at `NOW` by WhatsApp's clock; the message waits 21 s for a connection (the
+/// D2 test), then its ack comes `late` ms after WhatsApp got it. The bubble shows this PC's time until
+/// the ack, then when Send was pressed by WhatsApp's clock, whatever this PC's says (d13).
+#[tokio::test]
+async fn the_time_send_was_pressed_is_whatsapps_once_the_ack_is_in() {
+    const TEN_MINUTES: i64 = 10 * 60 * 1000;
+    for off in [0, 4_000, TEN_MINUTES, -TEN_MINUTES] {
+        for late in [300, 20_000, 100_000] {
+            let (_folder, ingest) = start(&format!("send-pressed-{off}-{late}")).await;
+            let (ben, _) = two_chats(&ingest).await;
+            let id = send(&ingest, ben, "3EB0SEND9", NOW + off).await.expect("stored");
+            let outbox = one(&ingest, "SELECT outbox_id FROM outbox WHERE kind = 3").await;
+            at(&ingest, NOW + 21_000 + off, move |b| sends::written(b, outbox, false)).await;
+            let shown = format!("SELECT {} FROM message AS m WHERE m.msg_id = {id}", super::query::messages::shown_time("m"));
+            assert_eq!(number(&ingest, shown.clone()).await, NOW + off, "{off} ms off: this PC's clock until WhatsApp's time is known");
+            let ack = ServerAck::builder().id("3EB0SEND9".into()).class("message".into()).from(jid(BEN)).timestamp(time(NOW / 1000 + 21));
+            let ack = event(Event::ServerAck(ack.build()));
+            at(&ingest, NOW + 21_000 + off + late, move |b| ack.apply(b)).await;
+            let pressed = if off.abs() > 10_000 { NOW } else { NOW + off };
+            assert_eq!(number(&ingest, shown).await, pressed, "{off} ms off, the ack {late} ms late: when Send was pressed, by WhatsApp's clock");
+            assert_eq!(one(&ingest, "SELECT ts_ms FROM message WHERE wa_id = '3EB0SEND9'").await, NOW + 21_000, "the order stays WhatsApp's");
+        }
+    }
+}

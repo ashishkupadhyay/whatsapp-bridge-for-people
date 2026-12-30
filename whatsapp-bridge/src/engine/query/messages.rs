@@ -137,7 +137,7 @@ pub(crate) struct Media {
     pub(crate) waveform: Option<Vec<u8>>,
     pub(crate) local_path: Option<String>,
     /// A file the user sends that isn't on the media server yet, nor stopped (D4b): the bubble shows
-    /// the ring with Cancel (UX-CHAT-32).
+    /// the ring with Cancel (UX-CHAT-32). Its HD copy too, until that is there: the ring counts both.
     pub(crate) uploading: bool,
 }
 type MediaColumns = (
@@ -226,7 +226,8 @@ fn select_any(rest: &str) -> String {
                 qf.duration_ms, qm.ts_ms,
                 f.state, f.hd, f.mime, f.file_name, f.size, f.width, f.height, f.duration_ms, f.waveform, f.local_path,
                 CASE WHEN f.msg_id IS NULL THEN NULL ELSE EXISTS (
-                    SELECT 1 FROM upload AS u WHERE u.msg_id = m.msg_id AND u.copy = 0 AND u.uploaded_ms = 0 AND u.stopped = 0) END,
+                    SELECT 1 FROM upload AS u WHERE u.msg_id = m.msg_id AND u.uploaded_ms = 0 AND u.stopped = 0
+                        AND NOT EXISTS (SELECT 1 FROM upload AS z WHERE z.msg_id = m.msg_id AND z.copy = 0 AND z.stopped <> 0)) END,
                 v.state, v.width, v.height, v.local_path
          FROM message AS m
          LEFT JOIN person AS s ON s.person_id = m.sender_key

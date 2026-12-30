@@ -13,7 +13,8 @@ const MOST: i64 = 1024;
 #[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct Info {
     pub(crate) group: bool,
-    /// The message's time.
+    /// The message's time as its bubble shows it (`messages::shown_time`, UX-CHAT-100): when the user
+    /// pressed Send (d13 retest: an HD video showed 21:35 in its bubble and 21:36 here).
     pub(crate) sent_ms: i64,
     pub(crate) people: Vec<Got>,
     /// The HD copy that went with a photo or video from this PC: its width, height and size (d9 retest:
@@ -40,10 +41,11 @@ pub(crate) fn info(c: &mut SqliteConnection, id: i64) -> Result<Option<Info>, St
         c,
         (BigInt, Bool, Bool),
         &format!(
-            "SELECT m.ts_ms, c.person_id IS NULL,
+            "SELECT {shown}, c.person_id IS NULL,
                     coalesce(c.person_id > 0 AND (SELECT value FROM meta WHERE key = '{READ_RECEIPTS_OFF}') = 1, 0)
              FROM message AS m JOIN chat AS c ON c.chat_id = m.chat_id
-             WHERE m.msg_id = ? AND m.sender_key = 0 AND m.kind NOT IN (0, 16)"
+             WHERE m.msg_id = ? AND m.sender_key = 0 AND m.kind NOT IN (0, 16)",
+            shown = super::messages::shown_time("m"),
         ),
         id,
     )?

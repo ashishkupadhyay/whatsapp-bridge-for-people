@@ -451,16 +451,31 @@ pub(crate) struct Waiting {
     pub(crate) file_sha256: Vec<u8>,
     pub(crate) file_enc_sha256: Vec<u8>,
     pub(crate) sidecar: Option<Vec<u8>>,
+    /// Its message's copies, this one too, that go (an HD copy goes with its photo or video): their
+    /// encrypted bytes, those of the ones on the server already, and how many aren't there yet. The
+    /// bubble counts them as one (UX-CHAT-32).
+    pub(crate) together: Together,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Together {
+    pub(crate) len: i64,
+    pub(crate) uploaded_len: i64,
+    pub(crate) left: i64,
 }
 
 /// Uploads that are due, oldest first: not on the server yet, not stopped, their wait over, their
 /// message still there and still in the outbox.
 pub(crate) fn waiting(c: &mut SqliteConnection, now_ms: i64) -> Result<Vec<Waiting>, StoreError> {
-    type Columns = (BigInt, BigInt, BigInt, Text, Text, BigInt, BigInt, Binary, Binary, Binary, Nullable<Binary>);
-    let found = rows::<Columns, (i64, i64, i64, String, String, i64, i64, Vec<u8>, Vec<u8>, Vec<u8>, Option<Vec<u8>>)>(
+    type Columns = ((BigInt, BigInt, BigInt, Text, Text, BigInt, BigInt, Binary, Binary, Binary, Nullable<Binary>), (BigInt, BigInt, BigInt));
+    type Found = ((i64, i64, i64, String, String, i64, i64, Vec<u8>, Vec<u8>, Vec<u8>, Option<Vec<u8>>), (i64, i64, i64));
+    let found = rows::<Columns, Found>(
         c,
         "SELECT u.msg_id, u.copy, u.media_type, u.local_name, u.enc_name, u.file_len, u.enc_len, u.media_key, u.file_sha256,
-                u.file_enc_sha256, u.sidecar
+                u.file_enc_sha256, u.sidecar,
+                (SELECT coalesce(sum(max(z.enc_len, 0)), 0) FROM upload AS z WHERE z.msg_id = u.msg_id AND z.stopped = 0),
+                (SELECT coalesce(sum(max(z.enc_len, 0)), 0) FROM upload AS z WHERE z.msg_id = u.msg_id AND z.stopped = 0 AND z.uploaded_ms > 0),
+                (SELECT count(*) FROM upload AS z WHERE z.msg_id = u.msg_id AND z.stopped = 0 AND z.uploaded_ms = 0)
          FROM upload AS u
          JOIN message AS m ON m.msg_id = u.msg_id
          WHERE u.uploaded_ms = 0 AND u.stopped = 0 AND u.next_ms <= ? AND u.enc_len >= 0 AND m.revoked = 0 AND m.deleted_for_me = 0
@@ -471,7 +486,7 @@ pub(crate) fn waiting(c: &mut SqliteConnection, now_ms: i64) -> Result<Vec<Waiti
     )?;
     Ok(found
         .into_iter()
-        .map(|(msg_id, copy, media_type, local_name, enc_name, file_len, enc_len, media_key, file_sha256, file_enc_sha256, sidecar)| Waiting {
+        .map(|((msg_id, copy, media_type, local_name, enc_name, file_len, enc_len, media_key, file_sha256, file_enc_sha256, sidecar), (len, uploaded_len, left))| Waiting {
             msg_id,
             copy,
             media_type,
@@ -483,6 +498,7 @@ pub(crate) fn waiting(c: &mut SqliteConnection, now_ms: i64) -> Result<Vec<Waiti
             file_sha256,
             file_enc_sha256,
             sidecar,
+            together: Together { len, uploaded_len, left },
         })
         .collect())
 }
@@ -561,8 +577,9 @@ pub(crate) fn stopped(b: &mut Batch, msg_id: i64, copy: i64, why: i64) -> Result
 }
 
 /// The user's Cancel on message `msg_id` while its upload isn't running (it waits for a connection or
-/// its turn), or its file is on the server and its message not written yet. False when there is
-/// nothing to stop: it went, or wasn't a file of the user's.
+/// its turn), or its file is on the server and its message not written yet; or, once it went, its HD
+/// copy that waits, which then doesn't go. False when there is nothing to stop: it went, or wasn't a
+/// file of the user's.
 pub(crate) fn cancel(b: &mut Batch, msg_id: i64) -> Result<bool, StoreError> {
     let waiting: Option<i64> = row!(
         b.c,
@@ -573,10 +590,15 @@ pub(crate) fn cancel(b: &mut Batch, msg_id: i64) -> Result<bool, StoreError> {
         msg_id,
         MEDIA,
     )?;
-    if waiting.is_none() {
+    if waiting.is_some() {
+        stopped(b, msg_id, 0, CANCELLED)?;
+        return Ok(true);
+    }
+    let hd = row!(b.c, BigInt, "SELECT count(*) FROM upload WHERE msg_id = ? AND copy = 1 AND uploaded_ms = 0 AND stopped = 0", msg_id)?;
+    if hd.unwrap_or(0) == 0 {
         return Ok(false);
     }
-    stopped(b, msg_id, 0, CANCELLED)?;
+    stopped(b, msg_id, 1, CANCELLED)?;
     Ok(true)
 }
 
