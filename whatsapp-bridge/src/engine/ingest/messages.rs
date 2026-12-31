@@ -207,6 +207,9 @@ fn add(b: &mut Batch, arrival: &Arrival, body: &Body) -> Result<(), StoreError> 
         b.touch(chat);
         if arrival.live {
             b.arrived(Arrived::Message(id));
+            if sender != ME && ts_ms > 0 {
+                super::receipts::read_before(b, chat, wa_id, id, ts_ms)?;
+            }
         }
         return add_files(b, id, body);
     }
@@ -217,6 +220,9 @@ fn add(b: &mut Batch, arrival: &Arrival, body: &Body) -> Result<(), StoreError> 
     let placeholder = stored.kind == Kind::Undecryptable as i64;
     if stored.waits_for_message() || (placeholder && body.kind != Kind::Undecryptable) {
         fill(b, stored, arrival, body, if ts_ms == 0 { MISSING } else { SERVER })?;
+        if arrival.live && sender != ME && ts_ms > 0 {
+            super::receipts::read_before(b, chat, wa_id, stored.id, ts_ms)?;
+        }
     } else {
         b.count("repeated");
     }

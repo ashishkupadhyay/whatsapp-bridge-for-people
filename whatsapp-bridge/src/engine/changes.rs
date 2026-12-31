@@ -64,7 +64,7 @@ const WRITTEN: i64 = 1;
 const FIRST_WAIT_MS: i64 = 30_000;
 const LONGEST_WAIT_MS: i64 = 10 * 60_000;
 /// An ack that came before its change was marked as written waits this long for it.
-const EARLY_ACK_MS: i64 = 10 * 60_000;
+pub(crate) const EARLY_ACK_MS: i64 = 10 * 60_000;
 /// Refusals kept for the app's notice.
 const KEPT_REFUSALS: i64 = 32;
 /// Pins a chat shows, as many as WhatsApp Web offers (Ashish's check, D2b test); a fifth replaces the oldest.

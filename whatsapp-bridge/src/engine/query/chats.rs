@@ -40,7 +40,8 @@ pub(crate) struct Chat {
     /// Whether the user can write here (plan D1): `sends::Writing`.
     pub(crate) writing: i64,
     /// The time the row shows (D2 test): its newest message's as its bubble shows it
-    /// (`messages::shown_time`), else `last_ts_ms`. The order stays `last_ts_ms`.
+    /// (`messages::shown_time`), a newer notice's that is its line (d15), else `last_ts_ms`. The order
+    /// stays `last_ts_ms`.
     pub(crate) shown_ms: i64,
     /// The other person in a chat of two.
     pub(crate) person: Option<Person>,
@@ -250,7 +251,7 @@ fn select(rest: &str) -> String {
         "SELECT c.chat_id, c.kind, c.folder, c.pinned_ts_ms, c.last_ts_ms, c.jid, c.title,
                 coalesce(c.avatar_id, p.avatar_id), c.unread, c.marked_unread, c.muted_until_ms, c.ephemeral_expiry_s,
                 c.history_complete, {writing},
-                CASE WHEN m.msg_id IS NOT NULL AND m.ts_ms = c.last_ts_ms THEN {shown} ELSE c.last_ts_ms END, {},
+                CASE WHEN m.msg_id IS NOT NULL AND m.ts_ms = c.last_ts_ms THEN {shown} WHEN m.kind = 16 AND m.ts_ms > c.last_ts_ms THEN m.ts_ms ELSE c.last_ts_ms END, {},
                 m.msg_id, m.kind, substr({}, 1, 300), f.file_name, f.duration_ms, m.revoked,
                 {ack}, m.send_error, {}, {}, {}, {}, {},
                 v.local_path, v.asked_ms, substr(d.listed_text, 1, 300), d.listed_ms

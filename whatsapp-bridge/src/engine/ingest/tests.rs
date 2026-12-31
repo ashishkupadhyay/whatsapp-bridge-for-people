@@ -257,8 +257,29 @@ pub(in crate::engine) fn contact(of: &str, name: &str, lid: Option<&str>) -> Ste
 }
 
 pub(in crate::engine) fn group_change(id: &str, action: GroupNotificationAction, at: i64) -> Step {
-    let update = GroupUpdate::builder().group_jid(jid(GROUP)).notification_id(id.into()).participant(jid(ANA));
+    group_change_by(id, ANA, action, at)
+}
+
+/// A change to the group by `by`.
+pub(in crate::engine) fn group_change_by(id: &str, by: &str, action: GroupNotificationAction, at: i64) -> Step {
+    let update = GroupUpdate::builder().group_jid(jid(GROUP)).notification_id(id.into()).participant(jid(by));
     event(Event::GroupUpdate(update.timestamp(time(at)).is_lid_addressing_mode(false).action(Box::new(action)).build()))
+}
+
+pub(in crate::engine) fn members(people: &[&str]) -> Vec<GroupParticipantInfo> {
+    people
+        .iter()
+        .map(|person| GroupParticipantInfo {
+            jid: jid(person),
+            phone_number: None,
+            display_name: None,
+            r#type: None,
+            lid: None,
+            username: None,
+            join_time: None,
+            group_history_sent_state: None,
+        })
+        .collect()
 }
 
 pub(in crate::engine) fn joins(id: &str, people: &[&str], at: i64) -> Step {
@@ -523,6 +544,22 @@ async fn unread_follows_what_was_read_on_the_phone() {
     assert_eq!(one(&ingest, unread).await, 0);
 }
 
+/// d15 (23 Dec: 41 archived chats lost the phone's unread counts to receipts for messages People never
+/// had): a receipt from the user's phone for a message that isn't here moves nothing; that message
+/// counts as read when it comes, with everything before it.
+#[tokio::test]
+async fn a_receipt_before_its_message_waits_for_it() {
+    let (_folder, ingest) = start("receipt-first").await;
+    let unread = "SELECT unread * 10 + marked_unread FROM chat";
+    play(&ingest, &[message(ANA, ANA, "A1", 10, text("words")), message(ANA, ANA, "A2", 20, text("words"))]).await;
+    play(&ingest, &[receipt(ANA, ME_PN, &["A9"], ReceiptType::ReadSelf, 99)]).await;
+    assert_eq!(one(&ingest, unread).await, 20, "the two here stay unread");
+    play(&ingest, &[message(ANA, ANA, "A9", 30, text("words"))]).await;
+    assert_eq!(one(&ingest, unread).await, 0, "read with everything before it");
+    play(&ingest, &[message(ANA, ANA, "A10", 40, text("words"))]).await;
+    assert_eq!(one(&ingest, unread).await, 10, "a newer one counts");
+}
+
 #[tokio::test]
 async fn a_group_message_is_read_once_every_member_read_it() {
     let (_folder, ingest) = start("group").await;
@@ -547,6 +584,36 @@ async fn a_group_message_is_read_once_every_member_read_it() {
     play(&ingest, &[rename.clone(), rename]).await;
     assert_eq!(one(&ingest, "SELECT count(*) FROM chat WHERE title = 'Trip' AND unread = 0").await, 1);
     assert_eq!(one(&ingest, "SELECT count(*) FROM message WHERE kind = 16").await, 2, "each notice once");
+}
+
+/// The group settings keep their choice for the phone's words, joining by a link is no "created", and
+/// the user making others admins leaves no line, as on the phone (d15, from Ashish's phone).
+#[tokio::test]
+async fn group_settings_keep_their_choice_and_lines_follow_the_phone() {
+    let (_folder, ingest) = start("group-settings").await;
+    play(&ingest, &[joins("N1", &[ME_PN, ANA, BEN], 5)]).await;
+    let adds = GroupNotificationAction::MemberAddMode { mode: "admin_add".into() };
+    let approval = GroupNotificationAction::MembershipApprovalMode { enabled: true };
+    let link = GroupNotificationAction::Invite { code: "made-up-code".into() };
+    let joined = GroupNotificationAction::Create { raw: whatsapp_rust::NodeBuilder::new("create").attr("reason", "invite").build() };
+    play(&ingest, &[
+        group_change_by("N2", ME_PN, adds, 10),
+        group_change_by("N3", ME_PN, approval, 11),
+        group_change_by("N4", ME_PN, link, 12),
+        group_change("N5", joined, 13),
+        group_change_by("N6", ME_PN, GroupNotificationAction::Promote { participants: members(&[BEN]) }, 14),
+        group_change("N7", GroupNotificationAction::Promote { participants: members(&[ME_PN]) }, 15),
+    ])
+    .await;
+    let notice = "SELECT json_extract(details, '$.type') || ':' || json_extract(details, '$.values') || ':' || sender_key FROM message WHERE wa_id LIKE ?";
+    let read = |id: &'static str| ingest.store().read(move |c| -> Result<Option<String>, crate::engine::store::StoreError> { crate::engine::store::sql::row!(c, diesel::sql_types::Text, notice, id) });
+    assert_eq!(read("N2.%").await.expect("read").as_deref(), Some("member_add_mode:[\"admin_add\"]:0"));
+    assert_eq!(read("N3.%").await.expect("read").as_deref(), Some("membership_approval_mode:[\"on\"]:0"));
+    assert_eq!(read("N4.%").await.expect("read").as_deref(), Some("invite_link:[]:0"), "the code stays out");
+    assert_eq!(read("N5.%").await.expect("read").as_deref(), Some("joined_link:[]:0"), "the user joined by a link");
+    assert_eq!(read("N6.%").await.expect("read"), None, "no line for the user's own");
+    assert_eq!(one(&ingest, "SELECT count(*) FROM member AS m JOIN chat AS c ON c.chat_id = m.chat_id WHERE m.role = 1").await, 2, "both admins all the same");
+    assert!(read("N7.%").await.expect("read").is_some_and(|line| line.starts_with("promote:")));
 }
 
 /// A received voice note the user played on the phone shows played here too (its microphone turns blue),

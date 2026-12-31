@@ -151,6 +151,7 @@ pub(crate) fn keep_recipients(b: &mut Batch, chat: i64, wa_id: &str) -> Result<(
 /// The user read or played these on another device. Everything before them is read too.
 fn read_by_me(b: &mut Batch, chat: i64, kind: i64, ids: &[CompactString], ts_ms: i64) -> Result<(), StoreError> {
     let mut read = None;
+    let mut waiting = Vec::new();
     for id in ids {
         let found: Option<(i64, i64)> = row!(
             b.c,
@@ -164,11 +165,54 @@ fn read_by_me(b: &mut Batch, chat: i64, kind: i64, ids: &[CompactString], ts_ms:
             sql!(b.c, "UPDATE message SET ack = ?, rev = ? WHERE msg_id = ?", PLAYED, b.rev, message)?;
             b.touch(chat);
         }
+        if found.is_none() {
+            waiting.push(id);
+        }
         read = read.max(found);
     }
-    // Not here yet, or without its own time: the phone showed everything there was when it sent the receipt.
-    let (ts_ms, message) = read.unwrap_or((ts_ms, i64::MAX));
     b.count(if kind == PLAYED { "played_on_another_device" } else { "read_on_another_device" });
+    // Not here yet, or without its own time: the receipt waits a few minutes for its message, which
+    // then counts as read (`read_before`), and moves nothing now. Before d15 it read the chat up to the
+    // receipt's time, past every message; on 23 Dec that took away the phone's unread counts of 41
+    // archived chats whose unread messages People never had. Kept with the early acks (`changes`):
+    // the same wait, under a key no ack's ID has.
+    if !waiting.is_empty() {
+        b.count("read_before_its_message");
+        sql!(b.c, "DELETE FROM early_ack WHERE at_ms < ?", b.now_ms - crate::engine::changes::EARLY_ACK_MS)?;
+        for id in waiting {
+            sql!(
+                b.c,
+                "INSERT OR REPLACE INTO early_ack (sent_id, error, ts_ms, at_ms) VALUES (?, NULL, ?, ?)",
+                &read_key(id),
+                ts_ms,
+                b.now_ms,
+            )?;
+        }
+    }
+    match read {
+        Some((ts_ms, message)) => read_up_to(b, chat, ts_ms, message),
+        None => Ok(()),
+    }
+}
+
+/// By the message's WhatsApp ID alone: the chat the receipt named can be merged into another before
+/// the message comes (a person's phone-number chat and their LID chat).
+fn read_key(wa_id: &str) -> String {
+    format!("read:{wa_id}")
+}
+
+/// Message `message` from someone else came: read already if the user's phone said so before it came.
+pub(crate) fn read_before(b: &mut Batch, chat: i64, wa_id: &str, message: i64, ts_ms: i64) -> Result<(), StoreError> {
+    let waited = sql!(
+        b.c,
+        "DELETE FROM early_ack WHERE sent_id = ? AND at_ms >= ?",
+        &read_key(wa_id),
+        b.now_ms - crate::engine::changes::EARLY_ACK_MS,
+    )?;
+    if waited == 0 {
+        return Ok(());
+    }
+    b.count("read_when_it_came");
     read_up_to(b, chat, ts_ms, message)
 }
 

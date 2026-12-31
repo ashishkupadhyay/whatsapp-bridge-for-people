@@ -369,3 +369,51 @@ async fn cancel_after_the_photo_went_stops_its_hd_copy_only() {
     assert!(!uploading(s.ingest.clone()).await);
     assert!(!s.ingest.write(move |b| outgoing::cancel(b, id)).await.expect("asked"), "nothing more to stop");
 }
+/// d15, the send path of a long video on the fake media server: stored at once while the app makes its
+/// copies, with its length; cancelled, then Try again before the copies are done; once they are, the
+/// video and its HD copy upload, it is no longer "Not sent", and nothing waits after.
+#[tokio::test]
+async fn a_video_cancelled_and_tried_again_while_its_copies_are_made_goes_with_its_hd_copy() {
+    let _turn = ONE_LOOP.lock().await;
+    let s = setup("uploading-video-again", 40_000).await;
+    let (kind, media_type) = outgoing::kind_of("video").expect("a kind");
+    let asked = || Request {
+        source: s.source.clone(),
+        folder: s.media.clone(),
+        kind,
+        media_type,
+        width: Some(850),
+        height: Some(478),
+        duration_ms: Some(3_000_000),
+        ..Default::default()
+    };
+    let id = super::uploading::reserve(&s.ingest, s.chat, "3EB0UP7".into(), asked()).await.expect("stored at once");
+    assert_eq!(one(&s.ingest, "SELECT duration_ms FROM media").await, 3_000_000, "its length shows while the copies are made");
+    assert!(s.ingest.write(move |b| outgoing::cancel(b, id)).await.expect("cancel"));
+    assert!(s.ingest.write(move |b| crate::engine::sends::try_again(b, id)).await.expect("again"));
+    let hd_source = s.source.with_file_name("made-up-source-hd.mp4");
+    std::fs::write(&hd_source, vec![7_u8; 60_000]).expect("hd source");
+    let mut ready = asked();
+    ready.hd = Some(super::uploading::HdRequest { source: hd_source, width: 1280, height: 720 });
+    assert!(super::uploading::fill(&s.ingest, id, "3EB0UP7H".into(), ready, &s.outgoing, no_limits()).await.expect("its copies"));
+
+    let server = Arc::new(Server::default());
+    let downloads = Arc::new(Downloads::new(s.ingest.clone(), Box::new(NoFetch), 1 << 30));
+    downloads.remember(&s.media);
+    let (_status, connected) = watch::channel(up());
+    let (stop, stopping) = watch::channel(false);
+    let uploader: Arc<dyn Uploader> = server.clone();
+    let loop_ = tokio::spawn(keep_uploading(s.ingest.clone(), uploader, connected, stopping, s.outgoing.clone(), downloads));
+    timeout(Duration::from_secs(10), async {
+        while one(&s.ingest, "SELECT count(*) FROM upload WHERE uploaded_ms > 0").await < 2 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("both uploaded");
+    assert_eq!(server.got.lock().expect("got").len(), 2, "the video and its HD copy, once each");
+    assert_eq!(one(&s.ingest, "SELECT count(*) FROM message WHERE wa_id = '3EB0UP7' AND send_error IS NULL AND deleted_for_me = 0").await, 1);
+    assert_eq!(one(&s.ingest, "SELECT count(*) FROM upload WHERE stopped <> 0").await, 0, "nothing stopped");
+    stop.send_replace(true);
+    timeout(Duration::from_secs(10), loop_).await.expect("ends").expect("ran");
+}

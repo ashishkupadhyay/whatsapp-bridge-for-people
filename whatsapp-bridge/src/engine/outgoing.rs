@@ -607,14 +607,16 @@ pub(crate) fn cancel(b: &mut Batch, msg_id: i64) -> Result<bool, StoreError> {
 /// The user's "Try again" on a file's message that wasn't sent (`sends::try_again`): back in the
 /// outbox under the same ID. The same encrypted file goes again, or, if the server had it lately,
 /// only the message; a forwarded file (D5c), which has no encrypted copy here, always only the
-/// message. Like a text's, it counts as sent now (`sends::try_again`). `false`: it isn't such a message.
+/// message. Like a text's, it counts as sent now (`sends::try_again`). One cancelled while its copies are
+/// made (`PREPARING`) waits in the outbox for them, HD copy and all, as if it hadn't been cancelled (d15,
+/// Ashish: after a Cancel there was no Try again). `false`: it isn't such a message.
 pub(crate) fn try_again(b: &mut Batch, msg_id: i64) -> Result<bool, StoreError> {
     let found: Option<(i64, String)> = row!(
         b.c,
         (BigInt, Text),
         "UPDATE message SET send_error = NULL, ts_ms = ?, local_ts_ms = ?, ts_source = 1, rev = ? WHERE msg_id = ? AND sender_key = 0 AND ack = 0
              AND send_error IS NOT NULL AND revoked = 0 AND deleted_for_me = 0
-             AND EXISTS (SELECT 1 FROM upload WHERE upload.msg_id = message.msg_id AND copy = 0 AND enc_len >= 0)
+             AND EXISTS (SELECT 1 FROM upload WHERE upload.msg_id = message.msg_id AND copy = 0)
          RETURNING chat_id, wa_id",
         b.now_ms,
         b.now_ms,

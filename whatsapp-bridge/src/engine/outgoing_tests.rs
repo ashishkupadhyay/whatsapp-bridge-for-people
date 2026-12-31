@@ -319,6 +319,39 @@ async fn cancel_and_delete_work_while_the_copies_are_made() {
     assert!(!ingest.write(move |b| outgoing::ready_media(b, gone, &file, |_, _| Ok(()))).await.expect("ready"), "deleted: its files go");
 }
 
+/// Cancel while the copies are made, then Try again before they are done (d15): it goes once they are,
+/// with its HD copy, as if it hadn't been cancelled.
+#[tokio::test]
+async fn try_again_while_the_copies_are_made_sends_it_once_they_are() {
+    let (_folder, ingest) = start("outgoing-preparing-again").await;
+    let chat = ben(&ingest).await;
+    let id = reserve_photo(&ingest, chat, "3EB0P6").await;
+    assert!(ingest.write(move |b| outgoing::cancel(b, id)).await.expect("cancel"));
+    assert!(ingest.write(move |b| sends::try_again(b, id)).await.expect("again"), "Try again at once");
+    assert_eq!(one(&ingest, "SELECT count(*) FROM message WHERE wa_id = '3EB0P6' AND send_error IS NULL").await, 1);
+    assert!(waiting_ids(&ingest).await.is_empty(), "nothing to upload before its copies");
+    let mut file = photo("3EB0P6.enc");
+    file.hd = Some(outgoing::HdCopy { wa_id: "3EB0P6HD".into(), enc_name: "3EB0P6HD.enc".into(), file_len: 5000, enc_len: 5018, ..Default::default() });
+    assert!(ingest.write(move |b| outgoing::ready_media(b, id, &file, |_, _| Ok(()))).await.expect("ready"));
+    assert_eq!(waiting_ids(&ingest).await, [id, id], "the photo and its HD copy upload now");
+    assert_eq!(one(&ingest, "SELECT count(*) FROM outbox WHERE kind = 11").await, 1, "in the outbox once");
+}
+
+/// The question before quitting names a photo whose copies are still being made apart (d15): a quit
+/// loses it, where a message in the outbox goes at the next start.
+#[tokio::test]
+async fn a_photo_being_prepared_is_counted_apart_for_quitting() {
+    let (_folder, ingest) = start("outgoing-preparing-counted").await;
+    let chat = ben(&ingest).await;
+    let sending = || async { ingest.store().read(crate::engine::query::sending::sending).await.expect("read") };
+    let id = reserve_photo(&ingest, chat, "3EB0P7").await;
+    send_photo(&ingest, chat, "3EB0P8", None).await;
+    assert_eq!(sending().await, (1, 0, 1), "one to send at the next start, one being prepared");
+    let file = photo("3EB0P7.enc");
+    assert!(ingest.write(move |b| outgoing::ready_media(b, id, &file, |_, _| Ok(()))).await.expect("ready"));
+    assert_eq!(sending().await, (2, 0, 0), "its copies are made");
+}
+
 #[tokio::test]
 async fn a_start_drops_the_photos_whose_copies_a_quit_cut_off() {
     let (_folder, ingest) = start("outgoing-preparing-quit").await;

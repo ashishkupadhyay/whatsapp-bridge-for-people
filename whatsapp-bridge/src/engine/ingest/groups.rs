@@ -210,12 +210,21 @@ fn name_from_server(b: &mut Batch, ids: &Ids, name: Option<&str>) -> Result<(), 
 
 pub(crate) fn update(b: &mut Batch, update: &GroupUpdate) -> Result<(), StoreError> {
     let Some(chat) = identity::chat(b, &update.group_jid, None)? else { return Ok(()) };
-    let by = identity::person(b, &Ids::of([&update.participant, &update.participant_pn].into_iter().flatten()))?;
+    let mut by = identity::person(b, &Ids::of([&update.participant, &update.participant_pn].into_iter().flatten()))?;
     let mut values = Vec::new();
+    let mut kind = update.action.tag_name();
     match &*update.action {
         Change::Add { participants, .. } => values = change_members(b, chat, participants, Some(MEMBER))?,
         Change::Remove { participants, .. } => values = change_members(b, chat, participants, None)?,
-        Change::Promote { participants } => values = change_members(b, chat, participants, Some(ADMIN))?,
+        Change::Promote { participants } => {
+            let made_me = includes_me(b, participants)?;
+            values = change_members(b, chat, participants, Some(ADMIN))?;
+            // The phone has no line when the user makes others admins (d15, from Ashish's phone).
+            if by == Some(ME) && !made_me {
+                b.touch(chat);
+                return Ok(());
+            }
+        }
         Change::Demote { participants } => values = change_members(b, chat, participants, Some(MEMBER))?,
         Change::Subject { subject, .. } => {
             set_title(b, chat, Some(subject), false)?;
@@ -233,6 +242,18 @@ pub(crate) fn update(b: &mut Batch, update: &GroupUpdate) -> Result<(), StoreErr
             sql!(b.c, "UPDATE chat SET ephemeral_expiry_s = ? WHERE chat_id = ?", i64::from(*expiration), chat)?;
             values.push(expiration.to_string());
         }
+        // Who may add members and whether admins approve who joins: the notice says which (d15, Ashish:
+        // these read "You changed the group settings"; the phone words each).
+        Change::MemberAddMode { mode } => values.push(clip(mode, 32).to_owned()),
+        Change::MembershipApprovalMode { enabled } => values.push(if *enabled { "on" } else { "off" }.to_owned()),
+        // A new link: the same notice as the history's. Its code stays out, as anyone with it can join.
+        Change::Invite { .. } => kind = "invite_link",
+        // The user joined by a link: the group's "create" comes to them with this reason, and People
+        // said "You created this group" (d15, from Ashish's phone: "You joined using this group's invite link").
+        Change::Create { raw } if raw.attrs().optional_string("reason").as_deref() == Some("invite") => {
+            kind = "joined_link";
+            by = Some(ME);
+        }
         _ => {}
     }
     b.touch(chat);
@@ -248,8 +269,19 @@ pub(crate) fn update(b: &mut Batch, update: &GroupUpdate) -> Result<(), StoreErr
         by_admin: false,
         live: false,
     };
-    let body = Body { details: notice(update.action.tag_name(), &values), ..Body::of(Kind::System) };
+    let body = Body { details: notice(kind, &values), ..Body::of(Kind::System) };
     messages::apply(b, &arrival, Content::Message(body))
+}
+
+/// The user is one of these people.
+fn includes_me(b: &mut Batch, people: &[GroupParticipantInfo]) -> Result<bool, StoreError> {
+    for info in people {
+        let ids = Ids::of([Some(&info.jid), info.phone_number.as_ref(), info.lid.as_ref()].into_iter().flatten());
+        if identity::person(b, &ids)? == Some(ME) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Gives these people a role, or takes them out of the group. Returns their IDs for the notice.

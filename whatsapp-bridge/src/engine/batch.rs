@@ -122,7 +122,9 @@ impl<'c> Batch<'c> {
     /// own date, while the row keeps its place by the phone's time for the chat (C5 retest, from the
     /// phone's list: a username notice gave the line and the date but didn't move its chat up; a group
     /// with only the encryption notice had no line and no date). Whether the chat is shown still goes by
-    /// messages only (UX-CHAT-47).
+    /// messages only (UX-CHAT-47). A newer such notice is the line over a message too, with its own date,
+    /// and the row still keeps its place by the message (d15, from Ashish's phone: added, removed, left,
+    /// joined, a new number, a username, all lines over older messages without moving their chats).
     fn settle(&mut self, chat: i64) -> Result<(), StoreError> {
         let newest: Option<(i64, i64)> = row!(
             self.c,
@@ -135,18 +137,20 @@ impl<'c> Batch<'c> {
             ),
             chat,
         )?;
-        let line = match newest {
-            Some(newest) => Some(newest),
-            None => row!(
-                self.c,
-                (BigInt, BigInt),
-                &format!(
-                    "SELECT msg_id, ts_ms FROM message WHERE chat_id = ? AND kind = 16 AND deleted_for_me = 0
-                         AND json_extract(details, '$.type') IN ({LINE_NOTICES})
-                     ORDER BY ts_ms DESC, msg_id DESC LIMIT 1"
-                ),
-                chat,
-            )?,
+        let notice: Option<(i64, i64)> = row!(
+            self.c,
+            (BigInt, BigInt),
+            &format!(
+                "SELECT msg_id, ts_ms FROM message WHERE chat_id = ? AND kind = 16 AND deleted_for_me = 0
+                     AND json_extract(details, '$.type') IN ({LINE_NOTICES})
+                 ORDER BY ts_ms DESC, msg_id DESC LIMIT 1"
+            ),
+            chat,
+        )?;
+        let line = match (newest, notice) {
+            (Some(newest), Some(notice)) if notice.1 > newest.1 => Some(notice),
+            (Some(newest), _) => Some(newest),
+            (None, notice) => notice,
         };
         // Without a message only groups are shown, and chats the user did something to: they must have
         // been in the list on the phone. In a first sync most chats have nothing but the notice that

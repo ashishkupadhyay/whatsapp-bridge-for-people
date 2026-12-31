@@ -210,8 +210,8 @@ pub unsafe extern "C" fn pe_sending(engine: *mut c_void, request_id: u64) -> c_i
     ffi_guard("pe_sending", WA_ERR_PANIC, || {
         let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
         engine.read(request_id, move |c| {
-            let (messages, changes) = crate::engine::query::sending::sending(c)?;
-            Ok(serde_json::json!({ "messages": messages, "changes": changes }).to_string())
+            let (messages, changes, preparing) = crate::engine::query::sending::sending(c)?;
+            Ok(serde_json::json!({ "messages": messages, "changes": changes, "preparing": preparing }).to_string())
         })
     })
 }

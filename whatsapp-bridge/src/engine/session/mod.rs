@@ -42,6 +42,8 @@ mod inspect_d12;
 mod inspect_d13;
 #[cfg(test)]
 mod inspect_e1;
+#[cfg(test)]
+mod inspect_d15;
 mod members;
 #[cfg(test)]
 mod members_tests;
