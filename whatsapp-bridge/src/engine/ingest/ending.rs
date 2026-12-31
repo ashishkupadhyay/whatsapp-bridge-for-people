@@ -4,7 +4,8 @@
 //! A message ends at `expires_ms`, its sent time plus the timer it came with (or, from the history,
 //! its timer's start plus its length). One that was kept ("Keep in chat") stays until the keep is
 //! undone. One that came before this core read keeps (`kept` 2, schema 16) stays until a keep or an
-//! undo for it comes. An ended message is deleted for this PC in the same transaction that finds it: its row
+//! undo for it comes. The user's own Unkeep from this PC (E2) removes nothing until WhatsApp has it, so
+//! that a refused one leaves the message there, kept. An ended message is deleted for this PC in the same transaction that finds it: its row
 //! stays without content, so that a late copy can't bring it back, and its files are deleted from the
 //! media folder once the core knows the folder (`left_files`). The PC's clock decides, as the phone's.
 
@@ -18,6 +19,15 @@ use diesel::sqlite::SqliteConnection;
 use std::time::Duration;
 use tokio::sync::watch;
 
+/// The messages that may go: not kept, not gone, and without an Unkeep of the user's waiting (E2).
+fn may_end() -> String {
+    format!(
+        "expires_ms > 0 AND kept = 0 AND deleted_for_me = 0
+         AND NOT EXISTS (SELECT 1 FROM outbox AS o WHERE o.msg_id = message.msg_id AND o.kind = {})",
+        crate::engine::changes::Kind::Unkeep as i64
+    )
+}
+
 /// The longest the pass sleeps: a clock changed meanwhile, or a time the pass didn't hear of.
 pub(crate) const LONGEST_SLEEP: Duration = Duration::from_secs(60 * 60);
 /// Messages one pass removes per round, so that a store full of ended ones doesn't hold the writer.
@@ -29,8 +39,7 @@ pub(crate) fn remove_ended(b: &mut Batch) -> Result<usize, StoreError> {
     loop {
         let ended = rows::<(BigInt, BigInt, BigInt, Text), (i64, i64, i64, String)>(
             b.c,
-            "SELECT msg_id, chat_id, sender_key, wa_id FROM message
-             WHERE expires_ms > 0 AND expires_ms <= ? AND kept = 0 AND deleted_for_me = 0 LIMIT ?",
+            &format!("SELECT msg_id, chat_id, sender_key, wa_id FROM message WHERE {} AND expires_ms <= ? LIMIT ?", may_end()),
             &[b.now_ms.into(), PER_ROUND.into()],
         )?;
         for (id, chat, sender, wa_id) in &ended {
@@ -50,9 +59,10 @@ pub(crate) fn remove_ended(b: &mut Batch) -> Result<usize, StoreError> {
     }
 }
 
-/// When the next message ends, if one has a time and isn't kept.
+/// When the next message ends, if one has a time and isn't kept. One whose Unkeep waits isn't counted:
+/// the pass would find it ended and remove nothing, again and again.
 pub(crate) fn next_end(c: &mut SqliteConnection) -> Result<Option<i64>, StoreError> {
-    row!(c, Nullable<BigInt>, "SELECT min(expires_ms) FROM message WHERE expires_ms > 0 AND kept = 0 AND deleted_for_me = 0")
+    row!(c, Nullable<BigInt>, &format!("SELECT min(expires_ms) FROM message WHERE {}", may_end()))
         .map(Option::flatten)
 }
 

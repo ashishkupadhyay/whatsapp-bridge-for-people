@@ -596,6 +596,9 @@ async fn group_settings_keep_their_choice_and_lines_follow_the_phone() {
     let approval = GroupNotificationAction::MembershipApprovalMode { enabled: true };
     let link = GroupNotificationAction::Invite { code: "made-up-code".into() };
     let joined = GroupNotificationAction::Create { raw: whatsapp_rust::NodeBuilder::new("create").attr("reason", "invite").build() };
+    // Two settings the library passes on by their tag only, without the choice (31 Dec).
+    let links = GroupNotificationAction::Unknown { tag: "member_link_mode".into() };
+    let history = GroupNotificationAction::Unknown { tag: "member_share_group_history_mode".into() };
     play(&ingest, &[
         group_change_by("N2", ME_PN, adds, 10),
         group_change_by("N3", ME_PN, approval, 11),
@@ -603,6 +606,8 @@ async fn group_settings_keep_their_choice_and_lines_follow_the_phone() {
         group_change("N5", joined, 13),
         group_change_by("N6", ME_PN, GroupNotificationAction::Promote { participants: members(&[BEN]) }, 14),
         group_change("N7", GroupNotificationAction::Promote { participants: members(&[ME_PN]) }, 15),
+        group_change_by("N8", ME_PN, links, 16),
+        group_change_by("N9", ME_PN, history, 17),
     ])
     .await;
     let notice = "SELECT json_extract(details, '$.type') || ':' || json_extract(details, '$.values') || ':' || sender_key FROM message WHERE wa_id LIKE ?";
@@ -614,6 +619,8 @@ async fn group_settings_keep_their_choice_and_lines_follow_the_phone() {
     assert_eq!(read("N6.%").await.expect("read"), None, "no line for the user's own");
     assert_eq!(one(&ingest, "SELECT count(*) FROM member AS m JOIN chat AS c ON c.chat_id = m.chat_id WHERE m.role = 1").await, 2, "both admins all the same");
     assert!(read("N7.%").await.expect("read").is_some_and(|line| line.starts_with("promote:")));
+    assert_eq!(read("N8.%").await.expect("read").as_deref(), Some("member_link_mode:[]:0"), "kept by its tag for its words");
+    assert_eq!(read("N9.%").await.expect("read").as_deref(), Some("member_share_group_history_mode:[]:0"));
 }
 
 /// A received voice note the user played on the phone shows played here too (its microphone turns blue),

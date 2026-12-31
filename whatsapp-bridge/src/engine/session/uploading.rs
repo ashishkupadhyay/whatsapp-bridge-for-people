@@ -125,15 +125,32 @@ impl<R: Read, W: Write> Read for Tee<R, W> {
 /// Copies `source` to `copy` and encrypts it to `encrypted` in one pass, in pieces, with `key` (a new
 /// one when `None`). Both are written under a ".part" name: the encrypted file gets its own when
 /// whole, the copy keeps it, and the store gives it its name with its message. Blocking: run it off
-/// the async workers. Nothing is left behind when it fails.
-pub(crate) fn prepare(source: &Path, copy: Option<&Path>, encrypted: &Path, media_type: MediaType, key: Option<&[u8; 32]>) -> std::io::Result<Prepared> {
+/// the async workers. Nothing is left behind when it fails. `clean` says whether where a photo or video
+/// was taken comes out of the copy (`location`, `Clean`).
+pub(crate) fn prepare(source: &Path, copy: Option<&Path>, encrypted: &Path, media_type: MediaType, key: Option<&[u8; 32]>, clean: Clean) -> std::io::Result<Prepared> {
     let enc_part = part_of(encrypted);
     let copy_part = copy.map(part_of);
     let made = (|| {
         if let Some(parent) = encrypted.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let from = std::io::BufReader::with_capacity(PIECE, std::fs::File::open(source)?);
+        let patches = if clean == Clean::No {
+            Vec::new()
+        } else {
+            let started = std::time::Instant::now();
+            let mut probe = std::fs::File::open(source)?;
+            let len = probe.metadata()?.len();
+            let patches = match (super::location::patches(&mut probe, len), clean) {
+                (Ok(patches), _) => patches,
+                (Err(super::location::Unreadable), Clean::IfReadable) => Vec::new(),
+                (Err(super::location::Unreadable), _) => {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "its structure can't be read"));
+                }
+            };
+            upload_log(&format!("a file was read for where it was taken in {} us: {} places written over", started.elapsed().as_micros(), patches.len()));
+            patches
+        };
+        let from = super::location::Patched { inner: std::io::BufReader::with_capacity(PIECE, std::fs::File::open(source)?), at: 0, patches };
         let mut to = std::io::BufWriter::with_capacity(PIECE, std::fs::File::create(&enc_part)?);
         let info = match &copy_part {
             Some(copy_part) => {
@@ -167,6 +184,20 @@ pub(crate) fn prepare(source: &Path, copy: Option<&Path>, encrypted: &Path, medi
     made
 }
 
+/// Whether `prepare` takes where a photo or video was taken out of the copy (31 Dec: privacy at
+/// a small cost).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Clean {
+    /// As it is: a document the user chose to send as one, a sound, or a copy encrypted again (it was
+    /// cleaned when it was made).
+    No,
+    /// A photo or video: one whose structure can't be read isn't sent (`NotStored::Unclean`).
+    Must,
+    /// A photo or video People itself sends as a document (over the video limit, or one Windows can't
+    /// read): cleaned when its structure can be read, else it goes as it is.
+    IfReadable,
+}
+
 /// A file the user sends, as the app asked (`pe_send_media`), checked.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Request {
@@ -188,6 +219,8 @@ pub(crate) struct Request {
     pub(crate) thumbnail: Option<Vec<u8>>,
     /// The album's header (`Session::new_album`).
     pub(crate) album: Option<String>,
+    /// A photo or video People itself sends as a document (`"clean"`): `Clean::IfReadable`.
+    pub(crate) clean: bool,
     /// A photo's or video's HD copy (UX-CHAT-35): the one the app made of a photo, a video's original. Only read.
     pub(crate) hd: Option<HdRequest>,
 }
@@ -210,6 +243,9 @@ pub(crate) enum NotStored {
     NoFile,
     /// The copy or the encrypted file couldn't be written.
     Io,
+    /// A photo or video that goes as it is whose structure can't be read safely, so where it was taken
+    /// can't be taken out (`location`): the app sends a copy of it instead. The message stays.
+    Unclean,
     Store(crate::engine::store::StoreError),
 }
 
@@ -288,11 +324,19 @@ async fn make(request: Request, (wa_id, hd_wa_id): (&str, String), outgoing_fold
     let enc_name = format!("{wa_id}.enc");
     let encrypted = outgoing_folder.join(&enc_name);
     let (source, copy_at, encrypted_at) = (request.source.clone(), copy.clone(), encrypted.clone());
+    let clean = match request.kind {
+        outgoing::IMAGE | outgoing::VIDEO => Clean::Must,
+        outgoing::DOCUMENT if request.clean => Clean::IfReadable,
+        _ => Clean::No,
+    };
     let started = std::time::Instant::now();
-    let made = tokio::task::spawn_blocking(move || prepare(&source, Some(&copy_at), &encrypted_at, library, None)).await;
-    let Ok(Ok(made)) = made else {
-        upload_log("a file couldn't be copied or encrypted");
-        return Err(NotStored::Io);
+    let made = match tokio::task::spawn_blocking(move || prepare(&source, Some(&copy_at), &encrypted_at, library, None, clean)).await {
+        Ok(Ok(made)) => made,
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::InvalidData => return Err(NotStored::Unclean),
+        _ => {
+            upload_log("a file couldn't be copied or encrypted");
+            return Err(NotStored::Io);
+        }
     };
     upload_log(&format!("a file of {len} bytes was copied and encrypted in {} ms", started.elapsed().as_millis()));
     let hd = match request.hd.filter(|_| [outgoing::IMAGE, outgoing::VIDEO].contains(&request.kind)) {
@@ -398,6 +442,8 @@ pub(crate) async fn fill(
     let folder = request.folder.clone();
     let made = match make(request, (&wa_id, hd_wa_id), outgoing_folder, limits).await {
         Ok(made) => made,
+        // The app makes a copy and asks again; the bubble waits as it is.
+        Err(NotStored::Unclean) => return Err(NotStored::Unclean),
         Err(why) => {
             let dropped = ingest.write(move |b| {
                 outgoing::stopped(b, id, 0, REFUSED)?;
@@ -422,6 +468,41 @@ pub(crate) async fn fill(
         }
     }
 }
+/// The HD copy of message `id`, made after its message went on its way (31 Dec: a video's message
+/// waited for both copies): copied and encrypted as one made with the message, then kept for its own
+/// upload (`outgoing::ready_hd`). `Ok(false)`: the message can't take it any more (deleted, cancelled,
+/// or over WhatsApp's limit); nothing of it stays. The message itself is never touched: it went.
+pub(crate) async fn fill_hd(
+    ingest: &Ingest,
+    id: i64,
+    hd_wa_id: String,
+    hd: HdRequest,
+    media_folder: &Path,
+    outgoing_folder: &Path,
+    limits: crate::MediaLimits,
+) -> Result<bool, NotStored> {
+    let Some((_, kind, _)) = ingest.store().read(move |c| outgoing::wants_hd(c, id)).await.map_err(NotStored::Store)? else { return Ok(false) };
+    let library = media_type(if kind == outgoing::IMAGE { 0 } else { 1 });
+    let (part, encrypted) = (part_of(&media_folder.join(&hd_wa_id)), outgoing_folder.join(format!("{hd_wa_id}.enc")));
+    let made = match hd_copy(hd, hd_wa_id, (media_folder, outgoing_folder), library, limits).await {
+        Ok(Some(made)) => made,
+        Ok(None) => return Ok(false),
+        Err(why) => {
+            let _ = tokio::fs::remove_file(&part).await;
+            let _ = tokio::fs::remove_file(&encrypted).await;
+            return Err(why);
+        }
+    };
+    let (from, folder) = (part.clone(), media_folder.to_path_buf());
+    let name_file = move |name: &str| std::fs::rename(&from, folder.join(name));
+    let kept = ingest.write(move |b| outgoing::ready_hd(b, id, &made, name_file)).await;
+    if !matches!(kept, Ok(true)) {
+        let _ = tokio::fs::remove_file(&part).await;
+        let _ = tokio::fs::remove_file(&encrypted).await;
+    }
+    kept.map_err(NotStored::Store)
+}
+
 /// Copies a photo's or video's HD copy into the media folder (as "<its WhatsApp ID>.part"; the store
 /// names it) and encrypts it into the outgoing folder, as the file itself. One over WhatsApp's limit
 /// for its kind goes without its HD copy; one that can't be read stops the send, as the file itself
@@ -443,10 +524,13 @@ async fn hd_copy(
     }
     let enc_name = format!("{wa_id}.enc");
     let (source, copy, encrypted) = (hd.source.clone(), media_folder.join(&wa_id), outgoing_folder.join(&enc_name));
-    let made = tokio::task::spawn_blocking(move || prepare(&source, Some(&copy), &encrypted, library, None)).await;
-    let Ok(Ok(made)) = made else {
-        upload_log("an HD copy couldn't be copied or encrypted");
-        return Err(NotStored::Io);
+    let made = match tokio::task::spawn_blocking(move || prepare(&source, Some(&copy), &encrypted, library, None, Clean::Must)).await {
+        Ok(Ok(made)) => made,
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::InvalidData => return Err(NotStored::Unclean),
+        _ => {
+            upload_log("an HD copy couldn't be copied or encrypted");
+            return Err(NotStored::Io);
+        }
     };
     Ok(Some(outgoing::HdCopy {
         wa_id,
@@ -690,7 +774,7 @@ async fn remake(file: &Waiting, encrypted: &Path, folder: Option<&Path>, watched
     };
     let Ok(key) = <[u8; 32]>::try_from(&file.media_key[..]) else { return Err(Failure::Refused) };
     let (encrypted, media) = (encrypted.to_owned(), media_type(file.media_type));
-    let making = tokio::task::spawn_blocking(move || prepare(&source, None, &encrypted, media, Some(&key)));
+    let making = tokio::task::spawn_blocking(move || prepare(&source, None, &encrypted, media, Some(&key), Clean::No));
     match control::watch(watched, making, false).await {
         Ended::Done(Ok(Ok(made))) if made.info.file_enc_sha256[..] == file.file_enc_sha256[..] => Ok(()),
         Ended::Done(Ok(Ok(_))) => {

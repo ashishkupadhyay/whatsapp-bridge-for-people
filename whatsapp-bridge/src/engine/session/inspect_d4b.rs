@@ -16,7 +16,7 @@ const ENTROPY: &[u8] = b"People.v1 engine";
 const LOOKS: &[(&str, &str)] = &[
     ("schema version", "SELECT printf('%d', user_version) FROM pragma_user_version"),
     ("messages chats media outbox uploads", "SELECT printf('%d %d %d %d %d', (SELECT count(*) FROM message), (SELECT count(*) FROM chat), (SELECT count(*) FROM media), (SELECT count(*) FROM outbox), (SELECT count(*) FROM upload))"),
-    ("outbox rows of files (kinds 11 to 13)", "SELECT printf('%d', count(*)) FROM outbox WHERE kind >= 11"),
+    ("outbox rows of files (kinds 11 to 13)", "SELECT printf('%d', count(*)) FROM outbox WHERE kind IN (11, 12, 13)"),
     ("upload's columns", "SELECT group_concat(name, ' ') FROM pragma_table_info('upload')"),
     ("integrity", "SELECT integrity_check FROM pragma_integrity_check LIMIT 3"),
     ("foreign keys broken: count", "SELECT printf('%d', count(*)) FROM pragma_foreign_key_check"),

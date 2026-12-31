@@ -193,8 +193,12 @@ pub(crate) const TIMER_NOTICES: &str = "'ephemeral', 'CHANGE_EPHEMERAL_SETTING'"
 /// number or username, the timer, a pin. Seen on the phone (C5 retest): a username notice is one, the
 /// encryption notice isn't. The others are a guess from what the phone shows in an open chat; notices
 /// about business accounts, communities and contact cards aren't lines. `store/schema_v12.sql` has a copy
-/// for the chats that hadn't changed since this list came, `schema_v13.sql` for the default timer.
+/// for the chats that hadn't changed since this list came, `schema_v13.sql` for the default timer. The
+/// group's settings are lines too (31 Dec, from the tester's phone: "You changed this group's settings
+/// to allow only admins to add others to this group." over a photo), for notices from then on.
 pub(crate) const LINE_NOTICES: &str = "'GROUP_CREATE', 'GROUP_CHANGE_SUBJECT', 'GROUP_CHANGE_ICON', 'GROUP_CHANGE_DESCRIPTION',
+    'GROUP_CHANGE_RESTRICT', 'GROUP_CHANGE_ANNOUNCE', 'GROUP_CHANGE_INVITE_LINK', 'locked', 'unlocked', 'announcement',
+    'not_announcement', 'member_add_mode', 'membership_approval_mode', 'invite_link',
     'GROUP_PARTICIPANT_ADD', 'GROUP_PARTICIPANT_REMOVE', 'GROUP_PARTICIPANT_LEAVE', 'GROUP_PARTICIPANT_INVITE',
     'GROUP_PARTICIPANT_LINKED_GROUP_JOIN', 'GROUP_PARTICIPANT_ADD_REQUEST_JOIN', 'GROUP_PARTICIPANT_ACCEPT',
     'GROUP_PARTICIPANT_PROMOTE', 'GROUP_PARTICIPANT_DEMOTE', 'GROUP_PARTICIPANT_CHANGE_NUMBER', 'INDIVIDUAL_CHANGE_NUMBER',

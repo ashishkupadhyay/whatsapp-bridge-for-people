@@ -1,5 +1,6 @@
 //! Changes to a message (plan-09 stage D2b): react, edit, delete for everyone or for me with its
-//! Undo, star, pin and unpin; and to a chat (E1): mute. Each is stored at once and answers `{"done": …}`
+//! Undo, star, pin and unpin, keep and unkeep (E2); and to a chat (E1): mute. Each is stored at once
+//! and answers `{"done": …}`
 //! (`false`: the message or chat can't take it); it goes while the connection is up, and a refusal
 //! comes as an `engineRefused` event (`account.rs`). The same conventions as `mod.rs`. Nothing of the
 //! text is logged.
@@ -8,7 +9,7 @@ use super::account::failed;
 use super::engine;
 use super::message_rows as rows;
 use crate::engine::batch::Batch;
-use crate::engine::{changes, chat_changes};
+use crate::engine::{changes, chat_changes, keeps};
 use crate::engine::sends::{self, MAX_TEXT_CHARS};
 use crate::engine::store::StoreError;
 use crate::{
@@ -20,6 +21,13 @@ use std::ffi::{c_char, c_int, c_void};
 /// The longest an Undo may hold a delete for me, in ms.
 const LONGEST_UNDO_MS: i64 = 60_000;
 
+/// WhatsApp's times a change is checked against: for an edit and for an Unkeep, in ms (`session::Limits`).
+#[derive(Clone, Copy)]
+struct Windows {
+    edit_ms: i64,
+    unkeep_ms: i64,
+}
+
 /// Stores one change to message `id` and answers with `answer`'s JSON.
 ///
 /// SAFETY: see `engine` in `mod.rs`.
@@ -28,7 +36,7 @@ unsafe fn change<T: Send + 'static>(
     engine: *mut c_void,
     id: i64,
     request_id: u64,
-    work: impl FnOnce(&mut Batch, i64) -> Result<T, StoreError> + Send + 'static,
+    work: impl FnOnce(&mut Batch, Windows) -> Result<T, StoreError> + Send + 'static,
     answer: fn(T) -> String,
 ) -> c_int {
     ffi_guard(name, WA_ERR_PANIC, || {
@@ -38,8 +46,9 @@ unsafe fn change<T: Send + 'static>(
         }
         let storing = match engine.slot.lock_or_recover().running() {
             Some(running) => {
-                let window_ms = running.session.limits().edit_window_ms();
-                running.session.change(move |b| work(b, window_ms))
+                let limits = running.session.limits();
+                let windows = Windows { edit_ms: limits.edit_window_ms(), unkeep_ms: limits.unkeep_window_ms() };
+                running.session.change(move |b| work(b, windows))
             }
             None => return WA_ERR_NO_CLIENT,
         };
@@ -82,7 +91,7 @@ pub unsafe extern "C" fn pe_edit(engine: *mut c_void, id: i64, text: *const c_ch
     if text.chars().count() > MAX_TEXT_CHARS {
         return WA_ERR_TOO_LARGE;
     }
-    unsafe { change("pe_edit", engine, id, request_id, move |b, window_ms| changes::edit(b, id, &text, window_ms), rows::edited) }
+    unsafe { change("pe_edit", engine, id, request_id, move |b, windows| changes::edit(b, id, &text, windows.edit_ms), rows::edited) }
 }
 
 /// Deletes message `id`: for everyone with `scope` 1 (the user's own, or anyone's for a group's
@@ -149,6 +158,22 @@ pub unsafe extern "C" fn pe_pin_album(engine: *mut c_void, id: i64, duration_s: 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pe_unpin(engine: *mut c_void, id: i64, request_id: u64) -> c_int {
     unsafe { change("pe_unpin", engine, id, request_id, move |b, _| changes::unpin(b, id), rows::done) }
+}
+
+/// Keeps disappearing message `id` (`kept` 1) or undoes the user's keep (0) for everyone (E2). Shown at
+/// once; it goes while the connection is up, and a refusal comes as an `engineRefused` event ("keep" or
+/// "unkeep"). Answers `{"done": …}`; `false`: it can't be (`keeps::may`): no timer or ended, kept
+/// already, someone else's message, or past WhatsApp's time for an Unkeep.
+///
+/// SAFETY: see `engine` in `mod.rs`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_keep(engine: *mut c_void, id: i64, kept: c_int, request_id: u64) -> c_int {
+    let kept = match kept {
+        0 => false,
+        1 => true,
+        _ => return WA_ERR_INVALID_ARGUMENT,
+    };
+    unsafe { change("pe_keep", engine, id, request_id, move |b, windows| keeps::keep(b, id, kept, windows.unkeep_ms), rows::done) }
 }
 
 /// Mutes chat `chat` until `until_ms` (Unix ms; -1: always) or unmutes it (0), on this PC (E1). It

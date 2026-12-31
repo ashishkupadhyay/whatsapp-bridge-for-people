@@ -352,6 +352,50 @@ fn keep_hd_copy(b: &mut Batch, msg_id: i64, chat: i64, media_type: i64, hd: &HdC
     Ok(())
 }
 
+/// Whether photo or video `msg_id` can still take an HD copy made after its message went on its way
+/// (31 Dec: a video's message waited for both its copies, minutes for a long one). It is the
+/// user's own, still there, not cancelled, refused or "Not sent", past `PREPARING`, and has none yet. Its chat, its
+/// kind, and its file's extension in the media folder, when it can.
+pub(crate) fn wants_hd(c: &mut SqliteConnection, msg_id: i64) -> Result<Option<(i64, i64, String)>, StoreError> {
+    let found: Option<(i64, i64, String)> = row!(
+        c,
+        (BigInt, BigInt, Text),
+        "SELECT m.chat_id, m.kind, f.local_path FROM message AS m JOIN media AS f ON f.msg_id = m.msg_id
+         WHERE m.msg_id = ? AND m.sender_key = 0 AND m.deleted_for_me = 0 AND m.revoked = 0 AND m.send_error IS NULL AND m.kind IN (?, ?)
+           AND f.local_path IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM upload AS u WHERE u.msg_id = m.msg_id AND (u.copy = 1 OR u.stopped <> 0 OR u.enc_len = ?))
+           AND (m.ack > 0 OR EXISTS (SELECT 1 FROM upload AS u WHERE u.msg_id = m.msg_id AND u.copy = 0))",
+        msg_id,
+        IMAGE,
+        VIDEO,
+        PREPARING,
+    )?;
+    Ok(found.map(|(chat, kind, local)| (chat, kind, local.rsplit('.').next().unwrap_or_default().to_owned())))
+}
+
+/// The HD copy of photo or video `msg_id`, made after its message went on its way (`wants_hd`): kept as
+/// one made with the message is (`keep_hd_copy`), so it goes after the message's ack, or as soon as it is
+/// uploaded when the ack came already. Receivers link it to the message by its ID, as the phone's.
+/// `false`: the message can't take it any more (deleted, revoked, cancelled, or it has one): the caller
+/// deletes the files.
+pub(crate) fn ready_hd(
+    b: &mut Batch,
+    msg_id: i64,
+    hd: &HdCopy,
+    name_file: impl FnOnce(&str) -> std::io::Result<()>,
+) -> Result<bool, StoreError> {
+    let Some((chat, kind, extension)) = wants_hd(b.c, msg_id)? else { return Ok(false) };
+    let name = hd_name(msg_id, &extension);
+    if let Err(error) = name_file(&name) {
+        return Err(StoreError::File(error.kind()));
+    }
+    let media_type = if kind == IMAGE { 0 } else { 1 };
+    keep_hd_copy(b, msg_id, chat, media_type, hd, &name)?;
+    b.touch(chat);
+    b.count("hd_copies_after_their_message");
+    Ok(true)
+}
+
 /// Photos and videos whose preparing a quit cut off (`PREPARING` at a start): the app's copies are
 /// gone and nothing of them was kept, so they leave their chats as "Delete" would take them. Counted
 /// in the log.

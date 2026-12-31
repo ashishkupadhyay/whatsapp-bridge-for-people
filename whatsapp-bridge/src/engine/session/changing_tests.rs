@@ -26,6 +26,7 @@ impl Changer for Library {
             Outgoing::React(emoji) => (format!("react {emoji}"), false),
             Outgoing::Star(starred) => (format!("star {starred}"), true),
             Outgoing::DeleteForMe { .. } => ("delete for me".into(), true),
+            Outgoing::Keep { kept, at_ms } => (format!("keep {kept} at {at_ms}"), false),
             _ => ("other".into(), false),
         };
         let mut written = self.written.lock().expect("written");
@@ -172,4 +173,39 @@ async fn waiting_changes_go_oldest_first_one_at_a_time_per_message() {
         .expect("ends");
     assert_eq!(library.writes(), [to("react \u{1F44D}", "B1"), to("react \u{1F44D}", "B2"), to("star true", "B1")]);
     assert_eq!(one(&ingest, "SELECT count(*) FROM outbox").await, 0, "nothing left");
+}
+/// A keep made offline (E2) goes once connected with the time the user made it, not the time it goes,
+/// and its ack ends it.
+#[tokio::test]
+async fn a_keep_made_offline_goes_with_the_users_own_time() {
+    let (_folder, ingest) = start("changing-keep").await;
+    play(&ingest, &[message(BEN, BEN, "B1", 10, text("hi"))]).await;
+    let b1 = one(&ingest, "SELECT msg_id FROM message WHERE wa_id = 'B1'").await;
+    ingest
+        .write(move |b| {
+            let ends = b.now_ms + 3_600_000;
+            crate::engine::store::sql::sql!(b.c, "UPDATE message SET expires_ms = ? WHERE msg_id = ?", ends, b1)?;
+            crate::engine::keeps::keep(b, b1, true, 30 * 86_400_000)
+        })
+        .await
+        .expect("stored");
+    let at = one(&ingest, "SELECT kept_ts_ms FROM message WHERE wa_id = 'B1'").await;
+    let library = Library::default();
+    let (status, connected) = watch::channel(Status::START);
+    let (stop, stopping) = watch::channel(false);
+    let steps = async {
+        sleep(Duration::from_millis(300)).await;
+        assert!(library.writes().is_empty(), "offline: nothing goes");
+        status.send_replace(up());
+        timeout(Duration::from_secs(10), library.wait_for(1)).await.expect("written once connected");
+        ack(&ingest, "3EB0SENT1").await;
+        sleep(Duration::from_millis(300)).await;
+        stop.send_replace(true);
+    };
+    timeout(Duration::from_secs(30), async { tokio::join!(keep_changing(&ingest, &library, connected, stopping), steps) })
+        .await
+        .expect("ends");
+    assert_eq!(library.writes(), [(format!("keep true at {at}"), "B1".to_owned())]);
+    assert_eq!(one(&ingest, "SELECT count(*) FROM outbox").await, 0, "done with its ack");
+    assert_eq!(one(&ingest, "SELECT kept FROM message WHERE wa_id = 'B1'").await, 1);
 }

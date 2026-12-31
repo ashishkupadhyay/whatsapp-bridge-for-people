@@ -293,9 +293,12 @@ fn fill(b: &mut Batch, stored: Stored, arrival: &Arrival, body: &Body, ts_source
 /// Where a message of the user's keeps another ID that is answered for it (`keep_id`).
 pub(crate) const EDIT_ID: &str = "$.edit_id";
 pub(crate) const HD_ID: &str = "$.hd_id";
+/// The ID the user's newest Keep or Unkeep of a message went as (E2), anyone's message: its receipts
+/// change nothing (`receipts::received`).
+pub(crate) const KEEP_ID: &str = "$.keep_id";
 
-/// Another ID of message `msg`: the one the user's newest edit of it went as (`EDIT_ID`), or its HD
-/// copy's (`HD_ID`, anyone's). Whoever reads the message after the edit answers the edit's ID, not the
+/// Another ID of message `msg`: the one the user's newest edit of it went as (`EDIT_ID`), its HD
+/// copy's (`HD_ID`, anyone's), or the user's newest keep's (`KEEP_ID`). Whoever reads the message after the edit answers the edit's ID, not the
 /// message's (d9 retest: an edited message stayed grey here and was blue on the phone), and an HD
 /// copy's receipts name the copy (d13: they left empty hidden rows), so `receipts::received` takes it
 /// as the message's; a delete, edit or reaction of the copy is the message's (`find_or_add`). Only

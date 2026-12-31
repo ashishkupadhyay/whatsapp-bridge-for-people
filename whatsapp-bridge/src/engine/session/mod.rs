@@ -44,6 +44,11 @@ mod inspect_d13;
 mod inspect_e1;
 #[cfg(test)]
 mod inspect_d15;
+#[cfg(test)]
+mod inspect_e2;
+pub(crate) mod location;
+#[cfg(test)]
+mod location_tests;
 mod members;
 #[cfg(test)]
 mod members_tests;
@@ -214,7 +219,7 @@ impl Session {
             .with_transport_factory(network.sockets)
             .with_http_client(network.http)
             .with_device_props(device_props())
-            .with_watched_ab_props([DEFAULT_MEDIA_LIMIT_MB, DEFAULT_VIDEO_LIMIT_MB, DEFAULT_AUDIO_LIMIT_MB, changing::WATCHED[0], changing::WATCHED[1]])
+            .with_watched_ab_props([DEFAULT_MEDIA_LIMIT_MB, DEFAULT_VIDEO_LIMIT_MB, DEFAULT_AUDIO_LIMIT_MB, changing::WATCHED[0], changing::WATCHED[1], changing::WATCHED[2]])
             // A PC that is on doesn't mean that the user is there. The app will say when they are
             // (SEC-PRIV-02); on its own the library would show them as online all the time.
             .with_presence_policy(PresencePolicy::Manual)
@@ -401,6 +406,19 @@ impl Session {
             media.remember(&request.folder);
             let limits = crate::media_limits(Some(&client)).await;
             uploading::fill(&ingest, id, hd_wa_id, request, &outgoing, limits).await
+        }
+    }
+
+    /// The HD copy of photo or video `id`, made after its message went on its way (31 Dec): copied,
+    /// encrypted and kept, then uploaded and sent after the message's ack (`uploading::fill_hd`).
+    /// `false`: the message can't take it any more.
+    pub(crate) fn hd_ready(&self, id: i64, hd: uploading::HdRequest, folder: std::path::PathBuf) -> impl Future<Output = Result<bool, uploading::NotStored>> + Send + 'static {
+        let (ingest, client, media, outgoing) = (self.ingest.clone(), self.bot.client(), self.media.clone(), self.outgoing.clone());
+        let hd_wa_id = client.generate_message_id();
+        async move {
+            media.remember(&folder);
+            let limits = crate::media_limits(Some(&client)).await;
+            uploading::fill_hd(&ingest, id, hd_wa_id, hd, &folder, &outgoing, limits).await
         }
     }
 

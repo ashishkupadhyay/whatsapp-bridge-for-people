@@ -51,8 +51,9 @@ pub(crate) fn received(
     ts_ms: i64,
 ) -> Result<(), StoreError> {
     // An ID that isn't stored may be an edit's or an HD copy's, which count for their message
-    // (`messages::keep_id`), or a delete's (`messages::revoke`), which shows no ticks. Looked for only
-    // then; else a row waits for the message, as before. Before E1 the last two left empty hidden rows.
+    // (`messages::keep_id`), or a delete's (`messages::revoke`) or a keep's (E2), which show no ticks.
+    // Looked for only then; else a row waits for the message, as before. Before E1 the HD copy's and
+    // the delete's left empty hidden rows.
     let message = match super::messages::stored_row(b, chat, ME, wa_id)? {
         Some(message) => message,
         None => match row!(
@@ -75,6 +76,11 @@ pub(crate) fn received(
             Some((message, false)) => {
                 b.count("receipts_for_an_edit_or_hd_copy");
                 message
+            }
+            // The user's keep of a message (E2): its message, anyone's, shows nothing of it.
+            None if crate::engine::keeps::is_a_keeps_id(b, chat, wa_id)? => {
+                b.count("receipts_for_a_keep");
+                return Ok(());
             }
             None => match row_for(b, chat, ME, wa_id)? {
                 Some(message) => message,

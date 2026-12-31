@@ -53,7 +53,9 @@ mod members;
 // `pe_frequent_chats` (fix 5). 17: a photo's or video's bubble before its copies (d9 retest):
 // `pe_start_media` and `pe_media_ready`; a whole grid's reaction, `pe_react_album`; message info's `hd`.
 // 18: chat changes from the PC (E1): `pe_mute`, and `engineRefused`'s "mute" and "unmute" with message 0.
-pub const PE_ABI_VERSION: u32 = 18;
+// 19: Keep and Unkeep on a disappearing message (E2): `pe_keep`, and `engineRefused`'s "keep" and "unkeep".
+// 20: an HD copy made after its message went on its way (31 Dec): `pe_hd_ready`.
+pub const PE_ABI_VERSION: u32 = 20;
 
 /// Chats or messages one page may ask for.
 const MAX_PAGE: c_int = 500;

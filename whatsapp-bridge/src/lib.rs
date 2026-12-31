@@ -463,6 +463,9 @@ pub const WA_ERR_NETWORK: c_int = 14;
 pub const WA_ERR_KEY_LOST: c_int = 15;
 /// A newer People made the new core's store (ABI 11).
 pub const WA_ERR_TOO_NEW: c_int = 16;
+/// A photo or video that goes as it is whose structure can't be read safely, so where it was taken
+/// can't be taken out (ABI 20, 31 Dec): the app sends a copy of it instead.
+pub const WA_ERR_UNCLEAN: c_int = 17;
 
 /// Largest string the bridge accepts from C# (SEC-FFI-06). WhatsApp caps a
 /// text message at 65,536 characters, so 1 MiB leaves ample room.

@@ -1,5 +1,5 @@
 //! Changes the user makes to a message on this PC (plan-09 stage D2b): reactions, edits, deletes,
-//! stars and pins. Each shows at once and waits in the outbox, in one transaction with what it
+//! stars and pins; and Keep and Unkeep on a disappearing message (E2, `keeps.rs`). Each shows at once and waits in the outbox, in one transaction with what it
 //! shows, like a text (REL-SEND-01), with what was there before, so that a refusal puts that back
 //! (REL-SEND-05). `session::changing` takes them to WhatsApp; this file says what is due and what
 //! became of a try.
@@ -32,10 +32,15 @@ pub(crate) enum Kind {
     Star = 8,
     Pin = 9,
     Unpin = 10,
+    /// "Keep" on a disappearing message (E2, `keeps.rs`). 11 to 14 are files, albums, HD copies and chat
+    /// changes; 15 is free here but a refusal kind of `chat_changes` (unmute), so the keeps start at 16.
+    Keep = 16,
+    Unkeep = 17,
 }
 
 impl Kind {
-    const ALL: [Kind; 7] = [Kind::React, Kind::Edit, Kind::Revoke, Kind::DeleteForMe, Kind::Star, Kind::Pin, Kind::Unpin];
+    const ALL: [Kind; 9] =
+        [Kind::React, Kind::Edit, Kind::Revoke, Kind::DeleteForMe, Kind::Star, Kind::Pin, Kind::Unpin, Kind::Keep, Kind::Unkeep];
 
     pub(crate) fn of(kind: i64) -> Option<Kind> {
         Self::ALL.into_iter().find(|one| *one as i64 == kind)
@@ -51,13 +56,17 @@ impl Kind {
             Kind::Star => "star",
             Kind::Pin => "pin",
             Kind::Unpin => "unpin",
+            Kind::Keep => "keep",
+            Kind::Unkeep => "unkeep",
         }
     }
 }
 
-/// The lowest and highest change kinds, for SQL.
+/// The lowest change kind: `pending_sql` counts its bits from it.
 pub(crate) const FIRST: i64 = Kind::React as i64;
-pub(crate) const LAST: i64 = Kind::Unpin as i64;
+/// Every change kind, for SQL (`kind IN KINDS`): they aren't one range since E2. A test checks it
+/// against `Kind::ALL`.
+pub(crate) const KINDS: &str = "(4, 5, 6, 7, 8, 9, 10, 16, 17)";
 /// `outbox.state`, as for texts.
 const WAITING: i64 = 0;
 const WRITTEN: i64 = 1;
@@ -91,9 +100,9 @@ const KIND_TEXT: i64 = 1;
 const NOTICE: i64 = 16;
 
 /// What the message is, as a change needs it.
-struct Target {
-    chat: i64,
-    sender: i64,
+pub(crate) struct Target {
+    pub(crate) chat: i64,
+    pub(crate) sender: i64,
     wa_id: String,
     kind: i64,
     ack: i64,
@@ -134,7 +143,7 @@ fn target(c: &mut SqliteConnection, msg: i64) -> Result<Option<Target>, StoreErr
 }
 
 /// A message something can be done to: one that is there, not deleted, and not a notice.
-fn changeable(c: &mut SqliteConnection, msg: i64) -> Result<Option<Target>, StoreError> {
+pub(crate) fn changeable(c: &mut SqliteConnection, msg: i64) -> Result<Option<Target>, StoreError> {
     Ok(target(c, msg)?.filter(|t| !t.deleted && t.kind != MISSING && t.kind != NOTICE && !t.failed))
 }
 
@@ -152,7 +161,7 @@ pub(crate) fn can_pin(c: &mut SqliteConnection, chat: i64) -> Result<bool, Store
 
 /// Puts a change in the outbox, at the end of its chat's queue. `wa_id` stays unique: "change:" and
 /// the row's own number.
-fn queue(b: &mut Batch, t: &Target, msg: i64, kind: Kind, payload: &Value, after_ms: i64) -> Result<i64, StoreError> {
+pub(crate) fn queue(b: &mut Batch, t: &Target, msg: i64, kind: Kind, payload: &Value, after_ms: i64) -> Result<i64, StoreError> {
     let next: i64 = row!(b.c, BigInt, "SELECT coalesce(max(outbox_id), 0) + 1 FROM outbox")?.unwrap_or(1);
     let payload = payload.to_string();
     sql!(
@@ -173,7 +182,7 @@ fn queue(b: &mut Batch, t: &Target, msg: i64, kind: Kind, payload: &Value, after
 }
 
 /// The message shows something new: the app reads it again.
-fn changed(b: &mut Batch, chat: i64, msg: i64) -> Result<(), StoreError> {
+pub(crate) fn changed(b: &mut Batch, chat: i64, msg: i64) -> Result<(), StoreError> {
     sql!(b.c, "UPDATE message SET rev = ? WHERE msg_id = ?", b.rev, msg)?;
     b.touch(chat);
     Ok(())
@@ -181,7 +190,7 @@ fn changed(b: &mut Batch, chat: i64, msg: i64) -> Result<(), StoreError> {
 
 /// A change of `kind` to `msg` that hasn't gone yet: a newer one of the same kind takes its place,
 /// keeping what was there before both.
-fn waiting(b: &mut Batch, msg: i64, kind: Kind) -> Result<Option<(i64, Value)>, StoreError> {
+pub(crate) fn waiting(b: &mut Batch, msg: i64, kind: Kind) -> Result<Option<(i64, Value)>, StoreError> {
     let found: Option<(i64, Vec<u8>)> = row!(
         b.c,
         (BigInt, Binary),
@@ -193,7 +202,7 @@ fn waiting(b: &mut Batch, msg: i64, kind: Kind) -> Result<Option<(i64, Value)>, 
     Ok(found.map(|(id, payload)| (id, serde_json::from_slice(&payload).unwrap_or(Value::Null))))
 }
 
-fn set_payload(b: &mut Batch, outbox_id: i64, payload: &Value) -> Result<(), StoreError> {
+pub(crate) fn set_payload(b: &mut Batch, outbox_id: i64, payload: &Value) -> Result<(), StoreError> {
     let payload = payload.to_string();
     sql!(b.c, "UPDATE outbox SET payload = ? WHERE outbox_id = ?", Some(payload.as_bytes()), outbox_id)?;
     Ok(())
@@ -528,11 +537,11 @@ pub(crate) fn due(c: &mut SqliteConnection, now_ms: i64) -> Result<Vec<Due>, Sto
              LEFT JOIN person AS s ON s.person_id = m.sender_key
              LEFT JOIN (SELECT msg_id, json_extract(details, '$.revoke_id') AS revoke_id, json_extract(details, '$.revoke_by') AS revoke_by
                         FROM message WHERE revoked = 1 AND json_valid(details)) AS r ON r.msg_id = m.msg_id AND o.kind = {} AND r.revoke_id IS NOT NULL
-             WHERE o.kind BETWEEN ? AND ?
+             WHERE o.kind IN {KINDS}
              ORDER BY o.outbox_id",
             Kind::DeleteForMe as i64
         ),
-        &[FIRST.into(), LAST.into()],
+        &[],
     )?;
     let mut waiting_messages = Vec::new();
     let mut due = Vec::new();
@@ -579,15 +588,19 @@ pub(crate) fn due(c: &mut SqliteConnection, now_ms: i64) -> Result<Vec<Due>, Sto
 
 /// Changes to a message that will never go (the user's own message ended "Not sent"), or that is
 /// gone: they are put back and said, as a refusal is.
-const DEAD: &str = "kind BETWEEN ? AND ? AND (msg_id IS NULL OR NOT EXISTS (SELECT 1 FROM message AS m WHERE m.msg_id = outbox.msg_id)
-     OR EXISTS (SELECT 1 FROM message AS m WHERE m.msg_id = outbox.msg_id AND m.sender_key = 0 AND m.ack = 0 AND m.send_error IS NOT NULL))";
+fn dead() -> String {
+    format!(
+        "kind IN {KINDS} AND (msg_id IS NULL OR NOT EXISTS (SELECT 1 FROM message AS m WHERE m.msg_id = outbox.msg_id)
+         OR EXISTS (SELECT 1 FROM message AS m WHERE m.msg_id = outbox.msg_id AND m.sender_key = 0 AND m.ack = 0 AND m.send_error IS NOT NULL))"
+    )
+}
 
 pub(crate) fn any_dead(c: &mut SqliteConnection) -> Result<bool, StoreError> {
-    Ok(row!(c, BigInt, &format!("SELECT count(*) FROM outbox WHERE {DEAD}"), FIRST, LAST)?.unwrap_or(0) > 0)
+    Ok(row!(c, BigInt, &format!("SELECT count(*) FROM outbox WHERE {}", dead()))?.unwrap_or(0) > 0)
 }
 
 pub(crate) fn drop_dead(b: &mut Batch) -> Result<(), StoreError> {
-    let dead = rows::<BigInt, i64>(b.c, &format!("SELECT outbox_id FROM outbox WHERE {DEAD}"), &[FIRST.into(), LAST.into()])?;
+    let dead = rows::<BigInt, i64>(b.c, &format!("SELECT outbox_id FROM outbox WHERE {}", dead()), &[])?;
     for outbox_id in dead {
         refused(b, outbox_id, "changes_to_unsent_messages")?;
     }
@@ -652,20 +665,20 @@ pub(crate) fn not_written(b: &mut Batch, outbox_id: i64, connected: bool) -> Res
 
 /// The connection went: what waited for its ack goes again on the next one, uncounted.
 pub(crate) fn connection_lost(b: &mut Batch) -> Result<(), StoreError> {
-    sql!(b.c, "UPDATE outbox SET state = ?, next_attempt_ms = 0 WHERE kind BETWEEN ? AND ? AND state = ?", WAITING, FIRST, LAST, WRITTEN)?;
+    sql!(b.c, &format!("UPDATE outbox SET state = ?, next_attempt_ms = 0 WHERE kind IN {KINDS} AND state = ?"), WAITING, WRITTEN)?;
     Ok(())
 }
 
 /// When the next change is due after `now_ms`, if one waits for a time.
 pub(crate) fn next_due(c: &mut SqliteConnection, now_ms: i64) -> Result<Option<i64>, StoreError> {
-    row!(c, Nullable<BigInt>, "SELECT min(next_attempt_ms) FROM outbox WHERE kind BETWEEN ? AND ? AND next_attempt_ms > ?", FIRST, LAST, now_ms)
+    row!(c, Nullable<BigInt>, &format!("SELECT min(next_attempt_ms) FROM outbox WHERE kind IN {KINDS} AND next_attempt_ms > ?"), now_ms)
         .map(Option::flatten)
 }
 
 /// WhatsApp's ack for an ID that is no message of the user's: a change's, or one whose change isn't
 /// marked as written yet, which is kept for it a while. `error`: its refusal.
 pub(crate) fn server_ack(b: &mut Batch, sent_id: &str, error: Option<i64>, ts_ms: Option<i64>) -> Result<(), StoreError> {
-    let found: Option<i64> = row!(b.c, BigInt, "SELECT outbox_id FROM outbox WHERE sent_id = ? AND kind BETWEEN ? AND ?", sent_id, FIRST, LAST)?;
+    let found: Option<i64> = row!(b.c, BigInt, &format!("SELECT outbox_id FROM outbox WHERE sent_id = ? AND kind IN {KINDS}"), sent_id)?;
     match (found, error) {
         (Some(outbox_id), Some(_)) => refused(b, outbox_id, "changes_refused"),
         (Some(outbox_id), None) => done(b, outbox_id, ts_ms),
@@ -689,10 +702,8 @@ fn take(b: &mut Batch, outbox_id: i64) -> Result<Option<(i64, i64, Kind, Value, 
     let found: Option<(i64, Option<i64>, i64, Vec<u8>, Option<String>)> = row!(
         b.c,
         (BigInt, Nullable<BigInt>, BigInt, Binary, Nullable<Text>),
-        "DELETE FROM outbox WHERE outbox_id = ? AND kind BETWEEN ? AND ? RETURNING chat_id, msg_id, kind, payload, sent_id",
+        &format!("DELETE FROM outbox WHERE outbox_id = ? AND kind IN {KINDS} RETURNING chat_id, msg_id, kind, payload, sent_id"),
         outbox_id,
-        FIRST,
-        LAST,
     )?;
     Ok(found.and_then(|(chat, msg, kind, payload, sent_id)| {
         Some((chat, msg?, Kind::of(kind)?, serde_json::from_slice(&payload).unwrap_or(Value::Null), sent_id))
@@ -709,12 +720,18 @@ fn done(b: &mut Batch, outbox_id: i64, ts_ms: Option<i64>) -> Result<(), StoreEr
                 messages::revoke(b, chat, t.sender, &t.wa_id, at, sent_id.as_deref().map(|id| (id, ME)))?;
             }
             // What else waited for it is moot now.
-            sql!(b.c, "DELETE FROM outbox WHERE msg_id = ? AND kind BETWEEN ? AND ?", msg, FIRST, LAST)?;
+            sql!(b.c, &format!("DELETE FROM outbox WHERE msg_id = ? AND kind IN {KINDS}"), msg)?;
         }
         Kind::DeleteForMe => messages::clear_if_deleted(b, msg)?,
         Kind::Edit => {
             if let Some(sent_id) = sent_id.as_deref() {
                 messages::keep_id(b, msg, messages::EDIT_ID, sent_id)?;
+            }
+        }
+        // A keep's own ID gets receipts too: kept on the message, so they make no hidden row (`receipts`).
+        Kind::Keep | Kind::Unkeep => {
+            if let Some(sent_id) = sent_id.as_deref() {
+                messages::keep_id(b, msg, messages::KEEP_ID, sent_id)?;
             }
         }
         Kind::Pin => {
@@ -786,6 +803,7 @@ fn refused(b: &mut Batch, outbox_id: i64, counter: &'static str) -> Result<(), S
                 }
             }
         }
+        Kind::Keep | Kind::Unkeep => super::keeps::put_back(b, msg, &payload)?,
         Kind::Revoke => {}
     }
     note_refusal(b, chat, msg, kind as i64)?;

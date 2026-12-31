@@ -10,7 +10,7 @@ use crate::engine::sends::{self, Refused};
 use crate::engine::session::uploading::{HdRequest, NotStored, Request};
 use crate::{
     Completion, LockOrRecover, WA_ERR_INVALID_ARGUMENT, WA_ERR_IO, WA_ERR_NO_CLIENT, WA_ERR_NOT_FOUND, WA_ERR_PANIC, WA_ERR_REMOTE,
-    WA_ERR_TOO_LARGE, WA_OK, ffi_guard, owned_str, spawn_request,
+    WA_ERR_TOO_LARGE, WA_ERR_UNCLEAN, WA_OK, ffi_guard, owned_str, spawn_request,
 };
 use base64::Engine as _;
 use serde_json::{Value, json};
@@ -89,7 +89,38 @@ pub(super) fn request_of(options: &str, source: std::path::PathBuf, folder: std:
         }
         None => None,
     };
-    Ok(Request { source, folder, kind, media_type, caption, quoted, file_name, width, height, duration_ms, waveform, thumbnail, album, hd })
+    // A photo or video People itself sends as a document (31 Dec): where it was taken comes out of it.
+    let clean = kind == outgoing::DOCUMENT && options["clean"].as_bool() == Some(true);
+    Ok(Request { source, folder, kind, media_type, caption, quoted, file_name, width, height, duration_ms, waveform, thumbnail, album, hd, clean })
+}
+
+/// Whether the file at `path` (absolute; only read) says where it was taken (31 Dec): `*found` is 1 when
+/// it does, 0 when it doesn't. For the panel's line on a photo or video sent as a document, which goes
+/// as it is unless the user removes it. `WA_ERR_UNCLEAN`: People can't read its structure, so it can't
+/// tell; `WA_ERR_IO`: it can't be opened. Only its headers are read, a few KB, never its picture
+/// (`location`). Blocking and without an engine: the app calls it off its UI thread.
+///
+/// SAFETY: `path` is null or a NUL-terminated string; `found` is null or points to a writable `c_int`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_where_taken(path: *const c_char, found: *mut c_int) -> c_int {
+    ffi_guard("pe_where_taken", WA_ERR_PANIC, || {
+        let Some(path) = (unsafe { owned_str(path) }).map(std::path::PathBuf::from).filter(|path| path.is_absolute()) else {
+            return WA_ERR_INVALID_ARGUMENT;
+        };
+        if found.is_null() {
+            return WA_ERR_INVALID_ARGUMENT;
+        }
+        let Ok(mut file) = std::fs::File::open(&path) else { return WA_ERR_IO };
+        let Ok(len) = file.metadata().map(|meta| meta.len()) else { return WA_ERR_IO };
+        match crate::engine::session::location::patches(&mut file, len) {
+            Ok(patches) => {
+                // SAFETY: checked above; the app's own int.
+                unsafe { *found = c_int::from(!patches.is_empty()) };
+                WA_OK
+            }
+            Err(_) => WA_ERR_UNCLEAN,
+        }
+    })
 }
 
 /// The status a file that wasn't stored answers with.
@@ -99,6 +130,7 @@ fn not_stored(why: NotStored) -> c_int {
         NotStored::Refused(Refused::CantWrite) => WA_ERR_REMOTE,
         NotStored::TooLarge => WA_ERR_TOO_LARGE,
         NotStored::NoFile | NotStored::Io => WA_ERR_IO,
+        NotStored::Unclean => WA_ERR_UNCLEAN,
         NotStored::Store(error) => failed(error),
     }
 }
@@ -263,6 +295,48 @@ pub unsafe extern "C" fn pe_media_ready(
     })
 }
 
+/// The HD copy of photo or video `id`, made after its message went on its way (ABI 20; 31 Dec: a video's
+/// message waited for both its copies), as `{"stored": …}`: `true` it was copied and encrypted and goes
+/// after the message's ack; `false` the message can't take it any more (deleted, cancelled, it has one,
+/// or the copy is over WhatsApp's limit). `path` (absolute; only read) is the copy, `width` and `height`
+/// its sides. The message itself never changes here. `WA_ERR_IO`: the copy can't be read or written.
+///
+/// SAFETY: see `engine` in `mod.rs`; `path` and `folder` are null or NUL-terminated strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_hd_ready(
+    engine: *mut c_void,
+    id: i64,
+    path: *const c_char,
+    folder: *const c_char,
+    width: i64,
+    height: i64,
+    request_id: u64,
+) -> c_int {
+    ffi_guard("pe_hd_ready", WA_ERR_PANIC, || {
+        let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
+        if id <= 0 || !(1..=MAX_SIDE).contains(&width) || !(1..=MAX_SIDE).contains(&height) {
+            return WA_ERR_INVALID_ARGUMENT;
+        }
+        // SAFETY: the caller's promise above.
+        let (Some(source), Some(folder)) = (unsafe { folder_path(path) }, unsafe { folder_path(folder) }) else { return WA_ERR_INVALID_ARGUMENT };
+        let filling = match engine.slot.lock_or_recover().running() {
+            Some(running) => running.session.hd_ready(id, HdRequest { source, width, height }, folder),
+            None => return WA_ERR_NO_CLIENT,
+        };
+        let completion = match Completion::try_new(request_id) {
+            Ok(completion) => completion,
+            Err(status) => return status,
+        };
+        spawn_request(&engine.runtime, completion, async move {
+            match filling.await {
+                Ok(stored) => Ok(json!({ "stored": stored }).to_string()),
+                Err(why) => Err(not_stored(why)),
+            }
+        });
+        WA_OK
+    })
+}
+
 /// A new album in `chat` of `images` photos and `videos` videos, two or more and at most 30, as
 /// `{"album": …}`: the ID each of its files gives `pe_send_media`. Its header goes before them.
 ///
@@ -396,6 +470,7 @@ mod tests {
             assert_eq!(pe_media_limits(null, 1), WA_ERR_NO_CLIENT);
             assert_eq!(pe_start_media(null, 1, path.as_ptr(), folder.as_ptr(), options.as_ptr(), std::ptr::null(), 0, 1), WA_ERR_NO_CLIENT);
             assert_eq!(pe_media_ready(null, 1, path.as_ptr(), folder.as_ptr(), options.as_ptr(), std::ptr::null(), 0, 1), WA_ERR_NO_CLIENT);
+            assert_eq!(pe_hd_ready(null, 1, path.as_ptr(), folder.as_ptr(), 1280, 720, 1), WA_ERR_NO_CLIENT);
         }
         let engine = pe_create();
         assert!(!engine.is_null());
@@ -413,6 +488,9 @@ mod tests {
             assert_eq!(pe_start_media(engine, 0, path.as_ptr(), folder.as_ptr(), options.as_ptr(), std::ptr::null(), 0, 1), WA_ERR_INVALID_ARGUMENT);
             assert_eq!(pe_media_ready(engine, 0, path.as_ptr(), folder.as_ptr(), options.as_ptr(), std::ptr::null(), 0, 1), WA_ERR_INVALID_ARGUMENT);
             assert_eq!(pe_media_ready(engine, 1, relative.as_ptr(), folder.as_ptr(), options.as_ptr(), std::ptr::null(), 0, 1), WA_ERR_INVALID_ARGUMENT);
+            assert_eq!(pe_hd_ready(engine, 0, path.as_ptr(), folder.as_ptr(), 1280, 720, 1), WA_ERR_INVALID_ARGUMENT);
+            assert_eq!(pe_hd_ready(engine, 1, relative.as_ptr(), folder.as_ptr(), 1280, 720, 1), WA_ERR_INVALID_ARGUMENT, "a path that isn't absolute");
+            assert_eq!(pe_hd_ready(engine, 1, path.as_ptr(), folder.as_ptr(), 0, 720, 1), WA_ERR_INVALID_ARGUMENT, "without its sides");
             // Not started yet.
             assert_eq!(pe_send_media(engine, 1, path.as_ptr(), folder.as_ptr(), options.as_ptr(), std::ptr::null(), 0, 1), WA_ERR_NO_CLIENT);
             assert_eq!(pe_new_album(engine, 1, 2, 2, 1), WA_ERR_NO_CLIENT);
@@ -420,7 +498,41 @@ mod tests {
             assert_eq!(pe_media_limits(engine, 1), WA_ERR_NO_CLIENT);
             assert_eq!(pe_start_media(engine, 1, path.as_ptr(), folder.as_ptr(), options.as_ptr(), std::ptr::null(), 0, 1), WA_ERR_NO_CLIENT);
             assert_eq!(pe_media_ready(engine, 1, path.as_ptr(), folder.as_ptr(), options.as_ptr(), std::ptr::null(), 0, 1), WA_ERR_NO_CLIENT);
+            assert_eq!(pe_hd_ready(engine, 1, path.as_ptr(), folder.as_ptr(), 1280, 720, 1), WA_ERR_NO_CLIENT);
             pe_destroy(engine);
         }
+    }
+
+    #[test]
+    fn where_a_file_was_taken_is_asked_without_an_engine() {
+        let folder = crate::engine::testing::Folder::new("ffi-where-taken");
+        let ask = |path: &std::path::Path| {
+            let path = CString::new(path.to_string_lossy().as_bytes()).expect("path");
+            let mut found = -1;
+            // SAFETY: a NUL-terminated string and an int of this test's.
+            let status = unsafe { pe_where_taken(path.as_ptr(), &mut found) };
+            (status, found)
+        };
+        let plain = folder.0.join("made-up.jpg");
+        std::fs::write(&plain, [0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02, 0x11, 0x11, 0xFF, 0xD9]).expect("plain");
+        assert_eq!(ask(&plain), (WA_OK, 0), "a photo that says nothing of where it was taken");
+        let text = folder.0.join("made-up.txt");
+        std::fs::write(&text, b"made-up text").expect("text");
+        assert_eq!(ask(&text).0, WA_ERR_UNCLEAN, "People can't tell");
+        assert_eq!(ask(&folder.0.join("gone.jpg")).0, WA_ERR_IO);
+        assert_eq!(ask(std::path::Path::new(r"made\up.jpg")).0, WA_ERR_INVALID_ARGUMENT, "a path that isn't absolute");
+        // SAFETY: null pointers, which it refuses.
+        unsafe {
+            let path = CString::new(plain.to_string_lossy().as_bytes()).expect("path");
+            assert_eq!(pe_where_taken(std::ptr::null(), &mut 0), WA_ERR_INVALID_ARGUMENT);
+            assert_eq!(pe_where_taken(path.as_ptr(), std::ptr::null_mut()), WA_ERR_INVALID_ARGUMENT);
+        }
+    }
+
+    #[test]
+    fn a_turned_document_asks_to_be_cleaned_and_a_chosen_one_doesnt() {
+        assert!(checked(r#"{"kind":"document","clean":true}"#).expect("turned").clean, "People turned a photo or video into a document");
+        assert!(!checked(r#"{"kind":"document"}"#).expect("chosen").clean, "the user chose a document: it goes byte for byte");
+        assert!(!checked(r#"{"kind":"image","clean":true}"#).expect("a photo").clean, "a photo is always cleaned, without the flag");
     }
 }

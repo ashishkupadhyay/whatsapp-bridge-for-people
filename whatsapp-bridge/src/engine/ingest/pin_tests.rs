@@ -97,3 +97,30 @@ async fn a_newer_group_notice_is_the_line_with_its_date_and_the_place_stays_by_t
     let after = "SELECT m.wa_id = 'G2' FROM chat AS c JOIN message AS m ON m.msg_id = c.last_msg_id WHERE c.jid IS NOT NULL";
     assert_eq!(one(&ingest, after).await, 1);
 }
+
+/// 31 Dec, from the tester's phone: the user let only admins add members, on the phone, while the group
+/// was open here after their own message. The phone's list had "You changed this group's settings to
+/// allow only admins to add others to this group." with its time; People's kept the message. Each
+/// setting is the line.
+#[tokio::test]
+async fn the_users_own_change_of_a_group_setting_is_the_line_over_their_message() {
+    use super::tests::group_change_by;
+    use whatsapp_rust::wacore::stanza::groups::GroupNotificationAction as Change;
+    let (_folder, ingest) = start("settings line").await;
+    play(&ingest, &[message(GROUP, ME_PN, "G1", 10, text("mine"))]).await;
+    let newest_notice = "SELECT c.last_msg_id = (SELECT max(m.msg_id) FROM message AS m WHERE m.kind = 16) FROM chat AS c WHERE c.jid IS NOT NULL";
+    let settings = [
+        Change::MemberAddMode { mode: "admin_add".into() },
+        Change::MembershipApprovalMode { enabled: true },
+        Change::Announce,
+        Change::NotAnnounce,
+        Change::Locked { threshold: None },
+        Change::Unlocked,
+    ];
+    for (at, change) in (20..).zip(settings) {
+        let kind = change.tag_name().to_owned();
+        play(&ingest, &[group_change_by(&format!("N{at}"), ME_PN, change, at)]).await;
+        assert_eq!(one(&ingest, newest_notice).await, 1, "{kind} is the line");
+    }
+    assert_eq!(one(&ingest, "SELECT last_ts_ms FROM chat WHERE jid IS NOT NULL").await, 10_000, "the place stays by the message");
+}

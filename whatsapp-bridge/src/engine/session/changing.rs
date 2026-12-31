@@ -5,6 +5,7 @@
 //!
 //! Also WhatsApp's own time for edits (`Limits`): the Edit item shows for as long as its setting says,
 //! and the core takes an edit within its window; no number is guessed (the coordinator's note of 26 Dec).
+//! The same for how long a keep can be undone (E2).
 
 use super::Session;
 use super::retrying::{self, Attempt, Queue, connected};
@@ -34,6 +35,8 @@ pub(super) enum Outgoing<'a> {
     Star(bool),
     Pin { duration_s: u32 },
     Unpin,
+    /// Keep (`kept`) or Unkeep, with the time the user made it (`keeps.rs`).
+    Keep { kept: bool, at_ms: i64 },
 }
 
 /// The message a change is to.
@@ -126,6 +129,19 @@ impl Changer for Client {
                     self.pin_message(chat, target.key(), duration).await.map(|sent| Some(sent.message_id)).map_err(drop)
                 }
                 Outgoing::Unpin => self.unpin_message(chat, target.key()).await.map(|sent| Some(sent.message_id)).map_err(drop),
+                // Built as the library's `keep_message` builds it, but with the user's own time rather than
+                // the time it goes, as a mute is (E1): a keep that waited offline loses to a newer one.
+                Outgoing::Keep { kept, at_ms } => {
+                    let keep = wa::Message {
+                        keep_in_chat_message: whatsapp_rust::buffa::MessageField::some(wa::message::KeepInChatMessage {
+                            key: whatsapp_rust::buffa::MessageField::some(target.key()),
+                            keep_type: Some(if *kept { wa::KeepType::KEEP_FOR_ALL } else { wa::KeepType::UNDO_KEEP_FOR_ALL }),
+                            timestamp_ms: Some(*at_ms),
+                        }),
+                        ..Default::default()
+                    };
+                    self.send_message(chat, keep).await.map(|sent| Some(sent.message_id)).map_err(drop)
+                }
             }
         };
         match timeout(WRITE_TIMEOUT, sent).await {
@@ -175,6 +191,7 @@ async fn change_one(ingest: &Ingest, changer: &impl Changer, status: &watch::Rec
         Kind::Star => Outgoing::Star(payload["starred"].as_bool().unwrap_or(false)),
         Kind::Pin => Outgoing::Pin { duration_s: u32::try_from(payload["durationS"].as_i64().unwrap_or(changes::DEFAULT_PIN_S)).unwrap_or(604_800) },
         Kind::Unpin => Outgoing::Unpin,
+        Kind::Keep | Kind::Unkeep => Outgoing::Keep { kept: change.kind == Kind::Keep, at_ms: payload["atMs"].as_i64().unwrap_or(now) },
     };
     let wrote = changer.write_change(&target, &outgoing).await;
     let up = connected(status);
@@ -199,10 +216,12 @@ fn change_log(kind: Kind, line: &str) {
 }
 
 /// WhatsApp's own times for edits, from its settings for this account (the library's defaults until
-/// they come): how long the Edit item shows, and how long an edit is taken.
+/// they come): how long the Edit item shows, and how long an edit is taken; and how long after a keep
+/// its sender may undo it (E2: 30 days by default).
 pub(crate) struct Limits {
     edit_menu_s: AtomicI64,
     edit_window_s: AtomicI64,
+    unkeep_window_s: AtomicI64,
 }
 
 impl Default for Limits {
@@ -210,14 +229,17 @@ impl Default for Limits {
         Self {
             edit_menu_s: AtomicI64::new(prop_default(MESSAGE_EDIT_CLIENT_ENTRY_POINT_LIMIT_SECONDS)),
             edit_window_s: AtomicI64::new(prop_default(MESSAGE_EDIT_WINDOW_DURATION_SECONDS)),
+            unkeep_window_s: AtomicI64::new(prop_default(KEEP_IN_CHAT_UNDO_DURATION_LIMIT)),
         }
     }
 }
 
-use whatsapp_rust::wacore::iq::abprops::web::{MESSAGE_EDIT_CLIENT_ENTRY_POINT_LIMIT_SECONDS, MESSAGE_EDIT_WINDOW_DURATION_SECONDS};
+use whatsapp_rust::wacore::iq::abprops::web::{
+    KEEP_IN_CHAT_UNDO_DURATION_LIMIT, MESSAGE_EDIT_CLIENT_ENTRY_POINT_LIMIT_SECONDS, MESSAGE_EDIT_WINDOW_DURATION_SECONDS,
+};
 /// The settings the session watches for these (`Session::start`).
-pub(super) const WATCHED: [whatsapp_rust::wacore::iq::abprops::AbProp; 2] =
-    [MESSAGE_EDIT_CLIENT_ENTRY_POINT_LIMIT_SECONDS, MESSAGE_EDIT_WINDOW_DURATION_SECONDS];
+pub(super) const WATCHED: [whatsapp_rust::wacore::iq::abprops::AbProp; 3] =
+    [MESSAGE_EDIT_CLIENT_ENTRY_POINT_LIMIT_SECONDS, MESSAGE_EDIT_WINDOW_DURATION_SECONDS, KEEP_IN_CHAT_UNDO_DURATION_LIMIT];
 
 fn prop_default(prop: whatsapp_rust::wacore::iq::abprops::AbProp) -> i64 {
     match prop.default {
@@ -235,6 +257,10 @@ impl Limits {
         self.edit_window_s.load(Ordering::Relaxed).saturating_mul(1000)
     }
 
+    pub(crate) fn unkeep_window_ms(&self) -> i64 {
+        self.unkeep_window_s.load(Ordering::Relaxed).saturating_mul(1000)
+    }
+
     /// Reads them again on every connect, until `stop`.
     pub(super) async fn keep_fresh(&self, client: &Client, mut status: watch::Receiver<Status>, stop: watch::Receiver<bool>) {
         loop {
@@ -249,6 +275,9 @@ impl Limits {
             }
             if let Some(value) = client.ab_prop_int(MESSAGE_EDIT_WINDOW_DURATION_SECONDS).await.filter(|&s| s > 0) {
                 self.edit_window_s.store(value, Ordering::Relaxed);
+            }
+            if let Some(value) = client.ab_prop_int(KEEP_IN_CHAT_UNDO_DURATION_LIMIT).await.filter(|&s| s > 0) {
+                self.unkeep_window_s.store(value, Ordering::Relaxed);
             }
             tokio::select! {
                 down = status.wait_for(|status| status.phase != Phase::Connected) => if down.is_err() { return },

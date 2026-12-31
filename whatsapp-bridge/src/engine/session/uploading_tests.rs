@@ -3,7 +3,7 @@
 //! upload. Made-up bytes only (SEC-REL-03).
 
 use super::status::{Phase, Status};
-use super::uploading::{Done, Request, Uploader, keep_uploading, part_of, prepare, store_file};
+use super::uploading::{Clean, Done, Request, Uploader, keep_uploading, part_of, prepare, store_file};
 use crate::engine::ingest::Ingest;
 use crate::engine::ingest::tests::{BEN, message, one, play, start, text};
 use crate::engine::media::Downloads;
@@ -72,12 +72,21 @@ fn up() -> Status {
     Status { phase: Phase::Connected, catching_up: 0 }
 }
 
-/// A made-up file of `len` bytes in `folder`.
+/// A made-up file of `len` bytes in `folder`: a JPEG's start and end, which `location` reads, then
+/// made-up bytes.
 fn made_up_file(folder: &Path, len: usize) -> PathBuf {
     let path = folder.join("made-up-source.jpg");
-    let bytes: Vec<u8> = (0..len).map(|n| (n % 251) as u8).collect();
+    let mut bytes: Vec<u8> = (0..len).map(|n| (n % 251) as u8).collect();
+    bytes[..4].copy_from_slice(&[0xFF, 0xD8, 0xFF, 0xD9]);
     std::fs::write(&path, bytes).expect("source");
     path
+}
+
+/// A made-up HD copy of `len` bytes: a JPEG's start and end, then sevens.
+fn made_up_jpeg(len: usize) -> Vec<u8> {
+    let mut bytes = vec![7_u8; len];
+    bytes[..4].copy_from_slice(&[0xFF, 0xD8, 0xFF, 0xD9]);
+    bytes
 }
 
 fn request(source: PathBuf, folder: PathBuf) -> Request {
@@ -113,19 +122,19 @@ fn a_file_is_copied_and_encrypted_in_one_pass_and_the_same_key_makes_the_same_by
     let folder = crate::engine::testing::Folder::new("uploading-prepare");
     let source = made_up_file(&folder.0, 300_000);
     let (copy, encrypted) = (folder.0.join("copy"), folder.0.join("out").join("file.enc"));
-    let made = prepare(&source, Some(&copy), &encrypted, MediaType::Image, None).expect("prepared");
+    let made = prepare(&source, Some(&copy), &encrypted, MediaType::Image, None, Clean::Must).expect("prepared");
     assert_eq!(std::fs::read(part_of(&copy)).expect("copy"), std::fs::read(&source).expect("source"), "the copy is the file");
     assert_eq!(std::fs::metadata(&encrypted).expect("encrypted").len(), made.enc_len);
     assert_eq!(made.enc_len, (300_000 / 16 + 1) * 16 + 10, "AES blocks and the MAC");
     assert!(!part_of(&encrypted).exists(), "the encrypted file has its name once whole");
 
     let again = folder.0.join("again.enc");
-    let remade = prepare(&source, None, &again, MediaType::Image, Some(&made.info.media_key)).expect("again");
+    let remade = prepare(&source, None, &again, MediaType::Image, Some(&made.info.media_key), Clean::No).expect("again");
     assert_eq!(remade.info.file_enc_sha256, made.info.file_enc_sha256, "the same key, the same bytes");
     assert_eq!(std::fs::read(&again).expect("again"), std::fs::read(&encrypted).expect("first"));
 
     let gone = folder.0.join("gone.jpg");
-    assert!(prepare(&gone, Some(&folder.0.join("c2")), &folder.0.join("e2.enc"), MediaType::Image, None).is_err());
+    assert!(prepare(&gone, Some(&folder.0.join("c2")), &folder.0.join("e2.enc"), MediaType::Image, None, Clean::Must).is_err());
     assert!(!part_of(&folder.0.join("c2")).exists() && !folder.0.join("e2.enc").exists(), "nothing left behind");
 }
 
@@ -251,7 +260,7 @@ async fn a_file_over_whatsapps_limit_is_refused_before_anything_is_written() {
 /// ack or a refusal would. Returns the message's ID once the loop has finished with both.
 async fn hd_photo(s: &Setup, wa_id: &'static str, hd_wa_id: &'static str, then: impl FnOnce(&mut crate::engine::batch::Batch, i64) -> Result<(), crate::engine::store::StoreError> + Send + 'static) -> i64 {
     let hd_source = s.source.with_file_name("made-up-source-hd.jpg");
-    std::fs::write(&hd_source, vec![7_u8; 30_000]).expect("hd source");
+    std::fs::write(&hd_source, made_up_jpeg(30_000)).expect("hd source");
     let mut asked = request(s.source.clone(), s.media.clone());
     asked.hd = Some(super::uploading::HdRequest { source: hd_source, width: 4000, height: 3000 });
     let id = store_file(&s.ingest, s.chat, (wa_id.into(), hd_wa_id.into()), asked, &s.outgoing, no_limits()).await.expect("stored");
@@ -347,7 +356,7 @@ fn a_photos_copies_count_as_one_upload() {
 async fn cancel_after_the_photo_went_stops_its_hd_copy_only() {
     let s = setup("uploading-hd-cancel", 20_000).await;
     let hd_source = s.source.with_file_name("made-up-source-hd.jpg");
-    std::fs::write(&hd_source, vec![7_u8; 30_000]).expect("hd source");
+    std::fs::write(&hd_source, made_up_jpeg(30_000)).expect("hd source");
     let mut asked = request(s.source.clone(), s.media.clone());
     asked.hd = Some(super::uploading::HdRequest { source: hd_source, width: 4000, height: 3000 });
     let id = store_file(&s.ingest, s.chat, ("3EB0UP7".into(), "3EB0UP7H".into()), asked, &s.outgoing, no_limits()).await.expect("stored");
@@ -392,7 +401,7 @@ async fn a_video_cancelled_and_tried_again_while_its_copies_are_made_goes_with_i
     assert!(s.ingest.write(move |b| outgoing::cancel(b, id)).await.expect("cancel"));
     assert!(s.ingest.write(move |b| crate::engine::sends::try_again(b, id)).await.expect("again"));
     let hd_source = s.source.with_file_name("made-up-source-hd.mp4");
-    std::fs::write(&hd_source, vec![7_u8; 60_000]).expect("hd source");
+    std::fs::write(&hd_source, made_up_jpeg(60_000)).expect("hd source");
     let mut ready = asked();
     ready.hd = Some(super::uploading::HdRequest { source: hd_source, width: 1280, height: 720 });
     assert!(super::uploading::fill(&s.ingest, id, "3EB0UP7H".into(), ready, &s.outgoing, no_limits()).await.expect("its copies"));

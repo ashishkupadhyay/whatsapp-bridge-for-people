@@ -510,11 +510,15 @@ async fn version_14_asks_about_every_group_again_and_lets_everyone_write() {
     assert_eq!(seen.await.expect("read"), "1:000,2:000,3:000/0", "groups asked about again; nobody admins-only or gone yet");
     store.close().await;
 }
-/// The schema steps' copies of the notices that are a line, which can't name the Rust constant, have them all.
+/// The schema steps' copies of the notices that are a line, which can't name the Rust constant, have them all,
+/// but the group's settings: those became lines on 31 Dec for new notices only (a shipped step never changes,
+/// and old lines aren't repaired, BUILD-QA-06).
 #[test]
 fn versions_12_and_13_know_every_line_notice() {
     let steps = [include_str!("schema_v12.sql"), include_str!("schema_v13.sql")].concat();
-    for name in crate::engine::batch::LINE_NOTICES.split(',').map(str::trim) {
+    let settings = ["'GROUP_CHANGE_RESTRICT'", "'GROUP_CHANGE_ANNOUNCE'", "'GROUP_CHANGE_INVITE_LINK'", "'locked'", "'unlocked'",
+        "'announcement'", "'not_announcement'", "'member_add_mode'", "'membership_approval_mode'", "'invite_link'"];
+    for name in crate::engine::batch::LINE_NOTICES.split(',').map(str::trim).filter(|name| !settings.contains(name)) {
         assert!(steps.contains(name), "{name} is in schema_v12.sql or schema_v13.sql");
     }
 }

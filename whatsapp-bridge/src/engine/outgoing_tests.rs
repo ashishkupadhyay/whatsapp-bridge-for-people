@@ -364,3 +364,109 @@ async fn a_start_drops_the_photos_whose_copies_a_quit_cut_off() {
     assert_eq!(waiting_ids(&ingest).await, [kept]);
     let _ = cut;
 }
+/// The HD copy made after its message went (31 Dec: a video's message waited for both its
+/// copies): it uploads at once and goes after the message's ack, as one made with it.
+fn late_hd(wa_id: &str) -> outgoing::HdCopy {
+    outgoing::HdCopy { wa_id: wa_id.into(), enc_name: format!("{wa_id}.enc"), file_len: 9000, enc_len: 9018, width: 1280, height: 720, media_key: vec![4; 32], file_sha256: vec![5; 32], file_enc_sha256: vec![6; 32], ..Default::default() }
+}
+
+fn video(enc_name: &str) -> Prepared {
+    Prepared { kind: outgoing::VIDEO, media_type: 1, mime: "video/mp4".into(), width: Some(848), height: Some(478), duration_ms: Some(4200), extension: "mp4".into(), ..photo(enc_name) }
+}
+
+async fn ready_hd(ingest: &Ingest, id: i64, hd: outgoing::HdCopy) -> (bool, Option<String>) {
+    let named = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let seen = named.clone();
+    let kept = ingest.write(move |b| outgoing::ready_hd(b, id, &hd, |name| {
+        *seen.lock().expect("name") = Some(name.to_owned());
+        Ok(())
+    }));
+    let kept = kept.await.expect("ready_hd");
+    let named = named.lock().expect("name").clone();
+    (kept, named)
+}
+
+#[tokio::test]
+async fn a_videos_hd_copy_made_after_its_message_goes_after_its_ack() {
+    let (_folder, ingest) = start("outgoing-hd-later").await;
+    let chat = ben(&ingest).await;
+    let file = video("3EB0L1.enc");
+    let id = ingest.write(move |b| outgoing::send_media(b, chat, "3EB0L1", &file, None, None, |_, _| Ok(()))).await.expect("stored").expect("sent");
+    assert_eq!(waiting_ids(&ingest).await, [id], "the standard copy uploads alone, at once");
+    uploaded(&ingest, id).await;
+    assert_eq!(due(&ingest).await, ["3EB0L1"], "its message goes without waiting for an HD copy");
+
+    let (kept, named) = ready_hd(&ingest, id, late_hd("3EB0L1H")).await;
+    assert!(kept, "the HD copy comes while the message is on its way");
+    assert_eq!(named, Some(format!("{id}.hd.mp4")), "named as one made with its message");
+    assert_eq!(one(&ingest, "SELECT count(*) FROM outbox WHERE kind = 13").await, 1);
+    assert_eq!(one(&ingest, "SELECT count(*) FROM upload WHERE copy = 1 AND media_type = 1 AND width = 1280").await, 1, "a video's upload");
+    assert_eq!(one(&ingest, "SELECT count(*) FROM media WHERE hd = 0").await, 1, "the bubble shows HD only once it went");
+
+    ack(&ingest, "3EB0L1").await;
+    ingest.write(move |b| outgoing::uploaded(b, id, 1, "https://example.com/made-up-hd", "/made/up/hd", 1_800_000_000)).await.expect("uploaded");
+    assert_eq!(due(&ingest).await, ["3EB0L1H"], "after the ack, once uploaded");
+    let (again, _) = ready_hd(&ingest, id, late_hd("3EB0L1J")).await;
+    assert!(!again, "one HD copy only");
+}
+
+#[tokio::test]
+async fn an_hd_copy_made_after_its_message_was_acked_goes_too() {
+    let (_folder, ingest) = start("outgoing-hd-after-ack").await;
+    let chat = ben(&ingest).await;
+    let file = video("3EB0L2.enc");
+    let id = ingest.write(move |b| outgoing::send_media(b, chat, "3EB0L2", &file, None, None, |_, _| Ok(()))).await.expect("stored").expect("sent");
+    uploaded(&ingest, id).await;
+    ack(&ingest, "3EB0L2").await;
+    let keys: Vec<(i64, i64)> = ingest.store().read(outgoing::finished).await.expect("finished").into_iter().map(|(msg_id, copy, _)| (msg_id, copy)).collect();
+    ingest.write(move |b| outgoing::forget(b, &keys)).await.expect("forget");
+    assert_eq!(one(&ingest, "SELECT count(*) FROM upload").await, 0, "the standard copy's upload is done with");
+
+    assert!(ready_hd(&ingest, id, late_hd("3EB0L2H")).await.0, "the message went and was acked: its HD copy still follows");
+    assert_eq!(waiting_ids(&ingest).await, [id], "it uploads");
+    ingest.write(move |b| outgoing::uploaded(b, id, 1, "https://example.com/made-up-hd", "/made/up/hd", 1_800_000_000)).await.expect("uploaded");
+    assert_eq!(due(&ingest).await, ["3EB0L2H"]);
+    ack(&ingest, "3EB0L2H").await;
+    let hd = format!("SELECT count(*) FROM media WHERE hd = 1 AND local_path = '{id}.hd.mp4' AND width = 1280");
+    assert_eq!(one(&ingest, hd.leak()).await, 1, "the video is its HD copy now, as one sent with it");
+}
+
+#[tokio::test]
+async fn an_hd_copy_made_after_its_message_doesnt_come_once_it_was_cancelled_or_deleted() {
+    let (_folder, ingest) = start("outgoing-hd-later-gone").await;
+    let chat = ben(&ingest).await;
+    let file = video("3EB0L3.enc");
+    let cancelled = ingest.write(move |b| outgoing::send_media(b, chat, "3EB0L3", &file, None, None, |_, _| Ok(()))).await.expect("stored").expect("sent");
+    assert!(ingest.write(move |b| outgoing::cancel(b, cancelled)).await.expect("cancel"));
+    let (kept, named) = ready_hd(&ingest, cancelled, late_hd("3EB0L3H")).await;
+    assert!(!kept && named.is_none(), "cancelled: no HD copy, and its file is never named");
+    assert!(ingest.write(move |b| sends::try_again(b, cancelled)).await.expect("again"));
+    assert_eq!(waiting_ids(&ingest).await, [cancelled], "Try again sends the standard copy alone, as a stop leaves it");
+
+    let file = video("3EB0L4.enc");
+    let deleted = ingest.write(move |b| outgoing::send_media(b, chat, "3EB0L4", &file, None, None, |_, _| Ok(()))).await.expect("stored").expect("sent");
+    ingest.write(move |b| outgoing::stopped(b, deleted, 0, outgoing::REFUSED)).await.expect("refused");
+    assert!(!ready_hd(&ingest, deleted, late_hd("3EB0L4H")).await.0, "refused: none");
+    assert!(ingest.write(move |b| sends::delete_unsent(b, deleted)).await.expect("delete"));
+    assert!(!ready_hd(&ingest, deleted, late_hd("3EB0L4J")).await.0, "deleted: none");
+
+    let preparing = reserve_photo(&ingest, chat, "3EB0L5").await;
+    assert!(!ready_hd(&ingest, preparing, late_hd("3EB0L5H")).await.0, "not before its own copy");
+    let document = Prepared { kind: outgoing::DOCUMENT, media_type: 3, ..photo("3EB0L6.enc") };
+    let document = ingest.write(move |b| outgoing::send_media(b, chat, "3EB0L6", &document, None, None, |_, _| Ok(()))).await.expect("stored").expect("sent");
+    assert!(!ready_hd(&ingest, document, late_hd("3EB0L6H")).await.0, "photos and videos only");
+    assert_eq!(one(&ingest, "SELECT count(*) FROM outbox WHERE kind = 13").await, 0);
+}
+
+#[tokio::test]
+async fn an_hd_copy_whose_file_cant_be_named_isnt_kept() {
+    let (_folder, ingest) = start("outgoing-hd-later-io").await;
+    let chat = ben(&ingest).await;
+    let file = video("3EB0L7.enc");
+    let id = ingest.write(move |b| outgoing::send_media(b, chat, "3EB0L7", &file, None, None, |_, _| Ok(()))).await.expect("stored").expect("sent");
+    let hd = late_hd("3EB0L7H");
+    let failed = ingest.write(move |b| outgoing::ready_hd(b, id, &hd, |_| Err(std::io::Error::other("made up")))).await;
+    assert!(failed.is_err(), "the error comes back");
+    assert_eq!(one(&ingest, "SELECT count(*) FROM upload WHERE copy = 1").await, 0, "nothing of it stays");
+    assert!(ready_hd(&ingest, id, late_hd("3EB0L7J")).await.0, "a later one can still come");
+}
