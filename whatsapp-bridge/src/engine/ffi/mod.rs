@@ -55,7 +55,8 @@ mod members;
 // 18: chat changes from the PC (E1): `pe_mute`, and `engineRefused`'s "mute" and "unmute" with message 0.
 // 19: Keep and Unkeep on a disappearing message (E2): `pe_keep`, and `engineRefused`'s "keep" and "unkeep".
 // 20: an HD copy made after its message went on its way (31 Dec): `pe_hd_ready`.
-pub const PE_ABI_VERSION: u32 = 20;
+// 21: older messages from the phone on a click (E3): `pe_request_older`.
+pub const PE_ABI_VERSION: u32 = 21;
 
 /// Chats or messages one page may ask for.
 const MAX_PAGE: c_int = 500;

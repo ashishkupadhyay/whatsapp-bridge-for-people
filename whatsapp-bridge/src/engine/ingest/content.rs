@@ -63,6 +63,8 @@ pub(crate) struct Media<'a> {
     pub(crate) media_key: Option<&'a [u8]>,
     pub(crate) file_sha256: Option<&'a [u8]>,
     pub(crate) file_enc_sha256: Option<&'a [u8]>,
+    /// When the sender's key was made, in seconds (`media_key_timestamp`): a forward sends it.
+    pub(crate) key_at_s: Option<i64>,
 }
 
 /// The larger preview a link or a document carries on WhatsApp's media servers (C3a retest).
@@ -398,6 +400,7 @@ macro_rules! file {
             media_key: $m.media_key.as_deref().filter(|key| key.len() <= 64),
             file_sha256: $m.file_sha256.as_deref().filter(|hash| hash.len() <= 64),
             file_enc_sha256: $m.file_enc_sha256.as_deref().filter(|hash| hash.len() <= 64),
+            key_at_s: $m.media_key_timestamp.filter(|at| *at > 0),
             ..Media::default()
         }
     };

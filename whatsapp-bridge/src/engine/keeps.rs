@@ -2,10 +2,11 @@
 //! (`keepInChatMessage`). Each shows at once, waits in the outbox as a change to the message (`changes`,
 //! kinds 16 and 17) and goes as a message whose ack ends it; a refusal puts back what was there.
 //!
-//! Who may do which, as WhatsApp's help says and until a phone check says more:
-//! - anyone in the chat keeps a message that has a timer, until its time is up;
-//! - its sender undoes a keep (Unkeep) for about 30 days after it, WhatsApp's own setting (`Limits`);
-//! - once its sender undid a keep, nobody else keeps it again.
+//! Who may do which, as the phone does (31 Dec, the tester's phone in a group and in a chat of two):
+//! - anyone in the chat keeps a message that has a timer, until its time is up, the others' too;
+//! - anyone in the chat undoes a keep (Unkeep), whoever kept it, for about 30 days after it, WhatsApp's
+//!   own setting (`Limits`);
+//! - once its sender undid a keep, nobody else keeps it again (WhatsApp's help).
 //!
 //! The keep goes with the time the user made it, as a mute does (E1): it is also the time stored, so
 //! its echo changes nothing and an older keep from the phone that comes late loses (`ending::keep`).
@@ -41,7 +42,7 @@ pub(crate) fn may(state: KeepState, keep: bool, now_ms: i64, unkeep_window_ms: i
         let unkept_by_sender = state.sender != ME && state.kept == NOT_KEPT && state.kept_ts_ms > 0;
         timed && state.kept != KEPT && !unkept_by_sender
     } else {
-        state.kept == KEPT && state.sender == ME && (state.kept_ts_ms == 0 || now_ms - state.kept_ts_ms <= unkeep_window_ms)
+        state.kept == KEPT && (state.kept_ts_ms == 0 || now_ms - state.kept_ts_ms <= unkeep_window_ms)
     }
 }
 

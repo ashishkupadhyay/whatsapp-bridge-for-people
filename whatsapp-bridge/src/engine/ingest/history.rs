@@ -36,6 +36,19 @@ const MAX_STARTS: i64 = 10;
 // A chunk set aside stays in the store as it came, for a version that can read it, and the log says
 // so at each start (`set_aside`).
 
+/// The phone's answer to a request for older messages (`pe_request_older`, E3) is a chunk of this kind.
+pub(crate) const ON_DEMAND: i64 = 6;
+
+/// What an answer to a request for older messages stored for one chat (E3), told once committed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Older {
+    pub(crate) chat: i64,
+    /// Messages new in the store.
+    pub(crate) added: i64,
+    /// The phone said it has nothing older: no message at all, or the end of the chat's history.
+    pub(crate) nothing_older: bool,
+}
+
 pub(crate) fn save(b: &mut Batch, chunk: &LazyHistorySync) -> Result<(), StoreError> {
     sql!(
         b.c,
@@ -63,22 +76,23 @@ pub(crate) fn save(b: &mut Batch, chunk: &LazyHistorySync) -> Result<(), StoreEr
 pub(crate) async fn store_next(
     store: &Arc<Store>,
     stop: watch::Receiver<bool>,
-    committed: impl Fn(i64) + Send + 'static,
+    committed: impl Fn(i64, Vec<Older>) + Send + 'static,
 ) -> Result<bool, StoreError> {
-    let Some((id, size, done, packed)) = take(store).await? else { return Ok(false) };
+    let Some((id, size, done, packed, sync_type)) = take(store).await? else { return Ok(false) };
     let failed = |store: Arc<Store>| async move {
         store.write(move |c| sql!(c, "UPDATE history_chunk SET tries = tries + 1 WHERE chunk_id = ?", id).map(drop)).await
     };
     let owner = store.clone();
     let store = store.clone();
     let runtime = tokio::runtime::Handle::current();
-    let write = move |work: Box<dyn FnOnce(&mut Batch) -> Result<(), StoreError> + Send>| {
-        let ((), rev) = runtime.block_on(batch::write(&store, super::now_ms(), work))?;
-        committed(rev);
+    let write = move |work: Box<dyn FnOnce(&mut Batch) -> Result<Vec<Older>, StoreError> + Send>| {
+        let (older, rev) = runtime.block_on(batch::write(&store, super::now_ms(), work))?;
+        committed(rev, older);
         Ok(())
     };
     let size = u64::try_from(size).unwrap_or_default();
-    let storing = tokio::task::spawn_blocking(move || store_chunk(id, &packed, size, done, &stop, write));
+    let on_demand = sync_type == ON_DEMAND;
+    let storing = tokio::task::spawn_blocking(move || store_chunk(id, &packed, size, done, on_demand, &stop, write));
     match storing.await {
         Ok(Ok(())) => Ok(true),
         Ok(Err(StoreError::Stopped)) => Err(StoreError::Stopped),
@@ -95,15 +109,15 @@ pub(crate) async fn store_next(
 }
 
 /// The oldest chunk that isn't set aside, its start counted (`MAX_STARTS`).
-pub(super) async fn take(store: &Store) -> Result<Option<(i64, i64, i64, Vec<u8>)>, StoreError> {
+pub(super) async fn take(store: &Store) -> Result<Option<(i64, i64, i64, Vec<u8>, i64)>, StoreError> {
     store
         .write(|c| {
             row!(
                 c,
-                (BigInt, BigInt, BigInt, Binary),
+                (BigInt, BigInt, BigInt, Binary, BigInt),
                 "UPDATE history_chunk SET starts = starts + 1
                  WHERE chunk_id = (SELECT min(chunk_id) FROM history_chunk WHERE tries < ? AND starts < ?)
-                 RETURNING chunk_id, size, done, packed",
+                 RETURNING chunk_id, size, done, packed, sync_type",
                 MAX_TRIES,
                 MAX_STARTS,
             )
@@ -140,8 +154,9 @@ fn store_chunk(
     packed: &[u8],
     size: u64,
     mut done: i64,
+    on_demand: bool,
     stop: &watch::Receiver<bool>,
-    write: impl Fn(Box<dyn FnOnce(&mut Batch) -> Result<(), StoreError> + Send>) -> Result<(), StoreError>,
+    write: impl Fn(Box<dyn FnOnce(&mut Batch) -> Result<Vec<Older>, StoreError> + Send>) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
     // Names, and which IDs belong together, come first although they are at the end: then no chat
     // has to be joined with another one later.
@@ -150,7 +165,7 @@ fn store_chunk(
     if done == 0
         && let Ok(rest) = stream.remainder()
     {
-        write(Box::new(move |b| people(b, &rest)))?;
+        write(Box::new(move |b| people(b, &rest).map(|()| Vec::new())))?;
     }
     let mut stream = HistorySyncStream::new(packed, size);
     for _ in 0..done {
@@ -173,7 +188,10 @@ fn store_chunk(
         }
         let last = messages < PER_COMMIT;
         write(Box::new(move |b| {
-            conversations.iter().try_for_each(|conversation| self::conversation(b, conversation))?;
+            let mut older = Vec::new();
+            for conversation in &conversations {
+                older.extend(self::conversation(b, conversation, on_demand)?);
+            }
             (0..damaged).for_each(|_| b.count("history_damaged"));
             // A message whose time ended before it came is never shown (`ending.rs`).
             super::ending::remove_ended(b)?;
@@ -182,7 +200,7 @@ fn store_chunk(
             } else {
                 sql!(b.c, "UPDATE history_chunk SET done = ?, tries = 0, starts = 0 WHERE chunk_id = ?", done, id)?;
             }
-            Ok(())
+            Ok(older)
         }))?;
         if last || *stop.borrow() {
             return Ok(());
@@ -208,12 +226,15 @@ fn people(b: &mut Batch, rest: &wa::HistorySync) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn conversation(b: &mut Batch, conversation: &wa::Conversation) -> Result<(), StoreError> {
-    let Ok(jid) = conversation.id.parse::<Jid>() else { return Ok(()) };
+fn conversation(b: &mut Batch, conversation: &wa::Conversation, on_demand: bool) -> Result<Option<Older>, StoreError> {
+    let Ok(jid) = conversation.id.parse::<Jid>() else { return Ok(None) };
     let ids = [Some(conversation.id.as_str()), conversation.pn_jid.as_deref(), conversation.lid_jid.as_deref()];
     let person = identity::person(b, &Ids::parse(ids))?;
-    let Some(chat) = identity::chat(b, &jid, None)? else { return Ok(()) };
+    let Some(chat) = identity::chat(b, &jid, None)? else { return Ok(None) };
     b.touch(chat);
+    if on_demand {
+        return older(b, chat, person, conversation).map(Some);
+    }
 
     let name = conversation.name.as_deref().or(conversation.display_name.as_deref());
     if let Some(person) = person {
@@ -231,12 +252,7 @@ fn conversation(b: &mut Batch, conversation: &wa::Conversation) -> Result<(), St
 
     // The phone sends the newest first. Stored oldest first, messages of the same second keep
     // their order.
-    let mut messages: Vec<_> = conversation.messages.iter().filter_map(|m| m.message.as_option()).collect();
-    if let [first, .., last] = &messages[..]
-        && first.message_timestamp >= last.message_timestamp
-    {
-        messages.reverse();
-    }
+    let messages = oldest_first(conversation);
     for message in &messages {
         self::message(b, chat, person, message)?;
     }
@@ -258,7 +274,63 @@ fn conversation(b: &mut Batch, conversation: &wa::Conversation) -> Result<(), St
         chat,
         phone.max(1),
     )?;
-    Ok(())
+    Ok(None)
+}
+
+/// A conversation's messages, which the phone sends newest first, oldest first; messages of the same second keep their order.
+fn oldest_first(conversation: &wa::Conversation) -> Vec<&wa::WebMessageInfo> {
+    let mut messages: Vec<_> = conversation.messages.iter().filter_map(|m| m.message.as_option()).collect();
+    if let [first, .., last] = &messages[..]
+        && first.message_timestamp >= last.message_timestamp
+    {
+        messages.reverse();
+    }
+    messages
+}
+
+/// An answer to a request for older messages (E3): only its messages, and they come in as read, as
+/// on the phone. Names, settings, the phone's unread count and the chat's time stay as they are: the
+/// answer is older than all of them. Through the one path every message takes (`REL-INGEST-02`), so a
+/// message that is here already is skipped, and one before a clear stays away.
+fn older(b: &mut Batch, chat: i64, person: Option<i64>, conversation: &wa::Conversation) -> Result<Older, StoreError> {
+    let stored = |b: &mut Batch| -> Result<i64, StoreError> {
+        let count: Option<i64> = row!(b.c, BigInt, "SELECT count(*) FROM message WHERE chat_id = ?", chat)?;
+        Ok(count.unwrap_or(0))
+    };
+    let before = stored(b)?;
+    let messages = oldest_first(conversation);
+    for message in &messages {
+        self::message(b, chat, person, message)?;
+    }
+    let added = stored(b)? - before;
+    b.count("older_answers");
+    // The read place moves past them, never back: they never raise the unread count.
+    if let Some(newest) = messages.iter().filter_map(|message| message.message_timestamp).max() {
+        let place: Option<(i64, i64)> = row!(
+            b.c,
+            (BigInt, BigInt),
+            "SELECT ts_ms, msg_id FROM message WHERE chat_id = ? AND ts_ms <= ? ORDER BY ts_ms DESC, msg_id DESC LIMIT 1",
+            chat,
+            millis(Some(newest)),
+        )?;
+        if let Some((ts_ms, message)) = place {
+            sql!(
+                b.c,
+                "UPDATE chat SET read_ts_ms = ?, read_msg_id = ? WHERE chat_id = ? AND (read_ts_ms, read_msg_id) < (?, ?)",
+                ts_ms,
+                message,
+                chat,
+                ts_ms,
+                message,
+            )?;
+        }
+    }
+    let nothing_older = messages.is_empty()
+        || conversation.end_of_history_transfer_type == Some(End::COMPLETE_AND_NO_MORE_MESSAGE_REMAIN_ON_PRIMARY);
+    if nothing_older {
+        sql!(b.c, "UPDATE chat SET history_complete = 1 WHERE chat_id = ?", chat)?;
+    }
+    Ok(Older { chat, added, nothing_older })
 }
 
 /// The chat's settings when the history was made.

@@ -201,6 +201,43 @@ async fn a_photo_goes_with_the_servers_copy_and_is_not_uploaded_again() {
     assert_eq!(finished, [(id, 0, String::new())]);
 }
 
+/// Phase E: the copy keeps the file's upload age and key time, as the phone sends them, instead of
+/// "uploaded now" and none. A file stored before key times were kept counts from its message.
+#[tokio::test]
+async fn a_file_keeps_its_upload_age_and_key_time() {
+    let (_folder, ingest) = start("forward-age").await;
+    let (ana, ben, group) = three_chats(&ingest).await;
+    // Each forward under WhatsApp IDs of its own (`forward` above repeats them).
+    async fn forward(ingest: &Ingest, msg: i64, chat: i64, id: &str) -> Forwarded {
+        let id = vec![id.to_owned()];
+        at(ingest, move |b| forward::forward(b, msg, &[chat], &id)).await
+    }
+    let mut keyed = photo("/v/t62/made-up-keyed");
+    keyed.image_message.as_option_mut().expect("a photo").media_key_timestamp = Some(1_700_000_000);
+    play(&ingest, &[message(BEN, BEN, "P1", 20, keyed), message(BEN, BEN, "P2", 21, photo("/v/t62/made-up"))]).await;
+    let (with_key, without) = (msg_id(&ingest, "P1").await, msg_id(&ingest, "P2").await);
+    assert_eq!(number(&ingest, format!("SELECT key_at_s FROM media WHERE msg_id = {with_key}")).await, 1_700_000_000, "kept as it came");
+
+    let copy = forward(&ingest, with_key, ana, "3EB0AG1").await.expect("forwarded")[0].1.expect("stored");
+    let ready = ingest.store().read(move |c| outgoing::ready(c, copy, 0)).await.expect("read").expect("ready");
+    assert_eq!(ready.upload.key_at_s, 1_700_000_000, "the key time goes with it");
+    assert_eq!(number(&ingest, format!("SELECT uploaded_ms FROM upload WHERE msg_id = {copy}")).await, 1_700_000_000_000, "uploaded when its key was made, not now");
+    assert_eq!(number(&ingest, format!("SELECT key_at_s FROM media WHERE msg_id = {copy}")).await, 1_700_000_000, "kept past the ack, for a forward of the copy");
+
+    let old = forward(&ingest, without, ben, "3EB0AG2").await.expect("forwarded")[0].1.expect("stored");
+    let sent_ms = number(&ingest, format!("SELECT ts_ms FROM message WHERE msg_id = {without}")).await;
+    assert_eq!(number(&ingest, format!("SELECT uploaded_ms FROM upload WHERE msg_id = {old}")).await, sent_ms, "no key time: its message's");
+    let ready = ingest.store().read(move |c| outgoing::ready(c, old, 0)).await.expect("read").expect("ready");
+    assert_eq!(ready.upload.key_at_s, 0, "none known: none sent");
+
+    // The copy, acked, goes on with the same age and key time.
+    at(&ingest, move |b| sql!(b.c, "UPDATE message SET ack = 1 WHERE msg_id = ?", copy)).await;
+    let done = ingest.store().read(outgoing::finished).await.expect("finished");
+    at(&ingest, move |b| outgoing::forget(b, &done.iter().map(|(msg, copy, _)| (*msg, *copy)).collect::<Vec<_>>())).await;
+    let again = forward(&ingest, copy, group, "3EB0AG3").await.expect("forwarded")[0].1.expect("stored");
+    assert_eq!(number(&ingest, format!("SELECT uploaded_ms * 10 + (key_at_s = 1700000000) FROM upload WHERE msg_id = {again}")).await, 17_000_000_000_001);
+}
+
 #[tokio::test]
 async fn a_file_without_its_key_or_gone_from_the_server_is_refused() {
     let (_folder, ingest) = start("forward-no-key").await;

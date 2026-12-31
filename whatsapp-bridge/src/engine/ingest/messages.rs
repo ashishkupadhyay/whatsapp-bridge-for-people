@@ -611,13 +611,13 @@ fn add_media(b: &mut Batch, id: i64, media: &Media, hd: bool) -> Result<(), Stor
     sql!(
         b.c,
         "INSERT INTO media (msg_id, mime, file_name, size, width, height, duration_ms, waveform, hd,
-                            direct_path, media_key, file_sha256, file_enc_sha256)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            direct_path, media_key, file_sha256, file_enc_sha256, key_at_s)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (msg_id) DO UPDATE SET
              mime = excluded.mime, size = excluded.size, width = excluded.width, height = excluded.height,
              duration_ms = excluded.duration_ms, hd = excluded.hd, direct_path = excluded.direct_path,
              media_key = excluded.media_key, file_sha256 = excluded.file_sha256,
-             file_enc_sha256 = excluded.file_enc_sha256, frame_size = 0, state = 0
+             file_enc_sha256 = excluded.file_enc_sha256, key_at_s = excluded.key_at_s, frame_size = 0, state = 0
          WHERE excluded.hd > hd",
         id,
         media.mime,
@@ -632,6 +632,7 @@ fn add_media(b: &mut Batch, id: i64, media: &Media, hd: bool) -> Result<(), Stor
         media.media_key,
         media.file_sha256,
         media.file_enc_sha256,
+        media.key_at_s.unwrap_or(0),
     )?;
     sql!(b.c, "UPDATE message SET rev = ? WHERE msg_id = ?", b.rev, id)?;
     Ok(())

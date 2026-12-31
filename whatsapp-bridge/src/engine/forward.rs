@@ -47,6 +47,8 @@ struct Source {
     forwarded: i64,
     /// Where the file is on the media server and its keys: `(direct_path, media_key, sha256, enc_sha256, size)`.
     file: Option<(String, Vec<u8>, Vec<u8>, Vec<u8>, i64)>,
+    /// When the file reached the media server, and its key time in seconds (0: not known).
+    uploaded: (i64, i64),
 }
 
 /// The kinds this core forwards, and the library's media type for a file (0 image, 1 video, 2 audio,
@@ -79,28 +81,39 @@ fn source(b: &mut Batch, msg: i64) -> Result<Result<Source, NotForwarded>, Store
     let Some(file_type) = media_type(kind) else { return Ok(Err(NotForwarded::CantForward)) };
     if file_type.is_none() {
         return Ok(if text.as_deref().is_some_and(|text| !text.trim().is_empty()) {
-            Ok(Source { sender, kind, text, caption, forwarded, file: None })
+            Ok(Source { sender, kind, text, caption, forwarded, file: None, uploaded: (0, 0) })
         } else {
             Err(NotForwarded::CantForward)
         });
     }
     // A received file has its address in `media`; one this PC sent has it in its upload until the ack,
     // and in `media` after (D4b).
-    type File = (Option<String>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, i64, i64);
+    // Its upload time: the upload's, else its key time's (the sender uploads as the key is made), else,
+    // for a file stored before key times were kept, its message's.
+    type File = (Option<String>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, i64, i64, i64, i64);
     let file: Option<File> = row!(
         b.c,
-        (Nullable<Text>, Nullable<Binary>, Nullable<Binary>, Nullable<Binary>, BigInt, BigInt),
+        (Nullable<Text>, Nullable<Binary>, Nullable<Binary>, Nullable<Binary>, BigInt, BigInt, BigInt, BigInt),
         "SELECT coalesce(f.direct_path, u.direct_path), coalesce(f.media_key, u.media_key),
                 coalesce(f.file_sha256, u.file_sha256), coalesce(f.file_enc_sha256, u.file_enc_sha256),
-                coalesce(f.size, u.file_len, 0), f.state
-         FROM media AS f LEFT JOIN upload AS u ON u.msg_id = f.msg_id AND u.copy = 0 AND u.uploaded_ms > 0
+                coalesce(f.size, u.file_len, 0), f.state,
+                max(coalesce(u.uploaded_ms, nullif(f.key_at_s, 0) * 1000, m.ts_ms), 1),
+                coalesce(nullif(u.key_at_s, 0), f.key_at_s)
+         FROM media AS f JOIN message AS m ON m.msg_id = f.msg_id
+         LEFT JOIN upload AS u ON u.msg_id = f.msg_id AND u.copy = 0 AND u.uploaded_ms > 0
          WHERE f.msg_id = ?",
         msg,
     )?;
     match file {
-        Some((Some(path), Some(key), Some(sha), Some(enc), size, state)) if state != EXPIRED && !path.is_empty() => {
-            Ok(Ok(Source { sender, kind, text, caption, forwarded, file: Some((path, key, sha, enc, size)) }))
-        }
+        Some((Some(path), Some(key), Some(sha), Some(enc), size, state, uploaded_ms, key_at_s)) if state != EXPIRED && !path.is_empty() => Ok(Ok(Source {
+            sender,
+            kind,
+            text,
+            caption,
+            forwarded,
+            file: Some((path, key, sha, enc, size)),
+            uploaded: (uploaded_ms, key_at_s),
+        })),
         _ => Ok(Err(NotForwarded::CantForward)),
     }
 }
@@ -167,28 +180,31 @@ fn copy(b: &mut Batch, msg: i64, source: &Source, chat: i64, wa_id: &str, score:
         Some((path, key, sha, enc, size)) => {
             sql!(
                 b.c,
-                "INSERT INTO media (msg_id, mime, file_name, size, width, height, duration_ms, waveform, hd, direct_path, media_key, file_sha256, file_enc_sha256)
-                 SELECT ?, mime, file_name, ?, width, height, duration_ms, waveform, hd, ?, ?, ?, ? FROM media WHERE msg_id = ?",
+                "INSERT INTO media (msg_id, mime, file_name, size, width, height, duration_ms, waveform, hd, direct_path, media_key, file_sha256, file_enc_sha256, key_at_s)
+                 SELECT ?, mime, file_name, ?, width, height, duration_ms, waveform, hd, ?, ?, ?, ?, ? FROM media WHERE msg_id = ?",
                 id,
                 *size,
                 path.as_str(),
                 Some(key.as_slice()),
                 Some(sha.as_slice()),
                 Some(enc.as_slice()),
+                source.uploaded.1,
                 msg,
             )?;
             sql!(b.c, "INSERT INTO thumbnail (msg_id, jpeg) SELECT ?, jpeg FROM thumbnail WHERE msg_id = ?", id, msg)?;
             // The copy starts on the server only (state 0): sharing the original's file in the media
             // folder would lose it when either is deleted or cleared to save space. It downloads again
             // when shown, as a received file does.
-            // On the server already: nothing to upload, no file of its own in the outgoing folder.
+            // On the server already: nothing to upload, no file of its own in the outgoing folder. Its
+            // upload keeps the original's age and key time, as the phone sends them.
             let media_type = media_type(source.kind).flatten().unwrap_or(3);
             let url = format!("{MEDIA_HOST}{path}");
+            let (uploaded_ms, key_at_s) = source.uploaded;
             sql!(
                 b.c,
                 "INSERT INTO upload (msg_id, copy, wa_id, media_type, local_name, enc_name, file_len, enc_len, media_key, file_sha256,
-                                     file_enc_sha256, url, direct_path, uploaded_ms)
-                 VALUES (?, 0, ?, ?, '', '', ?, 0, ?, ?, ?, ?, ?, ?)",
+                                     file_enc_sha256, url, direct_path, uploaded_ms, key_at_s)
+                 VALUES (?, 0, ?, ?, '', '', ?, 0, ?, ?, ?, ?, ?, ?, ?)",
                 id,
                 wa_id,
                 media_type,
@@ -198,7 +214,8 @@ fn copy(b: &mut Batch, msg: i64, source: &Source, chat: i64, wa_id: &str, score:
                 Some(enc.as_slice()),
                 url.as_str(),
                 path.as_str(),
-                now,
+                uploaded_ms,
+                key_at_s,
             )?;
             MEDIA
         }

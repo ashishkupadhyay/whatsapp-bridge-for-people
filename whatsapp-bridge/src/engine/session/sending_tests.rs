@@ -242,7 +242,7 @@ fn a_forwarded_text_and_file_say_so_as_the_phone_sends_them() {
     let image = photo.image_message.as_option().expect("a photo");
     let context = image.context_info.as_option().expect("a context");
     assert_eq!((context.is_forwarded, context.forwarding_score), (Some(true), Some(1)));
-    assert_eq!(image.media_key_timestamp, None, "a forwarded file's key time isn't known here");
+    assert_eq!(image.media_key_timestamp, None, "a file whose key time isn't known goes without one");
     let plain = file_message(&Ready { forwarded: 0, ..ready }, None);
     assert!(plain.image_message.as_option().expect("a photo").context_info.as_option().is_none(), "not forwarded, no reply: no context");
 }

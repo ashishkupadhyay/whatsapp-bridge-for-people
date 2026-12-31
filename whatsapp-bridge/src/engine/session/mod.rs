@@ -46,6 +46,8 @@ mod inspect_e1;
 mod inspect_d15;
 #[cfg(test)]
 mod inspect_e2;
+#[cfg(test)]
+mod inspect_e3;
 pub(crate) mod location;
 #[cfg(test)]
 mod location_tests;
@@ -54,6 +56,9 @@ mod members;
 mod members_tests;
 mod network;
 mod notices;
+pub(crate) mod older;
+#[cfg(test)]
+mod older_tests;
 mod presence;
 #[cfg(test)]
 mod presence_tests;
@@ -172,6 +177,8 @@ pub(crate) struct Session {
     wanted: Arc<watch::Sender<presence::Wanted>>,
     /// WhatsApp's own times for edits (D2b).
     limits: Arc<changing::Limits>,
+    /// WhatsApp's limits on requests for older messages (E3).
+    older: Arc<older::Limits>,
     /// The account's folder for encrypted files on their way (D4b, `uploading.rs`).
     outgoing: PathBuf,
     /// Puts what the library brings into the store.
@@ -290,7 +297,7 @@ impl Session {
         helping.running.spawn(uploading::keep_uploading(to, uploader, connected, stop, out, files));
         let pictures = Arc::new(Pictures::new(ingest.clone(), Box::new(Arc::downgrade(&bot.client())), Some(status.clone())));
         let notices = notices::Notices::new(ingest.clone(), Arc::downgrade(&bot.client()), status.clone());
-        Ok(Self { store, ingest, bot: bot.spawn(), status, connection, signals, media, pictures, notices, typing, wanted, limits, outgoing, storing, helping })
+        Ok(Self { store, ingest, bot: bot.spawn(), status, connection, signals, media, pictures, notices, typing, wanted, limits, older: Arc::default(), outgoing, storing, helping })
     }
 
     pub(crate) fn status(&self) -> watch::Receiver<Status> {
@@ -367,6 +374,12 @@ impl Session {
     pub(crate) fn add_member(&self, chat: i64, jid: String) -> impl Future<Output = Result<super::members::Added, StoreError>> + Send + 'static {
         let (ingest, client, status) = (self.ingest.clone(), self.bot.client(), self.status.clone());
         async move { members::add(&ingest, &*client, &status, chat, jid).await }
+    }
+
+    /// Older messages for chat `chat` from the phone, on the user's click (E3, `older.rs`).
+    pub(crate) fn request_older(&self, chat: i64) -> impl Future<Output = Result<older::Answer, StoreError>> + Send + 'static {
+        let (ingest, client, status, limits) = (self.ingest.clone(), self.bot.client(), self.status.clone(), self.older.clone());
+        async move { older::request(&ingest, &client, &status, &limits, chat).await }
     }
 
     /// Whether the person known by `jid` is in group `chat` now: "Add to group" shows only when not (D6).

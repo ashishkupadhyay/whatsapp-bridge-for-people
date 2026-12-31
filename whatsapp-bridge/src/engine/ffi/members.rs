@@ -1,5 +1,5 @@
-//! "Add to group" exports (plan-09 D6). The same conventions as `mod.rs`. Nothing of the person is
-//! logged.
+//! "Add to group" exports (plan-09 D6), and older messages from the phone (E3). The same conventions as
+//! `mod.rs`. Nothing of the person or the chat is logged.
 
 use super::account::failed;
 use super::engine;
@@ -32,6 +32,36 @@ pub unsafe extern "C" fn pe_is_member(engine: *mut c_void, chat: i64, jid: *cons
         };
         spawn_request(&engine.runtime, completion, async move {
             asking.await.map(|member| json!({ "member": member }).to_string()).map_err(failed)
+        });
+        WA_OK
+    })
+}
+
+/// Asks the phone for the 50 messages before chat `chat`'s oldest one (E3, `UX-CHAT-45`) and answers
+/// once they are stored: `{"older": "got" | "none" | "noAnswer" | "waiting" | "tooSoon" | "offline" |
+/// "noChat", "added": n}`. "none": the phone has nothing older, and the chat's `historyComplete` is set
+/// when the phone said so. Nothing is asked offline or kept for later.
+///
+/// SAFETY: see `engine` in `mod.rs`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_request_older(engine: *mut c_void, chat: i64, request_id: u64) -> c_int {
+    ffi_guard("pe_request_older", WA_ERR_PANIC, || {
+        let Some(engine) = (unsafe { self::engine(engine) }) else { return WA_ERR_NO_CLIENT };
+        if chat <= 0 {
+            return WA_ERR_INVALID_ARGUMENT;
+        }
+        let asking = match engine.slot.lock_or_recover().running() {
+            Some(running) => running.session.request_older(chat),
+            None => return WA_ERR_NO_CLIENT,
+        };
+        let completion = match Completion::try_new(request_id) {
+            Ok(completion) => completion,
+            Err(status) => return status,
+        };
+        spawn_request(&engine.runtime, completion, async move {
+            let answer = asking.await.map_err(failed)?;
+            let added = if let crate::engine::session::older::Answer::Got { added } = answer { added } else { 0 };
+            Ok(json!({ "older": answer.name(), "added": added }).to_string())
         });
         WA_OK
     })

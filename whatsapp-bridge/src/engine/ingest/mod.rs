@@ -23,13 +23,13 @@ pub(crate) mod ending;
 #[cfg(test)]
 mod ending_tests;
 #[cfg(test)]
-mod durability_tests;
+pub(super) mod durability_tests;
 #[cfg(test)]
 mod pin_tests;
 #[cfg(test)]
 mod recipients_tests;
 pub(crate) mod groups;
-mod history;
+pub(crate) mod history;
 pub(crate) mod messages;
 pub(crate) mod receipts;
 pub(crate) mod reread;
@@ -49,7 +49,7 @@ use messages::Arrival;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use whatsapp_rust::types::events::{
     BusinessUpdateType, DecryptFailMode, Event, EventHandler, EventInterest, EventKind, InboundMessage, UnavailableType,
     UndecryptableMessage,
@@ -77,6 +77,17 @@ pub(crate) struct Ingest {
     arrived: mpsc::UnboundedSender<Vec<Arrived>>,
     /// Their other end, until the session takes it.
     arrivals: Mutex<Option<mpsc::UnboundedReceiver<Vec<Arrived>>>>,
+    /// The phone's answers to requests for older messages (E3): saved, then stored.
+    older: broadcast::Sender<OlderNews>,
+}
+
+/// What a request for older messages (E3) waits for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OlderNews {
+    /// An answer from the phone was saved, with the request it answers when the phone says.
+    Came(Option<String>),
+    /// What an answer stored for a chat.
+    Stored(history::Older),
 }
 
 /// What the library calls before it confirms a message to WhatsApp.
@@ -171,6 +182,21 @@ impl Ingest {
             link_pictures: Mutex::default(),
             arrived,
             arrivals: Mutex::new(Some(arrivals)),
+            older: broadcast::channel(64).0,
+        }
+    }
+
+    /// The phone's answers to requests for older messages, from now on (E3).
+    pub(crate) fn older(&self) -> broadcast::Receiver<OlderNews> {
+        self.older.subscribe()
+    }
+
+    /// An answer to a request for older messages was saved, once committed.
+    fn tell_came(&self, event: &Event) {
+        if let Event::HistorySync(chunk) = event
+            && i64::from(chunk.sync_type()) == history::ON_DEMAND
+        {
+            let _ = self.older.send(OlderNews::Came(chunk.peer_data_request_session_id().map(str::to_owned)));
         }
     }
 
@@ -237,8 +263,14 @@ impl Ingest {
         // What was set aside, at each start: it stays in the store (C5).
         let _ = history::set_aside(&self.store).await;
         while !*stop.borrow() {
-            let committed = self.committed.clone();
-            let stored = history::store_next(&self.store, stop.clone(), move |rev| tell(&committed, rev)).await;
+            let (committed, older) = (self.committed.clone(), self.older.clone());
+            let stored = history::store_next(&self.store, stop.clone(), move |rev, answers| {
+                tell(&committed, rev);
+                for answer in answers {
+                    let _ = older.send(OlderNews::Stored(answer));
+                }
+            })
+            .await;
             let came = came.changed();
             let closed = match stored {
                 Ok(true) => false,
@@ -286,17 +318,19 @@ impl Ingest {
             Ok(b.take_arrived())
         });
         if let Ok(ids) = all.await {
+            events.iter().for_each(|event| self.tell_came(event));
             return self.tell_arrived(ids);
         }
         for event in events {
             loop {
-                let event = event.clone();
+                let written = event.clone();
                 let one = self.write(move |b| {
-                    happened(b, &event)?;
+                    happened(b, &written)?;
                     Ok(b.take_arrived())
                 });
                 match one.await {
                     Ok(ids) => {
+                        self.tell_came(&event);
                         self.tell_arrived(ids);
                         break;
                     }

@@ -555,7 +555,7 @@ pub(crate) fn next_waiting(c: &mut SqliteConnection, now_ms: i64) -> Result<Opti
         .map(Option::flatten)
 }
 
-/// The media server has the file: its message is due now, as a text.
+/// The media server has the file: its message is due now, as a text. The media row keeps its key time, for a forward.
 pub(crate) fn uploaded(b: &mut Batch, msg_id: i64, copy: i64, url: &str, direct_path: &str, key_at_s: i64) -> Result<(), StoreError> {
     let wa_id: Option<String> = row!(
         b.c,
@@ -571,7 +571,7 @@ pub(crate) fn uploaded(b: &mut Batch, msg_id: i64, copy: i64, url: &str, direct_
     )?;
     let Some(wa_id) = wa_id else { return Ok(()) };
     if copy == 0 {
-        sql!(b.c, "UPDATE media SET direct_path = ? WHERE msg_id = ?", direct_path, msg_id)?;
+        sql!(b.c, "UPDATE media SET direct_path = ?, key_at_s = ? WHERE msg_id = ?", direct_path, key_at_s, msg_id)?;
         sql!(b.c, "UPDATE message SET rev = ? WHERE msg_id = ?", b.rev, msg_id)?;
     }
     sql!(b.c, "UPDATE outbox SET next_attempt_ms = 0 WHERE kind IN (?, ?) AND wa_id = ?", MEDIA, HD_COPY, &wa_id)?;

@@ -93,7 +93,7 @@ fn who_may_keep_and_unkeep() {
     assert!(!keeps::may(KeepState { expires_ms: now, ..theirs }, true, now, WINDOW_MS), "its time is up");
     assert!(!keeps::may(KeepState { kept: 1, kept_ts_ms: now - 5, ..theirs }, true, now, WINDOW_MS), "kept already");
     assert!(!keeps::may(KeepState { kept_ts_ms: now - 5, ..theirs }, true, now, WINDOW_MS), "its sender undid a keep");
-    assert!(!keeps::may(KeepState { kept: 1, kept_ts_ms: now - 5, ..theirs }, false, now, WINDOW_MS), "only its sender unkeeps");
+    assert!(keeps::may(KeepState { kept: 1, kept_ts_ms: now - 5, ..theirs }, false, now, WINDOW_MS), "anyone unkeeps, as the phone (31 Dec)");
 
     let mine = KeepState { sender: 0, ..theirs };
     assert!(keeps::may(KeepState { kept_ts_ms: now - 5, ..mine }, true, now, WINDOW_MS), "the user may keep again after their own Unkeep");
@@ -225,10 +225,19 @@ async fn nothing_is_kept_without_a_timer_or_in_a_way_the_phone_doesnt_offer() {
     let (_, ben, mine) = chat_with_timer(&ingest).await;
     run(&ingest, format!("UPDATE message SET expires_ms = 0 WHERE msg_id = {ben}")).await;
     assert!(!keep(&ingest, ben, true).await, "no timer");
-    run(&ingest, format!("UPDATE message SET expires_ms = {}, kept = 1, kept_ts_ms = 5 WHERE msg_id = {ben}", now_ms() + HOUR_MS)).await;
-    assert!(!keep(&ingest, ben, false).await, "Ben's keep is his to undo");
     run(&ingest, format!("UPDATE message SET kept = 1, kept_ts_ms = {} WHERE msg_id = {mine}", now_ms() - WINDOW_MS - HOUR_MS)).await;
     assert!(!keep(&ingest, mine, false).await, "past WhatsApp's time for an Unkeep");
     assert_eq!(one(&ingest, "SELECT count(*) FROM outbox").await, 0);
-    assert_eq!(one(&ingest, "SELECT value FROM counter WHERE name = 'keeps_not_offered'").await, 3);
+    assert_eq!(one(&ingest, "SELECT value FROM counter WHERE name = 'keeps_not_offered'").await, 2);
+}
+
+#[tokio::test]
+async fn the_user_unkeeps_a_message_someone_else_sent_and_kept() {
+    // 31 Dec, the tester's phone: a member kept their own message, and the tester unkept it.
+    let (_folder, ingest) = start("keeps-theirs").await;
+    let (_, ben, _) = chat_with_timer(&ingest).await;
+    run(&ingest, format!("UPDATE message SET expires_ms = {}, kept = 1, kept_ts_ms = {} WHERE msg_id = {ben}", now_ms() + HOUR_MS, now_ms() - HOUR_MS)).await;
+    assert!(keep(&ingest, ben, false).await, "anyone in the chat undoes a keep");
+    assert_eq!(kept(&ingest, ben).await.0, 0, "shown unkept at once");
+    assert_eq!(one(&ingest, "SELECT count(*) FROM outbox WHERE kind = 17").await, 1, "and on its way");
 }

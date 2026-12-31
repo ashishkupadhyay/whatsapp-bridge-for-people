@@ -410,6 +410,28 @@ async fn a_videos_hd_copy_made_after_its_message_goes_after_its_ack() {
     assert!(!again, "one HD copy only");
 }
 
+/// e3 (d16: People was quit before a video's HD copy went): an HD copy the core has stored uploads and
+/// goes after a restart. One the app was still making is lost; the quit question says so, and the tester
+/// chose that warning over resuming it (31 Dec).
+#[tokio::test]
+async fn a_stored_hd_copy_goes_after_a_restart() {
+    let (folder, ingest) = start("outgoing-hd-restart").await;
+    let chat = ben(&ingest).await;
+    let file = video("3EB0R1.enc");
+    let id = ingest.write(move |b| outgoing::send_media(b, chat, "3EB0R1", &file, None, None, |_, _| Ok(()))).await.expect("stored").expect("sent");
+    uploaded(&ingest, id).await;
+    let (kept, _) = ready_hd(&ingest, id, late_hd("3EB0R1H")).await;
+    assert!(kept);
+    ack(&ingest, "3EB0R1").await;
+    drop(ingest);
+
+    let ingest = Ingest::new(std::sync::Arc::new(folder.open()));
+    assert_eq!(waiting_ids(&ingest).await, [id], "its upload starts again");
+    assert_eq!(one(&ingest, "SELECT count(*) FROM outbox WHERE kind = 13").await, 1, "and its message waits");
+    ingest.write(move |b| outgoing::uploaded(b, id, 1, "https://example.com/made-up-hd", "/made/up/hd", 1_800_000_000)).await.expect("uploaded");
+    assert_eq!(due(&ingest).await, ["3EB0R1H"], "it goes");
+}
+
 #[tokio::test]
 async fn an_hd_copy_made_after_its_message_was_acked_goes_too() {
     let (_folder, ingest) = start("outgoing-hd-after-ack").await;

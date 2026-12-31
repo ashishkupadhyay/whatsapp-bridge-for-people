@@ -10,7 +10,7 @@ use whatsapp_rust::types::events::LazyHistorySync;
 use whatsapp_rust::waproto::whatsapp as wa;
 
 /// zlib without compression, so that the tests need no compressor.
-pub(super) fn packed(bytes: &[u8]) -> Vec<u8> {
+pub(in crate::engine) fn packed(bytes: &[u8]) -> Vec<u8> {
     let mut out = vec![0x78, 0x01];
     let blocks: Vec<_> = bytes.chunks(0xffff).collect();
     for (n, block) in blocks.iter().enumerate() {
@@ -35,7 +35,7 @@ pub(super) fn chunk(history: &wa::HistorySync) -> Arc<Event> {
     Arc::new(Event::HistorySync(Box::new(lazy)))
 }
 
-pub(super) fn old(id: &str, from_me: bool, participant: Option<&str>, at: u64, message: wa::Message) -> wa::WebMessageInfo {
+pub(in crate::engine) fn old(id: &str, from_me: bool, participant: Option<&str>, at: u64, message: wa::Message) -> wa::WebMessageInfo {
     wa::WebMessageInfo {
         key: MessageField::some(wa::MessageKey { id: Some(id.into()), from_me: Some(from_me), ..Default::default() }),
         message: MessageField::some(message),
@@ -46,7 +46,7 @@ pub(super) fn old(id: &str, from_me: bool, participant: Option<&str>, at: u64, m
 }
 
 /// `messages` newest first, as the phone sends them.
-pub(super) fn conversation(id: &str, unread: u32, messages: Vec<wa::WebMessageInfo>) -> wa::Conversation {
+pub(in crate::engine) fn conversation(id: &str, unread: u32, messages: Vec<wa::WebMessageInfo>) -> wa::Conversation {
     wa::Conversation {
         id: id.into(),
         unread_count: Some(unread),
@@ -59,7 +59,7 @@ pub(super) fn conversation(id: &str, unread: u32, messages: Vec<wa::WebMessageIn
 }
 
 pub(super) async fn finish_history(ingest: &Ingest) {
-    while history::store_next(&ingest.store, never(), |_| {}).await.expect("history") {}
+    while history::store_next(&ingest.store, never(), |_, _| {}).await.expect("history") {}
 }
 
 /// A stop that doesn't come.
@@ -248,7 +248,7 @@ async fn kill_target() {
             confirm(n as i64);
         }
     };
-    let history = async { while history::store_next(&ingest.store, never(), |_| history_committed()).await.expect("history") {} };
+    let history = async { while history::store_next(&ingest.store, never(), |_, _| history_committed()).await.expect("history") {} };
     tokio::join!(messages, history);
 }
 
@@ -405,7 +405,7 @@ async fn a_chunk_that_brings_the_app_down_is_set_aside_and_kept() {
     // The tenth start dies too.
     assert!(history::take(&ingest.store).await.expect("take").is_some());
     assert_eq!(history::set_aside(&ingest.store).await.expect("aside"), (0, 1));
-    assert!(!history::store_next(&ingest.store, never(), |_| {}).await.expect("next"), "set aside: the app starts");
+    assert!(!history::store_next(&ingest.store, never(), |_, _| {}).await.expect("next"), "set aside: the app starts");
     assert_eq!(one(&ingest, "SELECT count(*) FROM history_chunk WHERE length(packed) > 0").await, 1, "kept as it came");
     assert_eq!(one(&ingest, "SELECT count(*) FROM message").await, 0);
 
