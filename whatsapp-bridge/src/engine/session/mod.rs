@@ -48,6 +48,8 @@ mod inspect_d15;
 mod inspect_e2;
 #[cfg(test)]
 mod inspect_e3;
+#[cfg(test)]
+mod inspect_e4;
 pub(crate) mod location;
 #[cfg(test)]
 mod location_tests;

@@ -43,7 +43,8 @@ async fn known() -> Known {
             let ids = rows::<Text, String>(c, "SELECT upper(wa_id) FROM message WHERE length(wa_id) >= 12
                 UNION SELECT upper(quoted_wa_id) FROM message WHERE length(quoted_wa_id) >= 12", &[])?;
             let names = rows::<Text, String>(c, "SELECT saved_name FROM person WHERE saved_name IS NOT NULL UNION SELECT verified_name FROM person WHERE verified_name IS NOT NULL
-                UNION SELECT push_name FROM person WHERE push_name IS NOT NULL UNION SELECT title FROM chat WHERE title IS NOT NULL", &[])?;
+                UNION SELECT push_name FROM person WHERE push_name IS NOT NULL UNION SELECT title FROM chat WHERE title IS NOT NULL
+                UNION SELECT first_name FROM person WHERE first_name IS NOT NULL", &[])?;
             Ok::<_, StoreError>((jids, ids, names))
         })
         .await
@@ -52,7 +53,17 @@ async fn known() -> Known {
     let (jids, ids, names) = lists;
     let numbers: HashSet<String> = jids.iter().flat_map(|jid| digits_of(jid)).collect();
     let shorter = numbers.iter().filter(|n| n.len() >= 10).flat_map(|n| (1..=3).map(move |cut| n[cut..].to_owned())).collect();
-    let mut names: Vec<String> = names.iter().map(|n| n.trim().trim_start_matches('~').trim().to_lowercase()).filter(|n| n.chars().count() >= 4).collect();
+    // Each name whole, and its first word alone: a first name copied into a comment or a test (e4, 2 Jan
+    // 2027: a contact's first name from a retest had been in a comment and a test since C4).
+    let mut names: Vec<String> = names
+        .iter()
+        .map(|n| n.trim().trim_start_matches('~').trim().to_lowercase())
+        .flat_map(|n| {
+            let first = n.split_whitespace().next().unwrap_or_default().to_owned();
+            [n, first]
+        })
+        .filter(|n| n.chars().count() >= 4)
+        .collect();
     names.sort();
     names.dedup();
     Known { numbers, shorter, ids: ids.into_iter().collect(), names }

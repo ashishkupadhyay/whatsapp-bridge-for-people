@@ -316,6 +316,52 @@ async fn a_new_reaction_shows_in_the_chat_list() {
     assert_eq!(row(folder(&ingest, Folder::Chats).await, ANA), None, "Ana's to her own message doesn't show");
 }
 
+/// d17 test: a reaction line showed a mention as digits, and the emoji was cut off after a long name,
+/// where the phone had the first name, the emoji and "@" with the name. The words reacted to name whom
+/// they mention, also after an edit added the mention, and the one who reacted has the short name a
+/// group's line gives a sender.
+#[tokio::test]
+async fn a_reaction_line_names_the_mentions_of_an_edited_message() {
+    use whatsapp_rust::buffa::MessageField;
+    use whatsapp_rust::waproto::whatsapp as wa;
+    let (_folder, ingest) = start("reaction-mentions").await;
+    let mentioning = wa::Message {
+        extended_text_message: MessageField::some(wa::message::ExtendedTextMessage {
+            text: Some("@492222 see this".into()),
+            context_info: MessageField::some(wa::ContextInfo { mentioned_jid: vec![BEN.into()], ..Default::default() }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let edited = wa::Message {
+        protocol_message: MessageField::some(wa::message::ProtocolMessage {
+            r#type: Some(wa::message::protocol_message::Type::MESSAGE_EDIT),
+            key: MessageField::some(wa::MessageKey { id: Some("G1".into()), from_me: Some(true), ..Default::default() }),
+            edited_message: MessageField::some(mentioning),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    play(&ingest, &[contact(BEN, "Ben Ito", None), message(GROUP, ME_PN, "G1", 300, text("see this"))]).await;
+    play(&ingest, &[message(GROUP, ME_PN, "E1", 305, edited)]).await;
+    play(&ingest, &[message(GROUP, BEN, "R1", 310, reaction("G1", false, Some(ME_PN), "👍", 310))]).await;
+
+    let chats = folder(&ingest, Folder::Chats).await;
+    let group = chats.into_iter().find(|chat| who(chat) == GROUP).expect("the group");
+    let line: serde_json::Value = serde_json::from_str(&group.preview.and_then(|preview| preview.reaction).expect("Ben's reaction")).expect("json");
+    assert_eq!((line["name"].as_str(), line["text"].as_str()), (Some("Ben"), Some("@492222 see this")), "{line}");
+    // The first name, as the line of a message names whom it mentions (`mentions_sql`).
+    assert_eq!(line["mentions"]["492222"], "Ben", "{line}");
+
+    let details: Option<String> = read(&ingest, |c| {
+        crate::engine::store::sql::row!(c, diesel::sql_types::Nullable<Text>, "SELECT details FROM message WHERE wa_id = 'G1'")
+    })
+    .await
+    .flatten();
+    let details: serde_json::Value = serde_json::from_str(&details.expect("details")).expect("json");
+    assert_eq!(details["mentions"][0], BEN, "the edit's mention is the message's");
+}
+
 /// A place in the list and in a reaction line: its name, else its address, else nothing, which the
 /// app shows as "Location" (C4 retest 2: the phone names the place).
 #[tokio::test]

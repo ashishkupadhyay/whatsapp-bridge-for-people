@@ -14,6 +14,15 @@ use whatsapp_rust::waproto::whatsapp as wa;
 
 const NOW: i64 = 1_800_000_000_000;
 
+/// A minute before `NOW`, in seconds: a file sent then is still on the media server.
+const FRESH_S: i64 = NOW / 1000 - 60;
+
+/// A key made an hour before `NOW`, in seconds.
+const KEY_S: i64 = NOW / 1000 - 3600;
+
+/// Eight days before `NOW`, in seconds: past the week after which a file goes up again.
+const STALE_S: i64 = NOW / 1000 - 8 * 24 * 3600;
+
 type Forwarded = Result<Vec<(i64, Result<i64, Refused>)>, NotForwarded>;
 
 async fn at<T: Send + 'static>(ingest: &Ingest, work: impl FnOnce(&mut batch::Batch) -> Result<T, StoreError> + Send + 'static) -> T {
@@ -175,7 +184,7 @@ async fn into_a_disappearing_chat_the_copy_takes_its_timer() {
 async fn a_photo_goes_with_the_servers_copy_and_is_not_uploaded_again() {
     let (_folder, ingest) = start("forward-photo").await;
     let (ana, _, _) = three_chats(&ingest).await;
-    play(&ingest, &[message(BEN, BEN, "P1", 20, photo("/v/t62/made-up"))]).await;
+    play(&ingest, &[message(BEN, BEN, "P1", FRESH_S, photo("/v/t62/made-up"))]).await;
     let source = msg_id(&ingest, "P1").await;
 
     let sent = forward(&ingest, source, &[ana]).await.expect("forwarded");
@@ -213,16 +222,16 @@ async fn a_file_keeps_its_upload_age_and_key_time() {
         at(ingest, move |b| forward::forward(b, msg, &[chat], &id)).await
     }
     let mut keyed = photo("/v/t62/made-up-keyed");
-    keyed.image_message.as_option_mut().expect("a photo").media_key_timestamp = Some(1_700_000_000);
-    play(&ingest, &[message(BEN, BEN, "P1", 20, keyed), message(BEN, BEN, "P2", 21, photo("/v/t62/made-up"))]).await;
+    keyed.image_message.as_option_mut().expect("a photo").media_key_timestamp = Some(KEY_S);
+    play(&ingest, &[message(BEN, BEN, "P1", FRESH_S, keyed), message(BEN, BEN, "P2", FRESH_S + 1, photo("/v/t62/made-up"))]).await;
     let (with_key, without) = (msg_id(&ingest, "P1").await, msg_id(&ingest, "P2").await);
-    assert_eq!(number(&ingest, format!("SELECT key_at_s FROM media WHERE msg_id = {with_key}")).await, 1_700_000_000, "kept as it came");
+    assert_eq!(number(&ingest, format!("SELECT key_at_s FROM media WHERE msg_id = {with_key}")).await, KEY_S, "kept as it came");
 
     let copy = forward(&ingest, with_key, ana, "3EB0AG1").await.expect("forwarded")[0].1.expect("stored");
     let ready = ingest.store().read(move |c| outgoing::ready(c, copy, 0)).await.expect("read").expect("ready");
-    assert_eq!(ready.upload.key_at_s, 1_700_000_000, "the key time goes with it");
-    assert_eq!(number(&ingest, format!("SELECT uploaded_ms FROM upload WHERE msg_id = {copy}")).await, 1_700_000_000_000, "uploaded when its key was made, not now");
-    assert_eq!(number(&ingest, format!("SELECT key_at_s FROM media WHERE msg_id = {copy}")).await, 1_700_000_000, "kept past the ack, for a forward of the copy");
+    assert_eq!(ready.upload.key_at_s, KEY_S, "the key time goes with it");
+    assert_eq!(number(&ingest, format!("SELECT uploaded_ms FROM upload WHERE msg_id = {copy}")).await, KEY_S * 1000, "uploaded when its key was made, not now");
+    assert_eq!(number(&ingest, format!("SELECT key_at_s FROM media WHERE msg_id = {copy}")).await, KEY_S, "kept past the ack, for a forward of the copy");
 
     let old = forward(&ingest, without, ben, "3EB0AG2").await.expect("forwarded")[0].1.expect("stored");
     let sent_ms = number(&ingest, format!("SELECT ts_ms FROM message WHERE msg_id = {without}")).await;
@@ -235,14 +244,53 @@ async fn a_file_keeps_its_upload_age_and_key_time() {
     let done = ingest.store().read(outgoing::finished).await.expect("finished");
     at(&ingest, move |b| outgoing::forget(b, &done.iter().map(|(msg, copy, _)| (*msg, *copy)).collect::<Vec<_>>())).await;
     let again = forward(&ingest, copy, group, "3EB0AG3").await.expect("forwarded")[0].1.expect("stored");
-    assert_eq!(number(&ingest, format!("SELECT uploaded_ms * 10 + (key_at_s = 1700000000) FROM upload WHERE msg_id = {again}")).await, 17_000_000_000_001);
+    assert_eq!(number(&ingest, format!("SELECT uploaded_ms * 10 + (key_at_s = {KEY_S}) FROM upload WHERE msg_id = {again}")).await, KEY_S * 10_000 + 1);
+}
+
+/// e4 (d17 test: a photo weeks old, not downloaded, arrived as "ask to send it again"): past a week
+/// its upload may be gone, so the file here goes up again, under the same key; a file that isn't here
+/// is refused, and the app downloads it first. Another message's copy of the same file will do.
+#[tokio::test]
+async fn a_file_uploaded_over_a_week_ago_goes_up_again_from_here() {
+    let (_folder, ingest) = start("forward-stale").await;
+    let (ana, ben, group) = three_chats(&ingest).await;
+    play(&ingest, &[message(BEN, BEN, "P1", STALE_S, photo("/v/t62/made-up")), message(ANA, ANA, "P2", STALE_S, photo("/v/t62/made-up-too"))]).await;
+    let (source, same) = (msg_id(&ingest, "P1").await, msg_id(&ingest, "P2").await);
+    async fn forward(ingest: &Ingest, msg: i64, chat: i64, id: &str) -> Forwarded {
+        let id = vec![id.to_owned()];
+        at(ingest, move |b| forward::forward(b, msg, &[chat], &id)).await
+    }
+
+    assert_eq!(forward(&ingest, source, ana, "3EB0ST1").await, Err(NotForwarded::CantForward), "not here: downloaded first");
+
+    at(&ingest, move |b| sql!(b.c, "UPDATE media SET state = 2, local_path = 'made-up.jpg' WHERE msg_id = ?", source)).await;
+    let copy = forward(&ingest, source, ana, "3EB0ST2").await.expect("forwarded")[0].1.expect("stored");
+    let upload = format!(
+        "SELECT (local_name = 'made-up.jpg') + (enc_name = '3EB0ST2.enc') * 10 + (enc_len = 1258) * 100 + (uploaded_ms = 0) * 1000
+                + (media_key IS NOT NULL) * 10000 + (url IS NULL) * 100000
+         FROM upload WHERE msg_id = {copy} AND copy = 0"
+    );
+    assert_eq!(number(&ingest, upload).await, 111_111, "from the file here, with its key, not uploaded yet");
+    let waiting = ingest.store().read(|c| outgoing::waiting(c, NOW)).await.expect("waiting");
+    assert_eq!(waiting.iter().map(|file| (file.msg_id, file.local_name.as_str())).collect::<Vec<_>>(), [(copy, "made-up.jpg")]);
+    assert!(ingest.store().read(move |c| outgoing::ready(c, copy, 0)).await.expect("read").is_none(), "its message waits for the upload");
+    assert_eq!(number(&ingest, format!("SELECT (direct_path IS NULL) + key_at_s FROM media WHERE msg_id = {copy}")).await, 1, "no address until it is uploaded");
+
+    // The same file under another message: its copy goes up (the file's hash names it).
+    let by_hash = forward(&ingest, same, group, "3EB0ST3").await.expect("forwarded")[0].1.expect("stored");
+    assert_eq!(number(&ingest, format!("SELECT local_name = 'made-up.jpg' FROM upload WHERE msg_id = {by_hash}")).await, 1);
+
+    // A fresh upload still goes by reference.
+    at(&ingest, move |b| sql!(b.c, "UPDATE media SET key_at_s = ? WHERE msg_id = ?", FRESH_S, same)).await;
+    let fresh = forward(&ingest, same, ben, "3EB0ST4").await.expect("forwarded")[0].1.expect("stored");
+    assert_eq!(number(&ingest, format!("SELECT (uploaded_ms > 0) + (local_name = '') * 10 FROM upload WHERE msg_id = {fresh}")).await, 11);
 }
 
 #[tokio::test]
 async fn a_file_without_its_key_or_gone_from_the_server_is_refused() {
     let (_folder, ingest) = start("forward-no-key").await;
     let (ana, _, _) = three_chats(&ingest).await;
-    play(&ingest, &[message(BEN, BEN, "P1", 20, photo("/v/t62/made-up"))]).await;
+    play(&ingest, &[message(BEN, BEN, "P1", FRESH_S, photo("/v/t62/made-up"))]).await;
     let source = msg_id(&ingest, "P1").await;
 
     at(&ingest, move |b| sql!(b.c, "UPDATE media SET state = 4 WHERE msg_id = ?", source)).await;

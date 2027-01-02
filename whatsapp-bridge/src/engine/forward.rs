@@ -1,7 +1,9 @@
 //! Forwarding one message to up to five chats (plan-09 D5c, UX-CHAT-42, F-MSG-07), as the phone does:
 //! each chat gets a message of its own, marked forwarded, that waits in the outbox like a typed one.
 //! A file goes with the address and key WhatsApp's media server already has, so nothing is uploaded
-//! again. The forwarded copy follows the chat it goes to: its disappearing timer, its members.
+//! again, unless that upload is older than a week: then the file here goes up again, with the same key,
+//! as the phone does (d17 test: a photo weeks old arrived as "ask to send it again"). The forwarded copy
+//! follows the chat it goes to: its disappearing timer, its members.
 //!
 //! What can't be forwarded, as on the phone: a deleted message, a view-once one, a notice, one that
 //! isn't here yet, and the user's own that hasn't gone. Also, here, what this core can't send yet:
@@ -27,6 +29,16 @@ const MEDIA_HOST: &str = "https://mmg.whatsapp.net";
 /// `media.state` of a file the server no longer has (`media::files`).
 const EXPIRED: i64 = 4;
 
+/// An upload older than this may be gone from the media server: the file goes up again from here. The
+/// library has no figure of its own; a week, as the plan decided (e4).
+const STALE_MS: i64 = 7 * 24 * 3600 * 1000;
+
+/// The encrypted length of a file of `size` bytes: AES blocks with their padding, and the MAC
+/// (`uploading::prepare`).
+fn encrypted_len(size: i64) -> i64 {
+    (size / 16 + 1) * 16 + 10
+}
+
 /// Why nothing was forwarded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NotForwarded {
@@ -49,6 +61,8 @@ struct Source {
     file: Option<(String, Vec<u8>, Vec<u8>, Vec<u8>, i64)>,
     /// When the file reached the media server, and its key time in seconds (0: not known).
     uploaded: (i64, i64),
+    /// The file's name in the media folder when that upload is stale: it is uploaded again from there.
+    reupload: Option<String>,
 }
 
 /// The kinds this core forwards, and the library's media type for a file (0 image, 1 video, 2 audio,
@@ -81,7 +95,7 @@ fn source(b: &mut Batch, msg: i64) -> Result<Result<Source, NotForwarded>, Store
     let Some(file_type) = media_type(kind) else { return Ok(Err(NotForwarded::CantForward)) };
     if file_type.is_none() {
         return Ok(if text.as_deref().is_some_and(|text| !text.trim().is_empty()) {
-            Ok(Source { sender, kind, text, caption, forwarded, file: None, uploaded: (0, 0) })
+            Ok(Source { sender, kind, text, caption, forwarded, file: None, uploaded: (0, 0), reupload: None })
         } else {
             Err(NotForwarded::CantForward)
         });
@@ -90,30 +104,38 @@ fn source(b: &mut Batch, msg: i64) -> Result<Result<Source, NotForwarded>, Store
     // and in `media` after (D4b).
     // Its upload time: the upload's, else its key time's (the sender uploads as the key is made), else,
     // for a file stored before key times were kept, its message's.
-    type File = (Option<String>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, i64, i64, i64, i64);
+    // Its name in the media folder, for a stale upload: its own, else another message's with the same
+    // file (the same bytes under this key make the same encrypted file). No index on the hash: one
+    // look through `media`, only for a forward of a file that isn't here.
+    type File = (Option<String>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, i64, i64, i64, i64, Option<String>);
     let file: Option<File> = row!(
         b.c,
-        (Nullable<Text>, Nullable<Binary>, Nullable<Binary>, Nullable<Binary>, BigInt, BigInt, BigInt, BigInt),
+        (Nullable<Text>, Nullable<Binary>, Nullable<Binary>, Nullable<Binary>, BigInt, BigInt, BigInt, BigInt, Nullable<Text>),
         "SELECT coalesce(f.direct_path, u.direct_path), coalesce(f.media_key, u.media_key),
                 coalesce(f.file_sha256, u.file_sha256), coalesce(f.file_enc_sha256, u.file_enc_sha256),
                 coalesce(f.size, u.file_len, 0), f.state,
                 max(coalesce(u.uploaded_ms, nullif(f.key_at_s, 0) * 1000, m.ts_ms), 1),
-                coalesce(nullif(u.key_at_s, 0), f.key_at_s)
+                coalesce(nullif(u.key_at_s, 0), f.key_at_s),
+                CASE WHEN f.state = ? AND f.local_path <> '' THEN f.local_path
+                     ELSE (SELECT o.local_path FROM media AS o WHERE o.file_sha256 = f.file_sha256 AND o.state = ? AND o.local_path <> '' LIMIT 1) END
          FROM media AS f JOIN message AS m ON m.msg_id = f.msg_id
          LEFT JOIN upload AS u ON u.msg_id = f.msg_id AND u.copy = 0 AND u.uploaded_ms > 0
          WHERE f.msg_id = ?",
+        super::media::files::HERE,
+        super::media::files::HERE,
         msg,
     )?;
     match file {
-        Some((Some(path), Some(key), Some(sha), Some(enc), size, state, uploaded_ms, key_at_s)) if state != EXPIRED && !path.is_empty() => Ok(Ok(Source {
-            sender,
-            kind,
-            text,
-            caption,
-            forwarded,
-            file: Some((path, key, sha, enc, size)),
-            uploaded: (uploaded_ms, key_at_s),
-        })),
+        Some((Some(path), Some(key), Some(sha), Some(enc), size, state, uploaded_ms, key_at_s, here)) if state != EXPIRED && !path.is_empty() => {
+            // A stale upload goes up again from the file here; without it, the address may be dead: nothing goes.
+            let stale = b.now_ms - uploaded_ms > STALE_MS;
+            let reupload = match (stale, here) {
+                (false, _) => None,
+                (true, Some(name)) if size > 0 => Some(name),
+                (true, _) => return Ok(Err(NotForwarded::CantForward)),
+            };
+            Ok(Ok(Source { sender, kind, text, caption, forwarded, file: Some((path, key, sha, enc, size)), uploaded: (uploaded_ms, key_at_s), reupload }))
+        }
         _ => Ok(Err(NotForwarded::CantForward)),
     }
 }
@@ -178,29 +200,52 @@ fn copy(b: &mut Batch, msg: i64, source: &Source, chat: i64, wa_id: &str, score:
     let kind = match &source.file {
         None => TEXT,
         Some((path, key, sha, enc, size)) => {
+            // Uploaded again: no address and no key time until the new upload has them (`outgoing::uploaded`).
+            let (address, key_at_s) = if source.reupload.is_some() { (None, 0) } else { (Some(path.as_str()), source.uploaded.1) };
             sql!(
                 b.c,
                 "INSERT INTO media (msg_id, mime, file_name, size, width, height, duration_ms, waveform, hd, direct_path, media_key, file_sha256, file_enc_sha256, key_at_s)
                  SELECT ?, mime, file_name, ?, width, height, duration_ms, waveform, hd, ?, ?, ?, ?, ? FROM media WHERE msg_id = ?",
                 id,
                 *size,
-                path.as_str(),
+                address,
                 Some(key.as_slice()),
                 Some(sha.as_slice()),
                 Some(enc.as_slice()),
-                source.uploaded.1,
+                key_at_s,
                 msg,
             )?;
             sql!(b.c, "INSERT INTO thumbnail (msg_id, jpeg) SELECT ?, jpeg FROM thumbnail WHERE msg_id = ?", id, msg)?;
+            let media_type = media_type(source.kind).flatten().unwrap_or(3);
+            if let Some(name) = &source.reupload {
+                // From the file here, with the same key: the uploader makes its encrypted file from it
+                // (`uploading::remake`), which the same key makes byte for byte the same. The media folder's
+                // file stays the original's; the copy downloads its own when shown.
+                sql!(
+                    b.c,
+                    "INSERT INTO upload (msg_id, copy, wa_id, media_type, local_name, enc_name, file_len, enc_len, media_key, file_sha256, file_enc_sha256)
+                     VALUES (?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    id,
+                    wa_id,
+                    media_type,
+                    name.as_str(),
+                    format!("{wa_id}.enc").as_str(),
+                    *size,
+                    encrypted_len(*size),
+                    Some(key.as_slice()),
+                    Some(sha.as_slice()),
+                    Some(enc.as_slice()),
+                )?;
+                b.count("forwarded_files_uploaded_again");
+            }
             // The copy starts on the server only (state 0): sharing the original's file in the media
             // folder would lose it when either is deleted or cleared to save space. It downloads again
             // when shown, as a received file does.
             // On the server already: nothing to upload, no file of its own in the outgoing folder. Its
             // upload keeps the original's age and key time, as the phone sends them.
-            let media_type = media_type(source.kind).flatten().unwrap_or(3);
             let url = format!("{MEDIA_HOST}{path}");
             let (uploaded_ms, key_at_s) = source.uploaded;
-            sql!(
+            if source.reupload.is_none() { sql!(
                 b.c,
                 "INSERT INTO upload (msg_id, copy, wa_id, media_type, local_name, enc_name, file_len, enc_len, media_key, file_sha256,
                                      file_enc_sha256, url, direct_path, uploaded_ms, key_at_s)
@@ -216,7 +261,7 @@ fn copy(b: &mut Batch, msg: i64, source: &Source, chat: i64, wa_id: &str, score:
                 path.as_str(),
                 uploaded_ms,
                 key_at_s,
-            )?;
+            )?; }
             MEDIA
         }
     };

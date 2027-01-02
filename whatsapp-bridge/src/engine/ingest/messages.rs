@@ -342,6 +342,17 @@ fn edit(b: &mut Batch, arrival: &Arrival, target: &str, body: &Body) -> Result<(
         b.rev,
         stored.id,
     )?;
+    // Who the new words mention takes the old words' place (d17 test: an edit's mentions showed as digits).
+    let mentions = edited_mentions(body.details.as_deref());
+    sql!(
+        b.c,
+        "UPDATE message SET details = json_patch(json_remove(coalesce(details, '{}'), '$.mentions', '$.everyone'), ?)
+         WHERE msg_id = ? AND (details IS NULL OR json_valid(details) AND json_type(details) = 'object')
+               AND (? <> '{}' OR json_extract(details, '$.mentions') IS NOT NULL OR json_extract(details, '$.everyone') IS NOT NULL)",
+        mentions.as_str(),
+        stored.id,
+        mentions.as_str(),
+    )?;
     // The user's edit from the phone: its receipts come under its own ID too.
     if arrival.sender == ME {
         keep_id(b, stored.id, EDIT_ID, arrival.wa_id)?;
@@ -349,6 +360,15 @@ fn edit(b: &mut Batch, arrival: &Arrival, target: &str, body: &Body) -> Result<(
     b.count("edits");
     b.touch(arrival.chat);
     Ok(())
+}
+
+/// The mentions of an edit's words, as `content::with_mentions` put them in its details: a JSON object
+/// with `mentions` and `everyone` when it has them, else `{}`.
+fn edited_mentions(details: Option<&str>) -> String {
+    let Some(serde_json::Value::Object(all)) = details.and_then(|text| serde_json::from_str(text).ok()) else { return "{}".into() };
+    let kept: serde_json::Map<String, serde_json::Value> =
+        all.into_iter().filter(|(key, _)| key == "mentions" || key == "everyone").collect();
+    serde_json::Value::Object(kept).to_string()
 }
 
 /// Message `wa_id` of `author` is deleted for everyone. `by`: the delete's own ID and who sent it,

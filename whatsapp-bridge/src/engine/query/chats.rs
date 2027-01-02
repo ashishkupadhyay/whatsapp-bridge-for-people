@@ -99,7 +99,7 @@ pub(crate) struct Preview {
     pub(crate) sender: Person,
     /// A reaction newer than the message, which the row shows instead, as the phone does
     /// ("You reacted 👍 to "…"", plan-09 C4 item 4): the user's own, or someone's to the user's
-    /// message. JSON: `{"emoji", "byMe", "name", "kind", "text", "album"}` (`reaction_sql`).
+    /// message. JSON: `{"emoji", "byMe", "name", "kind", "text", "album", "mentions"}` (`reaction_sql`).
     pub(crate) reaction: Option<String>,
     /// A notice that is the line (C5 retest, `Batch::settle`): its details and the people among its
     /// values, in their order, as an open chat has them. JSON: `{"details", "named"}`.
@@ -182,7 +182,9 @@ fn notice_sql(m: &str) -> String {
 const REACTION_DEPTH: i64 = 50;
 
 /// The newest reaction for the row (`Preview::reaction`). `c` is the chat. A name for someone else is
-/// the one the list would show for them: the first name from the contacts, or their own.
+/// the one the list would show for them: the first name from the contacts, else the saved name's first
+/// word, as a group's line names a sender (`UX-CHAT-51`), or their own. The words reacted to name the
+/// people they mention, as the line of a message does (d17 test: "@2…" where the phone had "@Name").
 ///
 /// Without a sort: `max()` makes SQLite take the other columns from the newest reaction's row, and
 /// the messages come from `message_page` from the 50th newest on.
@@ -202,7 +204,10 @@ fn reaction_sql() -> String {
         "(SELECT iif(max(r.ts_ms) IS NULL, NULL, json_object('emoji', r.emoji,
                  'byMe', json(iif(r.sender_key = 0, 'true', 'false')), 'kind', rm.kind,
                  'text', substr({words}, 1, 100), 'fileName', rf.file_name, 'durationMs', rf.duration_ms,
-                 'name', CASE WHEN r.sender_key <> 0 THEN coalesce(rp.first_name, rp.saved_name, rp.verified_name, rp.push_name) END,
+                 'name', CASE WHEN r.sender_key <> 0 THEN coalesce(rp.first_name,
+                              CASE WHEN instr(trim(rp.saved_name), ' ') > 1 THEN substr(trim(rp.saved_name), 1, instr(trim(rp.saved_name), ' ') - 1)
+                                   ELSE rp.saved_name END, rp.verified_name, rp.push_name) END,
+                 'mentions', json({mentions}),
                  'album', CASE WHEN rm.kind = 0 THEN (SELECT json_object('photos', count(*) FILTER (WHERE a.kind = 2),
                                                                          'videos', count(*) FILTER (WHERE a.kind = 3)) {items}) END))
           FROM message AS rm
@@ -215,6 +220,7 @@ fn reaction_sql() -> String {
                 AND r.emoji <> '' AND r.ts_ms > c.last_ts_ms AND rm.revoked = 0 AND rm.deleted_for_me = 0
                 AND (r.sender_key = 0 OR rm.sender_key = 0))",
         words = words("rm"),
+        mentions = mentions_sql("rm"),
     )
 }
 
@@ -274,6 +280,37 @@ fn select(rest: &str) -> String {
         writing = crate::engine::sends::writing_sql("c"),
         shown = super::messages::shown_time("m"),
     )
+}
+
+/// Each part of a row alone, over the chats in a JSON array, to time them on a copy of a store
+/// (`session/inspect_e4.rs`).
+#[cfg(test)]
+pub(crate) fn part_sqls() -> Vec<(&'static str, String)> {
+    let parts = [
+        ("person", person("p.person_id", "p")),
+        ("words", words("m")),
+        ("sender", person("m.sender_key", "s")),
+        ("reaction", reaction_sql()),
+        ("notice", notice_sql("m")),
+        ("mentions", mentions_sql("m")),
+        ("album", album_sql("m")),
+        ("ack", super::shown_ack("m")),
+        ("writing", crate::engine::sends::writing_sql("c")),
+        ("shown", super::messages::shown_time("m")),
+    ];
+    parts
+        .into_iter()
+        .map(|(name, part)| {
+            (name, format!(
+                "SELECT {part} FROM chat AS c
+                 LEFT JOIN person AS p ON p.person_id = c.person_id
+                 LEFT JOIN message AS m ON m.msg_id = c.last_msg_id
+                 LEFT JOIN media AS f ON f.msg_id = c.last_msg_id
+                 LEFT JOIN person AS s ON s.person_id = m.sender_key
+                 WHERE c.chat_id IN (SELECT value FROM json_each(?))"
+            ))
+        })
+        .collect()
 }
 
 pub(super) fn page_sql() -> String {
